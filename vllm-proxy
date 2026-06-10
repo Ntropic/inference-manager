@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+mkdir -p run
+
+cmd="${1:-up}"
+shift || true
+
+case "$cmd" in
+  up)
+    exec podman-compose up -d proxy "$@"
+    ;;
+  down)
+    exec podman-compose stop proxy "$@"
+    ;;
+  logs)
+    exec podman logs -f vllm-proxy "$@"
+    ;;
+  restart)
+    exec podman-compose up -d --build proxy "$@"
+    ;;
+  *)
+    exec podman-compose "$cmd" "$@"
+    ;;
+esac

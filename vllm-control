@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+def read_control_url() -> str:
+    env_path = ROOT / ".env"
+    host = "127.0.0.1"
+    port = "8000"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            if "=" not in line or line.startswith("#"):
+                continue
+            key, value = line.split("=", 1)
+            if key == "CONTROL_HOST":
+                host = value
+            elif key == "CONTROL_PORT":
+                port = value
+    return f"http://{host}:{port}"
+
+
+def request(method: str, path: str, payload: dict | None = None) -> dict:
+    response = requests.request(method, read_control_url() + path, json=payload, timeout=300)
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        detail = response.text.strip() or str(exc)
+        raise SystemExit(f"request failed: {detail}") from exc
+    return response.json()
+
+
+def print_table(rows: list[list[str]]) -> None:
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+def cmd_ls(_: argparse.Namespace) -> int:
+    payload = request("GET", "/control/models")
+    rows = [["ACTIVE", "NAME", "ALIAS", "QUANT", "KV", "DTYPE", "MAX LEN", "CACHE"]]
+    for record in payload.get("models", []):
+        cache = record.get("cache") or {}
+        cache_gib = cache.get("bytes", 0) / (1024**3)
+        if not cache.get("exists"):
+            cache_text = "missing"
+        elif cache.get("complete"):
+            cache_text = f"ok {cache_gib:.1f}G"
+        else:
+            cache_text = f"partial {cache_gib:.1f}G/{cache.get('incomplete_files', 0)}"
+        rows.append(
+            [
+                "*" if payload.get("active_model") == record["name"] else "",
+                record["name"],
+                record.get("alias") or "",
+                record.get("quantization") or "",
+                record.get("kv_cache_dtype") or "",
+                record.get("dtype", ""),
+                str(record.get("max_model_len", "")),
+                cache_text,
+            ]
+        )
+    print_table(rows)
+    if payload.get("startup_removed"):
+        print(f"startup_removed={json.dumps(payload['startup_removed'])}")
+    return 0
+
+
+def cmd_current(_: argparse.Namespace) -> int:
+    print(json.dumps(request("GET", "/control/models/current"), indent=2))
+    return 0
+
+
+def cmd_unload(args: argparse.Namespace) -> int:
+    payload = request("POST", "/control/models/unload")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    launch = payload.get("backend_launch_status") or {}
+    previous = launch.get("load_target") or "(none)"
+    print(f"unloaded backend; previous target: {previous}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    payload = {
+        "name": args.name,
+        "load_target": args.load_target,
+        "alias": args.alias,
+        "source_model": args.source_model,
+        "quant_variant": args.quant_variant,
+        "tokenizer": args.tokenizer,
+        "dtype": args.dtype,
+        "max_model_len": args.max_model_len,
+        "max_num_seqs": args.max_num_seqs,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "gpu_memory_budget_gb": args.gpu_memory_budget_gb,
+        "kv_cache_memory_gb": args.kv_cache_memory_gb,
+        "quantization": args.quantization,
+        "kv_cache_dtype": args.kv_cache_dtype,
+        "kv_cache_layout": args.kv_cache_layout,
+        "attention_backend": args.attention_backend,
+        "moe_backend": args.moe_backend,
+        "enable_prefix_caching": args.enable_prefix_caching,
+        "enable_chunked_prefill": args.enable_chunked_prefill,
+        "async_scheduling": args.async_scheduling,
+        "enable_expert_parallel": args.enable_expert_parallel,
+        "enforce_eager": args.enforce_eager,
+        "reasoning_parser": args.reasoning_parser,
+        "tool_call_parser": args.tool_call_parser,
+        "speculative_config": json.loads(args.speculative_config) if args.speculative_config else None,
+        "trust_remote_code": args.trust_remote_code,
+    }
+    print(json.dumps(request("POST", "/control/models", payload), indent=2))
+    return 0
+
+
+def cmd_load(args: argparse.Namespace) -> int:
+    memory_overrides = [
+        name
+        for name, value in (
+            ("--vram-budget", args.vram_budget),
+            ("--vram-budget-gb", args.vram_budget_gb),
+            ("--kv-cache-gb", args.kv_cache_gb),
+        )
+        if value is not None
+    ]
+    if len(memory_overrides) > 1:
+        raise SystemExit(f"choose only one memory override: {', '.join(memory_overrides)}")
+    payload = {"name": args.name}
+    if args.vram_budget is not None:
+        payload["gpu_memory_utilization"] = args.vram_budget
+    if args.vram_budget_gb is not None:
+        payload["gpu_memory_budget_gb"] = args.vram_budget_gb
+    if args.kv_cache_gb is not None:
+        payload["kv_cache_memory_gb"] = args.kv_cache_gb
+    attention_backend = getattr(args, "attention_backend", None)
+    moe_backend = getattr(args, "moe_backend", None)
+    if attention_backend is not None:
+        payload["attention_backend"] = attention_backend
+    if moe_backend is not None:
+        payload["moe_backend"] = moe_backend
+    kv_cache_dtype = getattr(args, "kv_cache_dtype", None)
+    kv_cache_layout = getattr(args, "kv_cache_layout", None)
+    if kv_cache_dtype is not None:
+        payload["kv_cache_dtype"] = kv_cache_dtype
+    if kv_cache_layout is not None:
+        payload["kv_cache_layout"] = kv_cache_layout
+    mtp_moe_backend = getattr(args, "mtp_moe_backend", None)
+    speculative_config = getattr(args, "speculative_config", None)
+    speculative_tokens = getattr(args, "speculative_tokens", None)
+    if speculative_config and speculative_tokens is not None:
+        raise SystemExit("choose only one speculative override: --speculative-config or --speculative-tokens")
+    if speculative_config:
+        payload["speculative_config"] = json.loads(speculative_config)
+    if speculative_tokens is not None:
+        payload["num_speculative_tokens"] = speculative_tokens
+    if mtp_moe_backend is not None:
+        payload["mtp_moe_backend"] = mtp_moe_backend
+    if args.no_stream:
+        print(json.dumps(request("POST", "/control/models/load", payload), indent=2))
+        return 0
+
+    job = request("POST", "/control/models/load-async", payload)
+    return print_load_progress(job, args.interval, args.json)
+
+
+def human_bytes(value: float) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    size = float(value)
+    for unit in units:
+        if abs(size) < 1024 or unit == units[-1]:
+            return f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}TiB"
+
+
+def human_time(seconds: float) -> str:
+    if seconds <= 0 or seconds == float("inf"):
+        return "0:00"
+    seconds = int(seconds)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:d}:{seconds:02d}"
+
+
+def concise_message(message: str) -> str:
+    if "Failed to establish a new connection" in message or "Connection refused" in message:
+        return "backend process is starting"
+    if message.startswith("backend not ready:"):
+        return "backend process is starting"
+    if message.startswith("HTTPConnectionPool("):
+        return "backend process is starting"
+    if message == "weights loaded":
+        return "profiling memory"
+    if message == "memory profiling complete":
+        return "allocating KV cache"
+    if message == "CUDA graphs captured":
+        return "starting API server"
+    return message or "working"
+
+
+def format_multiline_error(message: str) -> str:
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    if not lines:
+        return "load failed"
+    return "\n".join([f"load failed: {lines[0]}", *[f"  {line}" for line in lines[1:]]])
+
+
+def format_gpu_snapshot(gpu: dict) -> str:
+    used = gpu.get("used_gib")
+    total = gpu.get("total_gib")
+    free = gpu.get("free_gib")
+    if used is None or total is None:
+        return "unavailable"
+    text = f"{used:.2f}/{total:.2f} GiB used"
+    if free is not None:
+        text += f", {free:.2f} GiB free"
+    return text
+
+
+def format_kv_cache_profile(memory: dict) -> str:
+    parts = []
+    allocated = memory.get("allocated_kv_cache_gib")
+    needed = memory.get("needed_kv_cache_gib")
+    available = memory.get("available_kv_cache_gib") if allocated is None else None
+    estimated_max_len = memory.get("estimated_max_model_len")
+    if allocated is not None:
+        parts.append(f"trying {allocated:.2f} GiB")
+    if needed is not None:
+        parts.append(f"needed {needed:.2f} GiB")
+    if available is not None:
+        parts.append(f"available {available:.2f} GiB")
+    if estimated_max_len is not None:
+        parts.append(f"max len {estimated_max_len}")
+    return ", ".join(parts)
+
+
+def gib_percent(value: float, total: float | None) -> str:
+    if not total or total <= 0:
+        return f"{value:.2f} GiB"
+    return f"{value:.2f} GiB ({100 * value / total:.1f}%)"
+
+
+def dim_line(text: str, enabled: bool) -> str:
+    return f"\033[2m{text}\033[0m" if enabled else text
+
+
+def memory_breakdown_lines(
+    gpu: dict,
+    memory: dict,
+    baseline_gpu: dict | None = None,
+    *,
+    dim_attempted: bool = False,
+) -> list[str]:
+    total = gpu.get("total_gib")
+    used = gpu.get("used_gib")
+    if not isinstance(total, (int, float)) or not isinstance(used, (int, float)):
+        return []
+
+    baseline_used = None
+    if isinstance(baseline_gpu, dict) and isinstance(baseline_gpu.get("used_gib"), (int, float)):
+        baseline_used = float(baseline_gpu["used_gib"])
+    weights = memory.get("weights_gib")
+    kv_cache = memory.get("allocated_kv_cache_gib") or memory.get("available_kv_cache_gib")
+    needed_kv = memory.get("needed_kv_cache_gib")
+    cuda_graph = memory.get("cuda_graph_gib")
+    cuda_graph_estimated = memory.get("cuda_graph_estimated_gib")
+    torch_peak = memory.get("torch_peak_gib")
+    non_torch = memory.get("non_torch_gib")
+    failed_allocation = memory.get("failed_allocation_gib")
+    failed_allocation_kind = memory.get("failed_allocation_kind")
+    process_at_oom = memory.get("process_memory_at_oom_gib")
+    pytorch_allocated = memory.get("pytorch_allocated_gib")
+    pytorch_reserved = memory.get("pytorch_reserved_gib")
+    kv_padding_layers = memory.get("kv_cache_padding_layers")
+    kv_padding_percent = memory.get("kv_cache_padding_waste_percent")
+    present_components = [
+        ("model weights", weights),
+        ("KV cache", kv_cache),
+        ("CUDA graph pool", cuda_graph),
+        ("peak activation/workspace", torch_peak),
+        ("runtime/non-torch", non_torch),
+    ]
+    known_vllm = sum(float(value) for _, value in present_components if isinstance(value, (int, float)))
+    unclassified_pytorch = None
+    if isinstance(pytorch_allocated, (int, float)):
+        unclassified_pytorch = max(0.0, float(pytorch_allocated) - known_vllm)
+    process_non_pytorch = None
+    if isinstance(process_at_oom, (int, float)):
+        process_known = float(pytorch_allocated) if isinstance(pytorch_allocated, (int, float)) else 0.0
+        process_known += float(pytorch_reserved) if isinstance(pytorch_reserved, (int, float)) else 0.0
+        process_non_pytorch = max(0.0, float(process_at_oom) - process_known)
+    outside_process = None
+    if isinstance(process_at_oom, (int, float)):
+        outside_process = max(0.0, float(used) - float(process_at_oom))
+    fallback_other = max(0.0, float(used) - known_vllm)
+    free = max(0.0, float(total) - float(used))
+
+    present_details = []
+    if isinstance(unclassified_pytorch, (int, float)):
+        present_details.append(
+            (
+                "unclassified PyTorch",
+                float(unclassified_pytorch),
+                "draft/spec decode, warmup/profile tensors, partial KV, activations",
+            )
+        )
+    if isinstance(pytorch_reserved, (int, float)):
+        present_details.append(("PyTorch reserved", float(pytorch_reserved), "allocator reserve at OOM"))
+    if isinstance(process_non_pytorch, (int, float)):
+        present_details.append(("process non-PyTorch", float(process_non_pytorch), None))
+    if isinstance(outside_process, (int, float)):
+        present_details.append(("outside process/system", float(outside_process), None))
+    if unclassified_pytorch is None and process_non_pytorch is None and outside_process is None:
+        present_details.append(("other/system", fallback_other, "driver, NCCL/pipes, allocator slack, untracked"))
+
+    attempted_lines = []
+    if not isinstance(cuda_graph, (int, float)) and isinstance(cuda_graph_estimated, (int, float)):
+        attempted_lines.append(f"  CUDA graph pool estimate: {gib_percent(float(cuda_graph_estimated), float(total))}")
+    if isinstance(needed_kv, (int, float)):
+        attempted_lines.append(f"  KV needed for requested context: {gib_percent(float(needed_kv), float(total))}")
+    if isinstance(needed_kv, (int, float)) and isinstance(kv_cache, (int, float)):
+        shortfall = float(needed_kv) - float(kv_cache)
+        if shortfall > 0:
+            attempted_lines.append(f"  remaining KV shortfall: {gib_percent(shortfall, float(total))}")
+    if isinstance(failed_allocation, (int, float)):
+        label = f"failed {failed_allocation_kind}" if isinstance(failed_allocation_kind, str) else "failed allocation request"
+        attempted_lines.append(f"  {label}: {gib_percent(float(failed_allocation), float(total))}")
+    if isinstance(kv_padding_layers, int) and isinstance(kv_padding_percent, (int, float)):
+        attempted_lines.append(f"  KV padding overhead: {kv_padding_layers} layers, up to {kv_padding_percent:.2f}% of KV cache")
+
+    lines = [
+        "GPU memory stats:",
+        f"  used: {gib_percent(float(used), float(total))}",
+        f"  free: {gib_percent(free, float(total))}",
+        "Present components:",
+    ]
+    if baseline_used is not None:
+        lines.insert(2, f"  baseline after cleanup: {gib_percent(baseline_used, float(total))}")
+        lines.insert(3, f"  added by this load: {gib_percent(max(0.0, float(used) - baseline_used), float(total))}")
+    for label, value in present_components:
+        if isinstance(value, (int, float)):
+            lines.append(f"  {label}: {gib_percent(float(value), float(total))}")
+    for label, value, note in present_details:
+        line = f"  {label}: {gib_percent(float(value), float(total))}"
+        if note:
+            line += f" ({note})"
+        lines.append(line)
+    if attempted_lines:
+        lines.append(dim_line("Attempted but not resident:", dim_attempted))
+        lines.extend(dim_line(line, dim_attempted) for line in attempted_lines)
+    return lines
+
+
+def print_memory_breakdown(launch: dict) -> None:
+    if not isinstance(launch, dict):
+        return
+    gpu = launch.get("gpu_memory") if isinstance(launch.get("gpu_memory"), dict) else {}
+    memory = launch.get("memory_profile") if isinstance(launch.get("memory_profile"), dict) else {}
+    baseline = launch.get("baseline_gpu_memory") if isinstance(launch.get("baseline_gpu_memory"), dict) else {}
+    lines = memory_breakdown_lines(gpu, memory, baseline, dim_attempted=sys.stdout.isatty())
+    if lines:
+        print("\n".join(lines), flush=True)
+
+
+def print_pre_load_status(job: dict) -> None:
+    pre_load = job.get("pre_load") if isinstance(job.get("pre_load"), dict) else {}
+    if not pre_load:
+        return
+    active = pre_load.get("active_model") or "(none)"
+    backend_status = pre_load.get("backend_status") or "unknown"
+    launch = pre_load.get("backend_launch_status") if isinstance(pre_load.get("backend_launch_status"), dict) else {}
+    stage = launch.get("stage") or "unknown"
+    launch_target = launch.get("load_target")
+    active_target = pre_load.get("active_load_target")
+    if launch_target and active_target and launch_target != active_target:
+        target = f"{launch_target} (not active; active target {active_target})"
+    else:
+        target = launch_target or active_target or "(none)"
+    gpu = pre_load.get("gpu_memory") if isinstance(pre_load.get("gpu_memory"), dict) else {}
+    print(
+        f"before load: active {active}; backend {backend_status}/{stage}; "
+        f"target {target}; gpu {format_gpu_snapshot(gpu)}",
+        flush=True,
+    )
+
+
+def print_load_progress(job: dict, interval: float, print_json: bool) -> int:
+    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    tick = 0
+    is_tty = sys.stdout.isatty()
+    last_len = 0
+    last_printed_line = ""
+    last_forced_print = 0.0
+    started_at = time.time()
+    print(f"load job {job['id']} started for {job['model']} -> {job['load_target']}", flush=True)
+    print_pre_load_status(job)
+
+    while True:
+        if job.get("status") not in {"complete", "failed"}:
+            job = request("GET", f"/control/jobs/{job['id']}")
+        cache = job.get("cache") or {}
+        elapsed = human_time(time.time() - started_at)
+        message = concise_message(str(job.get("message") or "working"))
+        launch = job.get("backend_launch_status") or {}
+        gpu = {}
+        if isinstance(launch, dict):
+            stage = launch.get("stage")
+            if job.get("status") != "failed" and isinstance(stage, str) and stage:
+                message = concise_message(stage)
+            restart_count = int(launch.get("restart_count", 0) or 0)
+            pid = launch.get("pid")
+            gpu = launch.get("gpu_memory") if isinstance(launch.get("gpu_memory"), dict) else {}
+            memory = launch.get("memory_profile") if isinstance(launch.get("memory_profile"), dict) else {}
+        else:
+            restart_count = 0
+            pid = None
+            memory = {}
+        incomplete = int(cache.get("incomplete_files", 0) or 0)
+        cache_bytes = int(cache.get("bytes", 0) or 0)
+        cache_text = human_bytes(cache_bytes)
+        glyph = "✓" if job["status"] == "complete" else "✗" if job["status"] == "failed" else spinner[tick % len(spinner)]
+        process_text = ""
+        if pid:
+            process_text = f" | pid {pid}"
+        if restart_count:
+            process_text += f" | restarts {restart_count}"
+        gpu_text = ""
+        if gpu:
+            gpu_text = f" | gpu {format_gpu_snapshot(gpu)}"
+            pre_load = job.get("pre_load") if isinstance(job.get("pre_load"), dict) else {}
+            pre_gpu = pre_load.get("gpu_memory") if isinstance(pre_load.get("gpu_memory"), dict) else {}
+            if pre_gpu.get("used_gib") is not None and gpu.get("used_gib") is not None:
+                baseline_gpu = launch.get("baseline_gpu_memory") if isinstance(launch.get("baseline_gpu_memory"), dict) else {}
+                if baseline_gpu.get("used_gib") is None:
+                    baseline_gpu = pre_gpu
+                delta = float(gpu["used_gib"]) - float(baseline_gpu["used_gib"])
+                gpu_text += f" ({delta:+.2f} GiB vs start)"
+        kv_text = ""
+        kv_profile = format_kv_cache_profile(memory)
+        if kv_profile:
+            kv_text = f" | kv cache {kv_profile}"
+        stable_line = (
+            f"load {job['model']} | {job['status']}: {message} | "
+            f"cache {cache_text} | incomplete {incomplete}{process_text}{gpu_text}{kv_text}"
+        )
+        line = f"{glyph} {stable_line} | elapsed {elapsed}"
+        if is_tty:
+            padding = " " * max(0, last_len - len(line))
+            print(f"\r{line}{padding}", end="", flush=True)
+            last_len = len(line)
+        else:
+            now = time.time()
+            if stable_line != last_printed_line or now - last_forced_print >= 60:
+                print(line, flush=True)
+                last_printed_line = stable_line
+                last_forced_print = now
+
+        if job["status"] == "complete":
+            if is_tty:
+                print()
+            names = ", ".join(job.get("backend_models") or job.get("served_names") or [])
+            print(f"ready: {job['model']} ({names})", flush=True)
+            print_memory_breakdown(job.get("backend_launch_status") or {})
+            if print_json:
+                print(json.dumps(job, indent=2))
+            return 0
+        if job["status"] == "failed":
+            if is_tty:
+                print()
+            print(format_multiline_error(str(job.get("message") or message)), flush=True)
+            print_memory_breakdown(job.get("backend_launch_status") or {})
+            if print_json:
+                print(json.dumps(job, indent=2))
+            return 1
+        tick += 1
+        time.sleep(interval)
+
+
+def print_job_progress(job: dict, prefix: str, interval: float) -> int:
+    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    tick = 0
+    is_tty = sys.stdout.isatty()
+    last_len = 0
+    start_time: float | None = None
+    start_bytes: int | None = None
+    previous_time: float | None = None
+    previous_bytes: int | None = None
+
+    def human_bytes(value: float) -> str:
+        units = ["B", "KiB", "MiB", "GiB", "TiB"]
+        size = float(value)
+        for unit in units:
+            if abs(size) < 1024 or unit == units[-1]:
+                return f"{size:.1f}{unit}"
+            size /= 1024
+        return f"{size:.1f}TiB"
+
+    def human_time(seconds: float) -> str:
+        if seconds <= 0 or seconds == float("inf"):
+            return "?:??"
+        seconds = int(seconds)
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:d}:{seconds:02d}"
+
+    def progress_bar(done: int, total: int, width: int = 28) -> str:
+        if total <= 0:
+            if is_tty:
+                return "\033[90m" + "─" * width + "\033[0m"
+            return "[" + "." * width + "]"
+        filled = max(0, min(width, int(width * done / total)))
+        if is_tty:
+            return "\033[38;5;45m" + "━" * filled + "\033[90m" + "─" * (width - filled) + "\033[0m"
+        return "[" + "=" * filled + "-" * (width - filled) + "]"
+
+    def render_line(job: dict, glyph: str, current_rate: float, average_rate: float, eta: float) -> str:
+        cache = job.get("cache") or {}
+        current_bytes = int(cache.get("bytes", 0) or 0)
+        total_bytes = int(cache.get("total_bytes", 0) or 0)
+        display_bytes = min(current_bytes, total_bytes) if total_bytes else current_bytes
+        if job.get("status") == "complete" and total_bytes:
+            display_bytes = total_bytes
+        percent = min(100.0, (100 * display_bytes / total_bytes)) if total_bytes else 0
+        if job.get("message") == "already downloaded":
+            return (
+                f"✓ {prefix} {job['model']} {progress_bar(display_bytes, total_bytes)} "
+                f"{percent:5.1f}% {human_bytes(display_bytes)}/{human_bytes(total_bytes)} already downloaded"
+            )
+        return (
+            f"{glyph} {prefix} {job['model']} {progress_bar(display_bytes, total_bytes)} "
+            f"{percent:5.1f}% {human_bytes(display_bytes)}/{human_bytes(total_bytes)} "
+            f"now {human_bytes(current_rate)}/s avg {human_bytes(average_rate)}/s eta {human_time(eta)}"
+        )
+
+    while True:
+        if job.get("status") not in {"complete", "failed"}:
+            job = request("GET", f"/control/jobs/{job['id']}")
+        cache = job.get("cache") or {}
+        current_bytes = int(cache.get("bytes", 0) or 0)
+        total_bytes = int(cache.get("total_bytes", 0) or 0)
+        display_bytes = min(current_bytes, total_bytes) if total_bytes else current_bytes
+        if job.get("status") == "complete" and total_bytes:
+            display_bytes = total_bytes
+        now = time.monotonic()
+        if start_bytes is None:
+            start_bytes = current_bytes
+            start_time = now
+        if previous_bytes is None:
+            previous_bytes = current_bytes
+            previous_time = now
+        elapsed = max(now - (start_time or now), 0.001)
+        delta_time = max(now - (previous_time or now), 0.001)
+        current_rate = max(0, current_bytes - previous_bytes) / delta_time
+        average_rate = max(0, current_bytes - start_bytes) / elapsed
+        remaining = max(0, total_bytes - display_bytes)
+        eta_rate = current_rate or average_rate
+        eta = remaining / eta_rate if eta_rate > 0 and total_bytes else float("inf")
+        glyph = spinner[tick % len(spinner)]
+        line = render_line(job, glyph, current_rate, average_rate, eta)
+        if is_tty:
+            padding = " " * max(0, last_len - len(line))
+            print(f"\r{line}{padding}", end="", flush=True)
+            last_len = len(line)
+        else:
+            print(line, flush=True)
+        if job["status"] == "complete":
+            if is_tty:
+                print()
+            print(json.dumps(job, indent=2))
+            return 0
+        if job["status"] == "failed":
+            if is_tty:
+                print()
+            print(json.dumps(job, indent=2))
+            return 1
+        previous_time = now
+        previous_bytes = current_bytes
+        tick += 1
+        time.sleep(interval)
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    exit_code = 0
+    for name in args.names:
+        job = request("POST", "/control/models/pull", {"name": name})
+        result = print_job_progress(job, "pull", args.interval)
+        if result:
+            exit_code = result
+            if not args.keep_going:
+                return result
+    return exit_code
+
+
+def cmd_job(args: argparse.Namespace) -> int:
+    return print_job_progress({"id": args.id}, "job", args.interval)
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    print(json.dumps(request("DELETE", f"/control/models/{args.name}"), indent=2))
+    return 0
+
+
+def cmd_overhead(args: argparse.Namespace) -> int:
+    payload = request("GET", "/control/overhead")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    model = payload.get("active_model") or "(none)"
+    overhead_gib = payload.get("overhead_gib")
+    overhead_fraction = payload.get("overhead_fraction")
+    complete = payload.get("complete")
+    print(f"model: {model}")
+    if overhead_gib is None or overhead_fraction is None:
+        print("overhead: unavailable")
+    else:
+        print(f"overhead: {overhead_gib:.2f} GiB ({100 * overhead_fraction:.1f}% of GPU)")
+    components = payload.get("components_gib") or {}
+    if components:
+        def component_text(key: str) -> str:
+            value = components.get(key)
+            return "n/a" if value is None else f"{value:.2f} GiB"
+
+        print(
+            "components: "
+            f"non-torch/runtime {component_text('non_torch_runtime')}, "
+            f"peak activation {component_text('peak_activation')}, "
+            f"CUDA graph {component_text('cuda_graph')}"
+        )
+    if payload.get("available_kv_cache_gib") is not None:
+        print(f"available KV cache: {payload['available_kv_cache_gib']:.2f} GiB")
+    if payload.get("allocated_kv_cache_gib") is not None:
+        print(f"trying to allocate KV cache: {payload['allocated_kv_cache_gib']:.2f} GiB")
+    if payload.get("needed_kv_cache_gib") is not None:
+        print(f"needed KV cache: {payload['needed_kv_cache_gib']:.2f} GiB")
+    if payload.get("estimated_max_model_len") is not None:
+        print(f"estimated max model length: {payload['estimated_max_model_len']}")
+    print_memory_breakdown(payload.get("backend_launch_status") or {})
+    if not complete:
+        print("note: memory profile is partial; overhead is the sum of known components only")
+    return 0
+
+
+def cmd_overhead_report(args: argparse.Namespace) -> int:
+    memory_overrides = [
+        name
+        for name, value in (
+            ("--vram-budget", args.vram_budget),
+            ("--vram-budget-gb", args.vram_budget_gb),
+            ("--kv-cache-gb", args.kv_cache_gb),
+        )
+        if value is not None
+    ]
+    if len(memory_overrides) > 1:
+        raise SystemExit(f"choose only one memory override: {', '.join(memory_overrides)}")
+    models = [record["name"] for record in request("GET", "/control/models").get("models", [])]
+    results = []
+    exit_code = 0
+    for model in models:
+        print(f"== loading {model} ==", flush=True)
+        load_args = argparse.Namespace(
+            name=model,
+            no_stream=False,
+            interval=args.interval,
+            json=False,
+            vram_budget=args.vram_budget,
+            vram_budget_gb=args.vram_budget_gb,
+            kv_cache_gb=args.kv_cache_gb,
+        )
+        result = cmd_load(load_args)
+        overhead = request("GET", "/control/overhead")
+        results.append({"model": model, "load_exit_code": result, "overhead": overhead})
+        if result:
+            exit_code = result
+            if not args.keep_going:
+                break
+    output = {
+        "created_at": time.time(),
+        "models": results,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {args.output}")
+    return exit_code
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Call the local vLLM control API")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("ls").set_defaults(func=cmd_ls)
+    subparsers.add_parser("current").set_defaults(func=cmd_current)
+    unload = subparsers.add_parser("unload")
+    unload.add_argument("--json", action="store_true")
+    unload.set_defaults(func=cmd_unload)
+
+    add = subparsers.add_parser("add")
+    add.add_argument("name")
+    add.add_argument("load_target")
+    add.add_argument("--alias")
+    add.add_argument("--source-model")
+    add.add_argument("--quant-variant")
+    add.add_argument("--tokenizer")
+    add.add_argument("--dtype", default="auto")
+    add.add_argument("--max-model-len", default=2048)
+    add.add_argument("--max-num-seqs", type=int)
+    add.add_argument("--max-num-batched-tokens", type=int)
+    add.add_argument("--gpu-memory-utilization", type=float)
+    add.add_argument("--gpu-memory-budget-gb", type=float)
+    add.add_argument("--kv-cache-memory-gb", type=float)
+    add.add_argument("--quantization")
+    add.add_argument("--kv-cache-dtype")
+    add.add_argument("--kv-cache-layout")
+    add.add_argument("--attention-backend")
+    add.add_argument("--moe-backend")
+    add.add_argument("--enable-prefix-caching", action="store_true")
+    add.add_argument("--enable-chunked-prefill", action="store_true")
+    add.add_argument("--async-scheduling", action="store_true")
+    add.add_argument("--enable-expert-parallel", action="store_true")
+    add.add_argument("--enforce-eager", action="store_true")
+    add.add_argument("--reasoning-parser")
+    add.add_argument("--tool-call-parser")
+    add.add_argument("--speculative-config")
+    add.add_argument("--trust-remote-code", action="store_true")
+    add.set_defaults(func=cmd_add)
+
+    load = subparsers.add_parser("load")
+    load.add_argument("name")
+    load.add_argument("--no-stream", action="store_true", help="Use the old blocking load request")
+    load.add_argument("--interval", type=float, default=5.0, help="Progress polling interval in seconds")
+    load.add_argument("--json", action="store_true", help="Print the final load job JSON after the concise status")
+    load.add_argument("--vram-budget", type=float, help="Temporary GPU memory utilization fraction for this load")
+    load.add_argument("--vram-budget-gb", type=float, help="Temporary GPU memory budget in GiB for this load")
+    load.add_argument("--kv-cache-gb", type=float, help="Temporary explicit KV cache size in GiB for this load")
+    load.add_argument("--attention-backend", help="Temporary attention backend for this load")
+    load.add_argument("--moe-backend", help="Temporary MoE backend for this load")
+    load.add_argument("--kv-cache-dtype", help="Temporary KV cache dtype for this load")
+    load.add_argument("--kv-cache-layout", help="Temporary KV cache layout for this load")
+    load.add_argument(
+        "--mtp-moe-backend",
+        help="Temporary MoE backend for the MTP drafter only",
+    )
+    load.add_argument("--speculative-config", help="Temporary speculative config JSON for this load")
+    load.add_argument(
+        "--speculative-tokens",
+        type=int,
+        help="Temporary MTP token count for this load; 0 disables speculative decoding",
+    )
+    load.set_defaults(func=cmd_load)
+
+    pull = subparsers.add_parser("pull")
+    pull.add_argument("names", nargs="+")
+    pull.add_argument("--interval", type=float, default=2.0, help="Progress polling interval in seconds")
+    pull.add_argument("--keep-going", action="store_true", help="Continue pulling remaining models after a failure")
+    pull.set_defaults(func=cmd_pull)
+
+    job = subparsers.add_parser("job")
+    job.add_argument("id")
+    job.add_argument("--interval", type=float, default=2.0, help="Progress polling interval in seconds")
+    job.set_defaults(func=cmd_job)
+
+    rm = subparsers.add_parser("rm")
+    rm.add_argument("name")
+    rm.set_defaults(func=cmd_rm)
+
+    overhead = subparsers.add_parser("overhead")
+    overhead.add_argument("--json", action="store_true")
+    overhead.set_defaults(func=cmd_overhead)
+
+    overhead_report = subparsers.add_parser("overhead-report")
+    overhead_report.add_argument("--output", type=Path, required=True)
+    overhead_report.add_argument("--interval", type=float, default=5.0)
+    overhead_report.add_argument("--keep-going", action="store_true")
+    overhead_report.add_argument("--vram-budget", type=float)
+    overhead_report.add_argument("--vram-budget-gb", type=float)
+    overhead_report.add_argument("--kv-cache-gb", type=float)
+    overhead_report.set_defaults(func=cmd_overhead_report)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except requests.RequestException as exc:
+        raise SystemExit(f"request failed: {exc}") from exc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

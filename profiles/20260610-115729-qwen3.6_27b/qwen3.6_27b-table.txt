@@ -1,0 +1,12 @@
+attention    moe  mtp moe  mtp  kv        status       pp512 tok/s  tg128 tok/s  accept  acc1   acc2   acc3   acc4  GPU GiB
+-----------  ---  -------  ---  --------  -----------  -----------  -----------  ------  -----  -----  -----  ----  -------
+FLASHINFER        -        0    fp8_e4m3  ok           7977.95      68.89        0.0%    -      -      -      -     27.44  
+FLASHINFER        -        1    fp8_e4m3  ok           7359.52      96.91        86.3%   86.3%  -      -      -     27.46  
+FLASHINFER        -        2    fp8_e4m3  ok           7212.23      118.19       79.4%   85.8%  73.0%  -      -     27.48  
+FLASHINFER        -        3    fp8_e4m3  ok           6893.59      125.68       69.3%   81.6%  68.8%  57.6%  -     27.51  
+FLASHINFER        -        4    -         load_failed  0.00         0.00         0.0%    0.0%   0.0%   0.0%   0.0%  0.00   
+TRITON_ATTN       -        0    fp8_e4m3  ok           7967.64      69.05        0.0%    -      -      -      -     27.64  
+TRITON_ATTN       -        1    fp8_e4m3  ok           7382.26      96.79        86.4%   86.4%  -      -      -     27.45  
+TRITON_ATTN       -        2    fp8_e4m3  ok           7245.90      117.82       78.9%   85.9%  71.8%  -      -     27.45  
+TRITON_ATTN       -        3    fp8_e4m3  ok           6981.04      125.02       68.5%   83.3%  66.7%  55.6%  -     27.48  
+TRITON_ATTN       -        4    -         load_failed  0.00         0.00         0.0%    0.0%   0.0%   0.0%   0.0%  0.00   

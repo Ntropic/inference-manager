@@ -1,0 +1,52 @@
+services:
+  vllm:
+    image: ${VLLM_IMAGE:-localhost/vllm-openai:local}
+    build:
+      context: ${VLLM_SRC_DIR:-../vllm-src-main}
+      dockerfile: ../vllm/Containerfile.local-vllm
+    pull_policy: never
+    container_name: vllm
+    restart: unless-stopped
+    entrypoint:
+      - python3
+      - /opt/vllm-control/start_vllm.py
+    env_file:
+      - .env
+    environment:
+      VLLM_RUNTIME_ENV_FILE: /opt/vllm-control/.env.vllm-runtime
+      VLLM_STATUS_FILE: /opt/vllm-control/run/backend-status.json
+    network_mode: host
+    ipc: host
+    shm_size: "16gb"
+    devices:
+      - nvidia.com/gpu=all
+    security_opt:
+      - seccomp=unconfined
+    volumes:
+      - "./control:/opt/vllm-control:ro"
+      - "./.env.vllm-runtime:/opt/vllm-control/.env.vllm-runtime:ro"
+      - "./run:/opt/vllm-control/run"
+      - "${HF_CACHE_DIR:-./hf-cache}:/root/.cache/huggingface"
+  proxy:
+    image: localhost/vllm-control-proxy:local
+    build:
+      context: .
+      dockerfile: control/Dockerfile
+    container_name: vllm-proxy
+    restart: unless-stopped
+    depends_on:
+      - vllm
+    environment:
+      CONTROL_ROOT: /workspace
+      CONTROL_BIND_HOST: 127.0.0.1
+      CONTROL_PORT: "8000"
+      BACKEND_BASE_URL: "http://127.0.0.1:8001"
+      CONTROL_STATUS_FILE: /workspace/run/backend-status.json
+    network_mode: host
+    volumes:
+      - "./control:/app/control:ro"
+      - "./.env:/workspace/.env:ro"
+      - "./.env.vllm-runtime:/workspace/.env.vllm-runtime"
+      - "./models.yaml:/workspace/models.yaml"
+      - "./run:/workspace/run"
+      - "${HF_CACHE_DIR:-./hf-cache}:/workspace/hf-cache"

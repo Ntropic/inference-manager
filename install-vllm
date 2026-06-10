@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+usage() {
+  cat <<'EOF'
+Usage: ./install-vllm [--clean] [--no-up]
+
+Options:
+  --clean   Reset rootless Podman storage for the current user before pulling.
+  --no-up   Pull/build images only; do not start services with podman-compose.
+  -h, --help
+            Show this help text.
+
+Environment overrides:
+  VLLM_IMAGE      Default: localhost/vllm-openai:local
+  PROXY_IMAGE     Default: localhost/vllm-control-proxy:local
+  VLLM_SRC_DIR    Default: ../vllm-src-main
+  VLLM_SRC_REMOTE Default: git@github.com:Ntropic/vllm.git
+  VLLM_SRC_BRANCH Default: qwen3-5-mtp-share-backbone
+EOF
+}
+
+require_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    printf 'missing required command: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+clean=0
+no_up=0
+
+while (($#)); do
+  case "$1" in
+    --clean)
+      clean=1
+      ;;
+    --no-up)
+      no_up=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown argument: %s\n\n' "$1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+require_cmd podman
+require_cmd podman-compose
+require_cmd git
+
+load_env_defaults() {
+  local env_file="$1"
+  local key value
+  [[ -f "$env_file" ]] || return 0
+  while IFS='=' read -r key value; do
+    [[ -n "$key" ]] || continue
+    [[ "$key" =~ ^[[:space:]]*# ]] && continue
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$value"
+    fi
+  done <"$env_file"
+}
+
+absolute_path() {
+  local path="$1"
+  if [[ "$path" == /* ]]; then
+    printf '%s\n' "$path"
+  else
+    printf '%s\n' "$SCRIPT_DIR/$path"
+  fi
+}
+
+load_env_defaults "$SCRIPT_DIR/.env"
+
+VLLM_IMAGE="${VLLM_IMAGE:-localhost/vllm-openai:local}"
+PROXY_IMAGE="${PROXY_IMAGE:-localhost/vllm-control-proxy:local}"
+VLLM_SRC_DIR="$(absolute_path "${VLLM_SRC_DIR:-../vllm-src-main}")"
+VLLM_SRC_REMOTE="${VLLM_SRC_REMOTE:-git@github.com:Ntropic/vllm.git}"
+VLLM_SRC_BRANCH="${VLLM_SRC_BRANCH:-qwen3-5-mtp-share-backbone}"
+
+mkdir -p hf-cache run
+
+if ((clean)); then
+  podman-compose down --remove-orphans || true
+  podman system reset -f
+fi
+
+if [[ ! -e "$VLLM_SRC_DIR" ]]; then
+  printf 'cloning vLLM source: %s -> %s\n' "$VLLM_SRC_REMOTE" "$VLLM_SRC_DIR"
+  git clone "$VLLM_SRC_REMOTE" "$VLLM_SRC_DIR"
+  git -C "$VLLM_SRC_DIR" checkout "$VLLM_SRC_BRANCH"
+elif [[ ! -d "$VLLM_SRC_DIR/.git" ]]; then
+  printf 'configured VLLM_SRC_DIR exists but is not a git repository: %s\n' "$VLLM_SRC_DIR" >&2
+  exit 2
+fi
+
+source_branch="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref HEAD)"
+source_commit="$(git -C "$VLLM_SRC_DIR" rev-parse HEAD)"
+source_upstream="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+source_remote="$(git -C "$VLLM_SRC_DIR" remote get-url origin 2>/dev/null || true)"
+if [[ "$source_upstream" == */* ]]; then
+  source_remote_name="${source_upstream%%/*}"
+  source_remote="$(git -C "$VLLM_SRC_DIR" remote get-url "$source_remote_name" 2>/dev/null || printf '%s' "$source_remote")"
+fi
+printf 'vLLM source: %s branch=%s tracking=%s commit=%s\n' "${source_remote:-unknown}" "$source_branch" "${source_upstream:-none}" "$source_commit"
+
+if podman image exists "$VLLM_IMAGE"; then
+  :
+elif [[ "$VLLM_IMAGE" == localhost/* ]]; then
+  build_args=(
+    --format docker
+    -t "$VLLM_IMAGE"
+    -f "$SCRIPT_DIR/Containerfile.local-vllm"
+    --build-arg "VLLM_SOURCE_COMMIT=$source_commit"
+    --build-arg "VLLM_IMAGE_TAG=$VLLM_IMAGE"
+  )
+  if [[ -n "${VLLM_PRECOMPILED_WHEEL_COMMIT:-}" ]]; then
+    build_args+=(--build-arg "VLLM_PRECOMPILED_WHEEL_COMMIT=$VLLM_PRECOMPILED_WHEEL_COMMIT")
+  fi
+  if [[ -n "${VLLM_PRECOMPILED_WHEEL_VARIANT:-}" ]]; then
+    build_args+=(--build-arg "VLLM_PRECOMPILED_WHEEL_VARIANT=$VLLM_PRECOMPILED_WHEEL_VARIANT")
+  fi
+  if [[ -n "${VLLM_BASE_IMAGE:-}" ]]; then
+    build_args+=(--build-arg "VLLM_BASE_IMAGE=$VLLM_BASE_IMAGE")
+  fi
+  podman build "${build_args[@]}" "$VLLM_SRC_DIR"
+else
+  podman pull "$VLLM_IMAGE"
+fi
+
+podman build \
+  --format docker \
+  -t "$PROXY_IMAGE" \
+  -f "$SCRIPT_DIR/control/Dockerfile" \
+  "$SCRIPT_DIR"
+
+if ((no_up)); then
+  exit 0
+fi
+
+podman-compose up -d --build

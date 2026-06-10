@@ -1,0 +1,60 @@
+ARG VLLM_BASE_IMAGE=localhost/vllm-openai:local-c8bf8a0
+FROM ${VLLM_BASE_IMAGE}
+
+ARG VLLM_SOURCE_COMMIT
+ARG VLLM_PRECOMPILED_WHEEL_COMMIT=efc347f1b2e635753ae8a594e9714109c200fcd3
+ARG VLLM_PRECOMPILED_WHEEL_VARIANT=cu130
+ARG VLLM_IMAGE_TAG=localhost/vllm-openai:local
+
+ENV VLLM_BUILD_COMMIT=${VLLM_SOURCE_COMMIT} \
+    VLLM_BUILD_PIPELINE=local-source \
+    VLLM_BUILD_URL= \
+    VLLM_IMAGE_TAG=${VLLM_IMAGE_TAG} \
+    VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=1 \
+    VLLM_TARGET_DEVICE=cuda
+
+LABEL org.opencontainers.image.source="file:///home/vllm/vllm-src-main" \
+      org.opencontainers.image.revision="${VLLM_SOURCE_COMMIT}" \
+      org.opencontainers.image.version="${VLLM_IMAGE_TAG}" \
+      ai.vllm.build.commit="${VLLM_SOURCE_COMMIT}" \
+      ai.vllm.build.pipeline="local-source" \
+      ai.vllm.image.tag="${VLLM_IMAGE_TAG}" \
+      ai.vllm.precompiled-wheel.commit="${VLLM_PRECOMPILED_WHEEL_COMMIT}" \
+      ai.vllm.precompiled-wheel.variant="${VLLM_PRECOMPILED_WHEEL_VARIANT}"
+
+WORKDIR /tmp/vllm-src
+COPY . .
+
+RUN python3 -m pip install --no-cache-dir \
+      "setuptools>=77.0.3,<81.0.0" \
+      "setuptools-scm>=8.0" \
+      "setuptools-rust>=1.9.0" \
+      wheel
+
+RUN uv pip install --system --no-build \
+      -r requirements/cuda.txt \
+      --extra-index-url https://download.pytorch.org/whl/cu130
+
+ARG VLLM_LOCAL_VERSION=0.22.1rc1.dev208+gc8bf8a091
+RUN VLLM_USE_PRECOMPILED=1 \
+    VLLM_PRECOMPILED_WHEEL_COMMIT=${VLLM_PRECOMPILED_WHEEL_COMMIT} \
+    VLLM_PRECOMPILED_WHEEL_VARIANT=${VLLM_PRECOMPILED_WHEEL_VARIANT} \
+    SETUPTOOLS_SCM_PRETEND_VERSION=${VLLM_LOCAL_VERSION} \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM=${VLLM_LOCAL_VERSION} \
+    python3 setup.py bdist_wheel --dist-dir=/tmp/vllm-dist --py-limited-api=cp38
+
+RUN uv pip install --system --no-deps --force-reinstall /tmp/vllm-dist/vllm-*.whl \
+    && python3 - <<'PY'
+import importlib.metadata as metadata
+import os
+from pathlib import Path
+
+print("installed vllm", metadata.version("vllm"))
+Path("/etc/vllm-local-source-commit").write_text(
+    os.environ["VLLM_BUILD_COMMIT"] + "\n"
+)
+PY
+
+RUN rm -rf /tmp/vllm-src /tmp/vllm-dist /root/.cache /opt/uv/cache
+
+ENTRYPOINT ["vllm", "serve"]
