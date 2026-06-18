@@ -16,7 +16,6 @@ def test_active_model_is_stored_outside_models_yaml(tmp_path) -> None:
             {
                 "models": {
                     "example": {
-                        "alias": "example",
                         "load_target": "org/example",
                         "max_model_len": 2048,
                     }
@@ -51,12 +50,10 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
                 },
                 "models": {
                     "base": {
-                        "alias": "base",
                         "load_target": "org/base",
                         "max_model_len": 32768,
                     },
                     "large": {
-                        "alias": "large",
                         "load_target": "org/large",
                         "max_model_len": 32768,
                         "max_num_seqs": 2,
@@ -98,18 +95,15 @@ def test_model_max_len_keeps_inherited_and_model_gpu_budgets(tmp_path) -> None:
                 },
                 "models": {
                     "context_authoritative": {
-                        "alias": "context_authoritative",
                         "load_target": "org/context",
                         "max_model_len": 32768,
                     },
                     "model_budget": {
-                        "alias": "model_budget",
                         "load_target": "org/model-budget",
                         "max_model_len": 32768,
                         "gpu_memory_utilization": 0.84,
                     },
                     "default_budget": {
-                        "alias": "default_budget",
                         "load_target": "org/default-budget",
                     },
                 },
@@ -145,7 +139,6 @@ def test_save_preserves_defaults_and_cache_paths_without_generated_state(tmp_pat
             "models": {
                 "example": {
                     "name": "example",
-                    "alias": "example",
                     "load_target": "org/example",
                     "max_model_len": 2048,
                     "cache_paths": ["generated/cache/path"],
@@ -159,3 +152,27 @@ def test_save_preserves_defaults_and_cache_paths_without_generated_state(tmp_pat
     assert "active_model" not in saved
     assert "name" not in saved["models"]["example"]
     assert saved["models"]["example"]["cache_paths"] == ["generated/cache/path"]
+
+
+def test_response_payload_adds_served_names_from_model_name(tmp_path) -> None:
+    models_path = tmp_path / "models.yaml"
+    cache_root = tmp_path / "hf-cache"
+    models_path.write_text(
+        yaml.safe_dump(
+            {
+                "models": {
+                    "example": {
+                        "load_target": "org/example",
+                        "max_model_len": 2048,
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    payload = Registry(models_path, cache_root).response_payload()
+
+    assert payload["models"][0]["name"] == "example"
+    assert payload["models"][0]["served_names"] == ["example"]

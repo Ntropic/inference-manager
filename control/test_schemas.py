@@ -8,7 +8,6 @@ from .schemas import normalize_model_payload
 def nvfp4_payload(**overrides):
     payload = {
         "name": "test-model",
-        "alias": "test:model",
         "load_target": "example/nvfp4-model",
         "kv_cache_dtype": "nvfp4",
     }
@@ -69,3 +68,40 @@ def test_kv_cache_memory_gb_is_preserved() -> None:
     record = normalize_model_payload(nvfp4_payload(kv_cache_memory_gb=1.5))
 
     assert record["kv_cache_memory_gb"] == 1.5
+
+
+def test_name_is_used_as_served_name_input_key() -> None:
+    record = normalize_model_payload({"name": "short", "alias": "ignored", "load_target": "provider/model"})
+
+    assert record["name"] == "short"
+    assert "alias" not in record
+
+
+def test_vllm_args_accepts_key_value_mapping() -> None:
+    record = normalize_model_payload(
+        nvfp4_payload(
+            vllm_args={
+                "max-model-len": 2048,
+                "some-flag": True,
+                "diffusion-config": {"canvas_length": 256},
+            }
+        )
+    )
+
+    assert record["vllm_args"]["max-model-len"] == 2048
+    assert record["vllm_args"]["some-flag"] is True
+    assert record["vllm_args"]["diffusion-config"] == {"canvas_length": 256}
+
+
+def test_legacy_diffusion_fields_merge_into_vllm_args() -> None:
+    record = normalize_model_payload(
+        nvfp4_payload(
+            hf_overrides={"diffusion_sampler": "entropy_bound", "diffusion_entropy_bound": 0.1},
+            diffusion_config={"canvas_length": 256},
+        )
+    )
+
+    assert record["vllm_args"] == {
+        "hf-overrides": '{"diffusion_sampler": "entropy_bound", "diffusion_entropy_bound": 0.1}',
+        "diffusion-config": '{"canvas_length": 256}',
+    }

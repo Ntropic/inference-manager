@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 
@@ -20,7 +21,6 @@ SUPPORTED_KV_CACHE_DTYPES = {
 }
 SUPPORTED_KV_CACHE_LAYOUTS = {"HND", "NHD"}
 DEFAULT_MODEL_NAME = "__defaults__"
-DEFAULT_MODEL_ALIAS = "__defaults__"
 DEFAULT_LOAD_TARGET = "__defaults__/model"
 
 NVFP4_REQUIRED_ATTENTION_BACKEND = "FLASHINFER"
@@ -63,6 +63,43 @@ def optional_str(payload: dict[str, Any], key: str) -> str | None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{key} must be a non-empty string when provided")
     return value.strip()
+
+
+def optional_json_text(payload: dict[str, Any], key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"{key} must be a JSON string or object when provided")
+        return stripped
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    raise ValueError(f"{key} must be a JSON string or object when provided")
+
+
+def optional_object(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{key} must be a JSON object when provided")
+    return value
+
+
+def optional_env_object(payload: dict[str, Any], key: str) -> dict[str, str] | None:
+    value = optional_object(payload, key)
+    if value is None:
+        return None
+    out: dict[str, str] = {}
+    for env_key, env_value in value.items():
+        if not isinstance(env_key, str) or not env_key:
+            raise ValueError(f"{key} keys must be non-empty strings")
+        if isinstance(env_value, (list, dict)):
+            raise ValueError(f"{key} values must be scalar")
+        out[env_key] = str(env_value)
+    return out
 
 
 def optional_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
@@ -115,14 +152,6 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name is required")
 
-    alias = payload.get("alias")
-    if not isinstance(alias, str) or not alias.strip():
-        raise ValueError("alias is required")
-    alias = alias.strip()
-    forbidden_alias_parts = ("nvfp4", "q4_k_m", "q4-k-m", "q4km", "fp4", "fp8", "awq", "gptq", "gguf")
-    if any(part in alias.lower() for part in forbidden_alias_parts):
-        raise ValueError("alias must be a clean client-facing name without quantization details")
-
     source_model = payload.get("source_model")
     quant_variant = payload.get("quant_variant")
     load_target = payload.get("load_target")
@@ -158,6 +187,15 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     speculative_config = payload.get("speculative_config")
     if speculative_config is not None and not isinstance(speculative_config, (dict, list, str)):
         raise ValueError("speculative_config must be a JSON object, array, or string when provided")
+    vllm_args = optional_object(payload, "vllm_args") or {}
+    hf_overrides = optional_json_text(payload, "hf_overrides")
+    diffusion_config = optional_json_text(payload, "diffusion_config")
+    if hf_overrides is not None:
+        vllm_args = dict(vllm_args)
+        vllm_args.setdefault("hf-overrides", hf_overrides)
+    if diffusion_config is not None:
+        vllm_args = dict(vllm_args)
+        vllm_args.setdefault("diffusion-config", diffusion_config)
 
     trust_remote_code = optional_bool(payload, "trust_remote_code")
     enable_prefix_caching = optional_bool(payload, "enable_prefix_caching")
@@ -184,12 +222,8 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     kv_cache_memory_gb = optional_float(payload, "kv_cache_memory_gb")
     if kv_cache_memory_gb is not None and kv_cache_memory_gb <= 0:
         raise ValueError("kv_cache_memory_gb must be greater than 0")
-    if alias == load_target:
-        raise ValueError("alias must not be the same as load_target")
-
     record = {
         "name": name.strip(),
-        "alias": alias,
         "source_model": source_model.strip() if isinstance(source_model, str) else None,
         "quant_variant": quant_variant.strip() if isinstance(quant_variant, str) else None,
         "load_target": load_target.strip(),
@@ -214,6 +248,8 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "reasoning_parser": reasoning_parser,
         "tool_call_parser": tool_call_parser,
         "speculative_config": speculative_config,
+        "vllm_args": vllm_args,
+        "launch_env": optional_env_object(payload, "launch_env") or {},
         "trust_remote_code": trust_remote_code,
         "cache_paths": list(payload.get("cache_paths", [])),
     }
@@ -228,14 +264,12 @@ def normalize_model_defaults(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("defaults must be a YAML mapping")
     synthetic = {
         "name": DEFAULT_MODEL_NAME,
-        "alias": DEFAULT_MODEL_ALIAS,
         "load_target": DEFAULT_LOAD_TARGET,
     }
     synthetic.update(payload)
     normalized = normalize_model_payload(synthetic)
     excluded = {
         "name",
-        "alias",
         "source_model",
         "quant_variant",
         "load_target",
@@ -245,4 +279,4 @@ def normalize_model_defaults(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def served_names(record: dict[str, Any]) -> list[str]:
-    return [record["alias"]]
+    return [record["name"]]

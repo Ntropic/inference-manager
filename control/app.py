@@ -14,7 +14,7 @@ import requests
 from huggingface_hub import HfApi
 
 from .backend import BackendError, BackendManager, launch_identity, parse_env
-from .cache import cache_summary, snapshot_cache_path
+from .cache import cache_summary, resolve_cache_path, snapshot_cache_path
 from .downloader import DownloadError, Downloader
 from .proxy import ProxyHandler
 from .registry import Registry, RegistryError
@@ -27,17 +27,23 @@ class HttpError(RuntimeError):
         self.status_code = status_code
 
 
+def resolve_huggingface_token(env: dict[str, str]) -> str:
+    if env.get("HUGGING_FACE_HUB_TOKEN"):
+        return env["HUGGING_FACE_HUB_TOKEN"]
+    if os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        return os.environ["HUGGING_FACE_HUB_TOKEN"]
+    return os.environ.get("HF_TOKEN", "")
+
+
 def apply_load_overrides(record: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("gpu_memory_utilization") is not None:
         record["gpu_memory_utilization"] = payload["gpu_memory_utilization"]
         record["gpu_memory_budget_gb"] = None
         record["kv_cache_memory_gb"] = None
-        record["max_model_len"] = "auto"
     if payload.get("gpu_memory_budget_gb") is not None:
         record["gpu_memory_budget_gb"] = payload["gpu_memory_budget_gb"]
         record["gpu_memory_utilization"] = None
         record["kv_cache_memory_gb"] = None
-        record["max_model_len"] = "auto"
     if payload.get("kv_cache_memory_gb") is not None:
         record["kv_cache_memory_gb"] = payload["kv_cache_memory_gb"]
         record["gpu_memory_utilization"] = None
@@ -87,6 +93,8 @@ def apply_load_overrides(record: dict[str, Any], payload: dict[str, Any]) -> dic
         speculative_config.setdefault("method", "mtp")
         speculative_config["moe_backend"] = payload["mtp_moe_backend"]
         record["speculative_config"] = speculative_config
+    if payload.get("vllm_args") is not None:
+        record["vllm_args"] = payload["vllm_args"]
     return record
 
 
@@ -112,7 +120,7 @@ class ControlService:
             runtime_env_path,
             os.environ.get("BACKEND_BASE_URL", f"http://127.0.0.1:{env.get('VLLM_BACKEND_PORT', '8001')}"),
         )
-        self.downloader = Downloader(root, self.cache_root, env.get("HUGGING_FACE_HUB_TOKEN", ""))
+        self.downloader = Downloader(root, self.cache_root, resolve_huggingface_token(env))
         self.mutation_lock = threading.Lock()
         self.jobs_lock = threading.Lock()
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -226,7 +234,7 @@ class ControlService:
             raise HttpError(HTTPStatus.BAD_REQUEST, "name is required")
         with self.mutation_lock:
             record = self._record_with_overrides(name, payload)
-            missing = [rel for rel in record.get("cache_paths", []) if not (self.cache_root / rel).exists()]
+            missing = [rel for rel in record.get("cache_paths", []) if not resolve_cache_path(self.cache_root, rel).exists()]
             if missing:
                 raise HttpError(HTTPStatus.CONFLICT, f"model '{name}' is missing cache content")
             previous_launch_status = self.backend.launch_status()
@@ -359,6 +367,14 @@ class ControlService:
     def _snapshot_cache_path(self, record: dict[str, Any]) -> str | None:
         return snapshot_cache_path(self.cache_root, record)
 
+    def _backend_disappeared(self, launch_status: dict[str, Any]) -> bool:
+        updated_at = launch_status.get("updated_at")
+        if not isinstance(updated_at, (int, float)) or time.time() - updated_at < 10:
+            return False
+        memory = launch_status.get("memory_profile") if isinstance(launch_status.get("memory_profile"), dict) else {}
+        gpu = launch_status.get("gpu_memory") if isinstance(launch_status.get("gpu_memory"), dict) else {}
+        return isinstance(memory.get("weights_gib"), (int, float)) and float(gpu.get("used_gib") or 0) < 1.0
+
     def _download_total_bytes(self, record: dict[str, Any]) -> int:
         try:
             api = HfApi(token=self.downloader.token or None)
@@ -372,7 +388,7 @@ class ControlService:
         try:
             with self.mutation_lock:
                 record = override_record or self.registry.get_model(name)
-                missing = [rel for rel in record.get("cache_paths", []) if not (self.cache_root / rel).exists()]
+                missing = [rel for rel in record.get("cache_paths", []) if not resolve_cache_path(self.cache_root, rel).exists()]
                 if missing:
                     raise BackendError(f"model '{name}' is missing cache content")
                 self._update_job(
@@ -414,6 +430,14 @@ class ControlService:
                         if isinstance(fatal_error, str) and fatal_error:
                             self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
                             raise BackendError(self._format_backend_failure(fatal_error, launch_status))
+                        error_excerpt = launch_status.get("error_excerpt") or launch_status.get(
+                            "previous_error_excerpt"
+                        )
+                        updated_at = launch_status.get("updated_at")
+                        error_is_stale = isinstance(updated_at, (int, float)) and time.time() - updated_at > 10
+                        if stage == "backend emitted an error" and (error_excerpt or error_is_stale):
+                            self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
+                            raise BackendError(self._format_backend_failure(stage, launch_status))
                         restart_count = int(launch_status.get("restart_count", 0) or 0)
                         if restart_count > last_restart_count and last_restart_count:
                             self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
@@ -448,6 +472,8 @@ class ControlService:
                         last_message = "backend readiness check timed out"
                     except requests.RequestException as exc:
                         last_message = f"backend readiness check failed: {exc}"
+                        if backend_replaced and launch_matches and self._backend_disappeared(launch_status):
+                            raise BackendError(self._format_backend_failure("backend process disappeared while loading", launch_status))
                     self._update_job(
                         job_id,
                         status="loading",

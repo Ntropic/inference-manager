@@ -6,6 +6,7 @@ from .start_vllm import (
     error_excerpt_from_lines,
     fatal_error_from_log,
     parse_memory_line,
+    resolve_load_target,
     stage_from_log,
 )
 
@@ -37,6 +38,7 @@ def runtime_config(**overrides: str) -> dict[str, str]:
         "reasoning_parser": "",
         "tool_call_parser": "",
         "speculative_config": "",
+        "vllm_args": "",
         "trust_remote_code": "",
     }
     config.update(overrides)
@@ -147,6 +149,24 @@ def test_stage_reports_current_activity_after_completion_logs() -> None:
     assert stage_from_log("Graph capturing finished in 12 secs, took 2.25 GiB") == "starting API server"
 
 
+def test_stage_ignores_warning_tracebacks_from_compile_cache_fallback() -> None:
+    assert (
+        stage_from_log(
+            "WARNING 06-18 13:30:44 [decorators.py:321] "
+            "Compiling model again due to a load failure, reason: Kernel index 1 not found"
+        )
+        is None
+    )
+    assert stage_from_log("WARNING 06-18 13:30:44 [decorators.py:321] Original traceback:") is None
+
+
+def test_stage_reports_real_backend_errors() -> None:
+    assert stage_from_log("ERROR 06-18 13:30:44 [core.py:1202] RuntimeError: bad") == (
+        "backend emitted an error"
+    )
+    assert stage_from_log("Traceback (most recent call last):") == "backend emitted an error"
+
+
 def test_fatal_error_reports_kv_cache_capacity() -> None:
     line = (
         "ValueError: To serve at least one request with the models's max seq len (32768), "
@@ -190,6 +210,17 @@ def test_error_excerpt_prefers_engine_core_over_api_server_wrapper() -> None:
     assert "APIServer pid=10" not in excerpt
 
 
+def test_error_excerpt_keeps_keyboard_interrupt() -> None:
+    excerpt = error_excerpt_from_lines(
+        [
+            "(APIServer pid=10) Traceback (most recent call last):",
+            "(APIServer pid=10) KeyboardInterrupt: terminated",
+        ]
+    )
+
+    assert "KeyboardInterrupt: terminated" in excerpt
+
+
 def test_build_args_uses_explicit_kv_cache_memory_instead_of_gpu_utilization() -> None:
     args = build_args(runtime_config(kv_cache_memory_bytes="1610612736"))
 
@@ -219,6 +250,13 @@ def test_build_args_does_not_invent_gpu_utilization_default() -> None:
     assert "--kv-cache-memory-bytes" not in args
 
 
+def test_pruned_container_path_maps_to_host_path(monkeypatch) -> None:
+    monkeypatch.setenv("PRUNED_MODELS_DIR", "/home/vllm/vllm/pruned-models")
+
+    assert resolve_load_target("/models/pruned-models/example") == "/home/vllm/vllm/pruned-models/example"
+    assert resolve_load_target("org/model") == "org/model"
+
+
 def test_runtime_config_unloaded_does_not_fall_back_to_default_model(tmp_path, monkeypatch) -> None:
     runtime_file = tmp_path / ".env.vllm-runtime"
     runtime_file.write_text("VLLM_UNLOADED=true\nVLLM_LOAD_TARGET=\n", encoding="utf-8")
@@ -244,3 +282,16 @@ def test_build_args_includes_profiled_backends_and_mtp() -> None:
     assert args[args.index("--speculative-config") + 1] == (
         '{"method":"mtp","num_speculative_tokens":2}'
     )
+
+
+def test_build_args_includes_vllm_args() -> None:
+    args = build_args(
+        runtime_config(
+            vllm_args='{"hf-overrides":"{\\\"a\\\":1}","diffusion-config":"{\\\"canvas_length\\\":256}",'
+            '"bool-flag":true,"maybe-num":128}'
+        )
+    )
+
+    assert args[args.index("--hf-overrides") + 1] == '{"a":1}'
+    assert args[args.index("--diffusion-config") + 1] == '{"canvas_length":256}'
+    assert "--bool-flag" in args

@@ -1,21 +1,75 @@
 defaults:
-  kv_cache_dtype: fp8_e4m3
   max_num_seqs: 16
   max_num_batched_tokens: 8192
-  gpu_memory_utilization: 0.9
+  gpu_memory_utilization: 0.97
   enable_prefix_caching: true
   enable_chunked_prefill: true
+  kv_cache_dtype: fp8_e4m3
+  attention_backend: TRITON_ATTN
+  vllm_args:
+    language-model-only: true
 models:
   qwen3.6:35b:
-    alias: qwen3.6:35b
     load_target: nvidia/Qwen3.6-35B-A3B-NVFP4
-    max_model_len: 32768
-    gpu_memory_utilization: 0.9
+    max_model_len: 65536
+    moe_backend: flashinfer_b12x
+    speculative_config:
+      method: mtp
+      num_speculative_tokens: 2
+      moe_backend: triton
     cache_paths:
-    - hub/models--nvidia--Qwen3.6-35B-A3B-NVFP4
+    - models--nvidia--Qwen3.6-35B-A3B-NVFP4
+  qwen3.6:35b-pruned:
+    load_target: /models/pruned-models/nvidia-qwen3-6-35b-a3b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
+    max_model_len: 65536
+    moe_backend: flashinfer_b12x
+    speculative_config:
+      method: mtp
+      num_speculative_tokens: 2
+      moe_backend: triton
   qwen3.6:27b:
-    alias: qwen3.6:27b
     load_target: inferRouter/Qwen3.6-27B-NVFP4
-    max_model_len: 32768
+    max_model_len: 65536
+    max_num_batched_tokens: 4096
+    gpu_memory_utilization: 0.94
+    speculative_config:
+      method: mtp
+      num_speculative_tokens: 2
     cache_paths:
-    - hub/models--inferRouter--Qwen3.6-27B-NVFP4
+    - models--inferRouter--Qwen3.6-27B-NVFP4
+  qwen3.6:27b-pruned:
+    load_target: /models/pruned-models/inferrouter-qwen3-6-27b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
+    max_model_len: 65536
+    max_num_batched_tokens: 4096
+    gpu_memory_utilization: 0.94
+    speculative_config:
+      method: mtp
+      num_speculative_tokens: 2
+  gemma4:31b:
+    load_target: google/gemma-4-31B-it-qat-q4_0-unquantized-assistant
+    max_model_len: 131072
+    reasoning_parser: gemma4
+    tool_call_parser: gemma4
+    trust_remote_code: true
+    vllm_args:
+      language-model-only: true
+      enable-auto-tool-choice: true
+      override-generation-config:
+        max_new_tokens: null
+      default-chat-template-kwargs:
+        enable_thinking: true
+    cache_paths:
+    - models--google--gemma-4-31B-it-qat-q4_0-unquantized-assistant
+  gemma4:31b-pruned:
+    load_target: /models/pruned-models/google-gemma-4-31b-it-qat-q4-0-unquantized-assistant__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
+    max_model_len: 131072
+    reasoning_parser: gemma4
+    tool_call_parser: gemma4
+    trust_remote_code: true
+    vllm_args:
+      language-model-only: true
+      enable-auto-tool-choice: true
+      override-generation-config:
+        max_new_tokens: null
+      default-chat-template-kwargs:
+        enable_thinking: true

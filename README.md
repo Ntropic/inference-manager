@@ -3,7 +3,7 @@
 This project runs the locally built vLLM image from the sibling source repository.
 
 - `vllm` uses `localhost/vllm-openai:local` by default
-- Podman GPU access uses NVIDIA CDI: `nvidia.com/gpu=all`
+- Podman GPU access maps the host NVIDIA compute device nodes directly
 - `proxy` listens on `127.0.0.1:8000`
 - `vllm` listens behind it on `127.0.0.1:8001`
 
@@ -16,8 +16,8 @@ Continue or other OpenAI-compatible clients should talk to:
 ### `vllm`
 
 - uses `localhost/vllm-openai:local` unless `VLLM_IMAGE` is overridden
-- uses `nvidia.com/gpu=all`
-- uses `control/start_vllm.py` to apply model runtime options and expose clean aliases
+- maps `/dev/nvidia0`, `/dev/nvidiactl`, `/dev/nvidia-uvm`, and `/dev/nvidia-uvm-tools`
+- uses `control/start_vllm.py` to apply model runtime options and expose model names
 
 ### `proxy`
 
@@ -55,14 +55,12 @@ df -h /
 podman system df
 ```
 
-## NVIDIA CDI Setup
+## NVIDIA Device Setup
 
-The host must have NVIDIA container CDI configured before Podman can attach the GPU:
+The host must expose NVIDIA compute device nodes:
 
 ```bash
-sudo pacman -S nvidia-container-toolkit
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-podman run --rm --device nvidia.com/gpu=all docker.io/nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi
+ls -l /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools
 ```
 
 ## Pull and Start
@@ -77,6 +75,27 @@ explicitly names a non-local registry image:
 ```bash
 cd /home/vllm/vllm
 ./install-vllm
+```
+
+Force a full rebuild without deleting images:
+
+```bash
+cd /home/vllm/vllm
+./install-vllm --rebuild
+```
+
+Drop stale local images for this repo before rebuild, keeping only current target
+tags:
+
+```bash
+cd /home/vllm/vllm
+./install-vllm --rebuild --prune
+```
+
+You can also enable pruning by default in `.env`:
+
+```bash
+VLLM_PRUNE_OLD_IMAGES=1
 ```
 
 For a full rootless Podman reset before pulling fresh images:
@@ -121,7 +140,6 @@ It does not start containers. Start the services with Compose before using it.
 
 ```bash
 ./vllm-control add qwen2.5-coder:7b Firworks/Hemlock-Coder-7B-nvfp4 \
-  --alias qwen2.5-coder:7b \
   --quantization compressed-tensors \
   --kv-cache-dtype fp8_e4m3 \
   --attention-backend FLASHINFER \
@@ -143,7 +161,7 @@ Load them with:
 ./vllm-control load qwen3.6:27b
 ```
 
-Only the aliases are exposed through `/v1/models`; the internal NVFP4 load targets stay hidden from clients.
+Only clean model names are exposed through `/v1/models`; internal load targets stay hidden.
 
 MTP is a temporary launch option rather than a separate model entry:
 
@@ -154,14 +172,38 @@ MTP is a temporary launch option rather than a separate model entry:
 ./vllm-control load qwen3.6:35b --speculative-tokens 0
 ```
 
+### DiffusionGemma config
+
+- keep model-specific launch knobs in `models.yaml` under `vllm_args`
+- runtime overrides still use the same `./vllm-control load` flow
+
+```bash
+./vllm-control load diffusiongemma:26b
+```
+
+`models.yaml` entry:
+
+```yaml
+diffusiongemma:26b:
+  load_target: google/diffusiongemma-26B-A4B-it
+  max_num_seqs: 4
+  max_model_len: 262144
+  gpu_memory_utilization: 0.85
+  vllm_args:
+    hf-overrides:
+      diffusion_sampler: entropy_bound
+      diffusion_entropy_bound: 0.1
+    diffusion-config:
+      canvas_length: 256
+```
+
 ### Add a GGUF quant variant
 
 ```bash
 ./vllm-control add qwen3-q4km 'unsloth/Qwen3-0.6B-GGUF:Q4_K_M' \
   --source-model unsloth/Qwen3-0.6B-GGUF \
   --quant-variant Q4_K_M \
-  --tokenizer Qwen/Qwen3-0.6B \
-  --alias qwen3:q4km
+  --tokenizer Qwen/Qwen3-0.6B
 ```
 
 ### Load a model
@@ -226,7 +268,7 @@ Print the final job payload as JSON when you need debugging detail:
 
 ## Model Names Accepted by Clients
 
-Only clean aliases are exposed to clients:
+Configured model names are exposed to clients:
 
 ```json
 { "model": "qwen2.5-coder:7b" }
@@ -256,6 +298,14 @@ NVIDIA_DRIVER_CAPABILITIES=compute,utility
 HF_CACHE_DIR=./hf-cache
 HUGGING_FACE_HUB_TOKEN=your_token_here
 VLLM_IMAGE=localhost/vllm-openai:local
+# RTX 5090 is compute capability 12.0. Set explicitly to avoid broad CUDA arch builds.
+VLLM_TORCH_CUDA_ARCH_LIST=12.0
+BASE_BUILD_MAX_JOBS=8
+BASE_BUILD_NVCC_THREADS=4
+PODMAN_BUILD_JOBS=24
+VLLM_WHEELHOUSE_DIR=.wheelhouse/cuda
+VLLM_CMAKE_CUDA_FLAGS=-Wno-deprecated-declarations
+RUN_WHEEL_CHECK=false
 VLLM_SRC_DIR=../vllm-src-main
 VLLM_SRC_REMOTE=git@github.com:Ntropic/vllm.git
 VLLM_SRC_BRANCH=qwen3-5-mtp-share-backbone
@@ -302,66 +352,34 @@ podman logs -f vllm-proxy
 ## Backend Profiler
 
 `vllm-profiler` starts the Compose services, profiles the Cartesian product of
-the requested attention, MoE, and MTP values, and restores the previously active
-model using its stored configuration.
+all loader arguments passed after the model name, and restores the previously
+active model using its stored configuration. Profiler-specific flags include
+`--pp-tokens`, `--tg-tokens`, `--runs`, `--temperature`, `--load-timeout`,
+`--startup-timeout`, `--output`, `--resume`, `--retry-failed`, and `--no-save`.
+Every other `--flag value...` is treated as a matrix dimension and forwarded to
+`vllm-control load` as `--flag value` for each generated case.
 
-```bash
-./vllm-profiler qwen3.6:35b \
-  --attention-backends FLASHINFER TRITON_ATTN \
-  --moe-backends \
-    flashinfer_trtllm \
-    flashinfer_cutedsl \
-    flashinfer_cutlass \
-    cutlass \
-    marlin \
-  --mtp-tokens 0 1 2 \
-  --pp-tokens 512 \
-  --tg-tokens 128 \
-  --runs 3
-```
 
-For a two-stage Qwen3.6 27B sweep, first test target backends without MTP:
+The existing Qwen3.6 27B profile matrix only varies attention backend and MTP
+token count. KV cache dtype stays at the model default and no MoE backend is
+set:
 
 ```bash
 ./vllm-profiler qwen3.6:27b \
-  --attention-backends FLASHINFER TRITON_ATTN \
-  --moe-backends \
-    flashinfer_trtllm \
-    flashinfer_cutedsl \
-    flashinfer_cutlass \
-    cutlass \
-    marlin \
-    flashinfer_b12x \
-  --mtp-tokens 0 \
-  --runs 3
-```
-
-Then keep the target MoE backend on `flashinfer_b12x` and vary only the MTP
-drafter backend:
-
-```bash
-./vllm-profiler qwen3.6:27b \
-  --attention-backends FLASHINFER TRITON_ATTN \
-  --moe-backends flashinfer_b12x \
-  --mtp-moe-backends flashinfer_cutlass triton flashinfer_trtllm \
-  --mtp-tokens 1 2 \
-  --runs 3
+  --attention-backend FLASHINFER TRITON_ATTN \
+  --speculative-tokens 0 1 2 3 4 \
+  --runs 20
 ```
 
 KV cache dtype and layout can be added as profiler matrix dimensions:
 
 ```bash
 ./vllm-profiler qwen3.6:27b \
-  --attention-backends FLASHINFER TRITON_ATTN \
-  --moe-backends flashinfer_b12x \
-  --mtp-moe-backends flashinfer_cutlass triton flashinfer_trtllm \
-  --mtp-tokens 0 1 2 3 \
-  --kv-cache-dtypes fp8_e4m3 turboquant_k8v4 turboquant_4bit_nc turboquant_k3v4_nc turboquant_3bit_nc \
-  --kv-cache-layouts HND \
-  --pp-tokens 512 \
-  --tg-tokens 128 \
-  --runs 3 \
-  --no-log-output
+  --attention-backend FLASHINFER TRITON_ATTN \
+  --moe-backend flashinfer_b12x \
+  --mtp-moe-backend flashinfer_cutlass triton \
+  --speculative-tokens 0 1 2 3 \
+  --runs 20 
 ```
 
 The profiler runs requests sequentially. PP throughput is computed from vLLM's
@@ -369,17 +387,16 @@ prefill KV-token and prefill-time metrics. TG throughput uses decode time and
 excludes the first generated token produced during prefill. Unsupported backend
 combinations are recorded and do not stop the remaining cases.
 
-For targeted diagnostics without a Cartesian product, repeat
-`--case ATTENTION MOE MTP`. Explicit cases cannot be combined with the three
-matrix-list options. `--mtp-moe-backends` adds another matrix dimension applied
-only to the MTP drafter, leaving the target model's `--moe-backends` unchanged.
-`--kv-cache-dtypes` and `--kv-cache-layouts` add KV cache dimensions to matrix
-sweeps. Iteration order is attention, target MoE, KV dtype, KV layout, MTP MoE,
-then MTP token count, with token count varying fastest. MTP-0 baselines run once
-per attention/target-MoE/KV pair because no drafter backend is active.
+For targeted diagnostics without a full Cartesian product, repeat
+`--case ATTENTION MOE MTP`. It is a shortcut for `--attention-backend`,
+`--moe-backend`, and `--speculative-tokens`, and can be combined with other
+loader matrix dimensions that do not redefine those three flags. Matrix
+iteration follows argument order, with the last listed argument varying fastest.
+If a load fails for an MTP prefix, later cases with the same loader arguments
+except a positive `--speculative-tokens` value are skipped.
 
-Results are retained under `profiles/<timestamp>-<model-alias>/`. The main
-artifacts also include the filesystem-safe model alias, for example
+Results are retained under `profiles/<timestamp>-<model-name>/`. The main
+artifacts also include the filesystem-safe model name, for example
 `qwen3.6_35b-results.tsv`, `qwen3.6_35b-table.txt`, and
 `qwen3.6_35b-exceptions.tsv`. By default, each run also includes settings, load
 logs, Prometheus snapshots, request responses, and the final restore log. The
@@ -394,10 +411,9 @@ Measured request phases stop after their first failed request instead of
 repeating it for every configured run. The profiler never writes benchmark
 winners or temporary overrides to `models.yaml`.
 
-Add `--no-log-output` for compact sweeps. In that mode, the profiler stores only
-the results TSV and summary table, and the terminal prints only per-case
-profiling status, per-case `status: ...` lines, and the final table. Failed
-cases still appear in the tables with a redacted failure marker.
+Add `--no-save` for throwaway sweeps. In that mode, the profiler writes no
+profile artifacts, but still prints per-case status, concise load failure
+diagnostics, and the final table.
 
 ## Notes
 
@@ -405,8 +421,8 @@ cases still appear in the tables with a redacted failure marker.
 - NVFP4 weights are supported on the configured models
 - FP8 E4M3 KV cache is the supported runtime path for RTX 5090 / SM120
 - NVFP4 KV cache is not enabled on SM120 unless upstream optimized attention kernels become available
-- the default coder alias points to a quantized NVFP4-derived coder checkpoint, not the old BF16 Qwen checkpoint
-- client model names are aliases only; internal load targets are intentionally hidden from `/v1/models`
+- the default coder model name points to a quantized NVFP4-derived coder checkpoint, not the old BF16 Qwen checkpoint
+- client model names are explicit config keys; internal load targets are intentionally hidden from `/v1/models`
 - base-model switching restarts the `vllm` process inside the container
 - `control/` is the implementation directory mounted into the containers
 - `vllm-control` is the user-facing CLI for the control API

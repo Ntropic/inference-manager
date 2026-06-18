@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
+import math
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,6 +16,95 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parent
+BENCHMARK_OUTPUT_DIR = ROOT / "benchmark-results"
+BENCHMARK_CONFIG_FIELDS = [
+    "source_model",
+    "load_target",
+    "dtype",
+    "max_model_len",
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "gpu_memory_utilization",
+    "gpu_memory_budget_gb",
+    "kv_cache_memory_gb",
+    "quantization",
+    "kv_cache_dtype",
+    "kv_cache_layout",
+    "attention_backend",
+    "moe_backend",
+    "enable_prefix_caching",
+    "enable_chunked_prefill",
+    "async_scheduling",
+    "enable_expert_parallel",
+    "enforce_eager",
+    "reasoning_parser",
+    "tool_call_parser",
+    "speculative_config",
+    "vllm_args",
+    "trust_remote_code",
+]
+BENCHMARK_PROMPT_CORPORA = {
+    "wikitext2": {
+        "summary": "clean Wikipedia language modeling text",
+        "path": "Salesforce/wikitext",
+        "name": "wikitext-2-raw-v1",
+        "split": "test",
+        "field": "text",
+    },
+    "tinystories": {
+        "summary": "short simple synthetic stories",
+        "path": "roneneldan/TinyStories",
+        "name": None,
+        "split": "validation",
+        "field": "text",
+    },
+    "fineweb": {
+        "summary": "large high-quality web text",
+        "path": "HuggingFaceFW/fineweb",
+        "name": "sample-10BT",
+        "split": "train",
+        "field": "text",
+    },
+    "redpajama-v2": {
+        "summary": "massive CommonCrawl pretraining text",
+        "path": "togethercomputer/RedPajama-Data-V2",
+        "name": None,
+        "split": "train",
+        "field": "raw_content",
+    },
+    "the-stack-smol": {
+        "summary": "gated small multi-language code corpus",
+        "path": "bigcode/the-stack-smol",
+        "url": "https://huggingface.co/datasets/bigcode/the-stack-smol",
+        "name": None,
+        "split": "train",
+        "field": "content",
+    },
+    "the-stack-v2": {
+        "summary": "gated huge source code corpus",
+        "path": "bigcode/the-stack-v2",
+        "url": "https://huggingface.co/datasets/bigcode/the-stack-v2",
+        "name": None,
+        "split": "train",
+        "field": "content",
+    },
+    "starcoderdata": {
+        "summary": "gated StarCoder code training corpus",
+        "path": "bigcode/starcoderdata",
+        "url": "https://huggingface.co/datasets/bigcode/starcoderdata",
+        "name": None,
+        "split": "train",
+        "field": "content",
+    },
+    "codesearchnet": {
+        "summary": "code functions and snippets",
+        "path": "irds/codesearchnet",
+        "name": None,
+        "split": "docs",
+        "field": "text",
+    },
+}
+BENCHMARK_TASK_EXAMPLES = ["hellaswag", "gsm8k", "mmlu", "arc_easy", "arc_challenge", "truthfulqa_mc1", "winogrande"]
 
 
 def read_control_url() -> str:
@@ -27,6 +121,28 @@ def read_control_url() -> str:
             elif key == "CONTROL_PORT":
                 port = value
     return f"http://{host}:{port}"
+
+
+def read_env_value(path: Path, key: str) -> str:
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" not in line or line.startswith("#"):
+            continue
+        env_key, value = line.split("=", 1)
+        if env_key == key:
+            return value.strip().strip("'\"")
+    return ""
+
+
+def huggingface_token() -> str:
+    return (
+        os.environ.get("HF_TOKEN")
+        or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        or read_env_value(ROOT / ".env", "HF_TOKEN")
+        or read_env_value(ROOT / ".env", "HUGGING_FACE_HUB_TOKEN")
+        or ""
+    )
 
 
 def request(method: str, path: str, payload: dict | None = None) -> dict:
@@ -47,7 +163,7 @@ def print_table(rows: list[list[str]]) -> None:
 
 def cmd_ls(_: argparse.Namespace) -> int:
     payload = request("GET", "/control/models")
-    rows = [["ACTIVE", "NAME", "ALIAS", "QUANT", "KV", "DTYPE", "MAX LEN", "CACHE"]]
+    rows = [["ACTIVE", "NAME", "QUANT", "KV", "DTYPE", "MAX LEN", "CACHE"]]
     for record in payload.get("models", []):
         cache = record.get("cache") or {}
         cache_gib = cache.get("bytes", 0) / (1024**3)
@@ -61,7 +177,6 @@ def cmd_ls(_: argparse.Namespace) -> int:
             [
                 "*" if payload.get("active_model") == record["name"] else "",
                 record["name"],
-                record.get("alias") or "",
                 record.get("quantization") or "",
                 record.get("kv_cache_dtype") or "",
                 record.get("dtype", ""),
@@ -95,7 +210,6 @@ def cmd_add(args: argparse.Namespace) -> int:
     payload = {
         "name": args.name,
         "load_target": args.load_target,
-        "alias": args.alias,
         "source_model": args.source_model,
         "quant_variant": args.quant_variant,
         "tokenizer": args.tokenizer,
@@ -168,10 +282,13 @@ def cmd_load(args: argparse.Namespace) -> int:
     if mtp_moe_backend is not None:
         payload["mtp_moe_backend"] = mtp_moe_backend
     if args.no_stream:
-        print(json.dumps(request("POST", "/control/models/load", payload), indent=2))
+        result = request("POST", "/control/models/load", payload)
+        start_runtime_service()
+        print(json.dumps(result, indent=2))
         return 0
 
     job = request("POST", "/control/models/load-async", payload)
+    start_runtime_service()
     return print_load_progress(job, args.interval, args.json)
 
 
@@ -217,6 +334,118 @@ def format_multiline_error(message: str) -> str:
     if not lines:
         return "load failed"
     return "\n".join([f"load failed: {lines[0]}", *[f"  {line}" for line in lines[1:]]])
+
+
+def latest_runtime_oom(since: float | None = None) -> str:
+    command = [
+        "journalctl",
+        "--user",
+        "-u",
+        "vllm-runtime.service",
+        "-n",
+        "80",
+        "--no-pager",
+    ]
+    if isinstance(since, (int, float)):
+        command.extend(["--since", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since))])
+    try:
+        output = subprocess.check_output(
+            command,
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = [
+        line
+        for line in output.splitlines()
+        if "oom-kill" in line or "OOM killer" in line or "memory peak" in line
+    ]
+    return "\n".join(lines[-2:])
+
+
+def start_runtime_service() -> None:
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", "vllm-runtime"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        subprocess.run(
+            ["systemctl", "--user", "start", "vllm-runtime"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def runtime_service_failure() -> str:
+    try:
+        output = subprocess.check_output(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "vllm-runtime",
+                "-p",
+                "ActiveState",
+                "-p",
+                "Result",
+                "-p",
+                "MemoryPeak",
+                "-p",
+                "MemorySwapPeak",
+            ],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    props = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if props.get("ActiveState") != "failed":
+        return ""
+    result = props.get("Result") or "failed"
+    lines = [f"vllm-runtime.service failed with result '{result}'"]
+    for key, label in (("MemoryPeak", "memory peak"), ("MemorySwapPeak", "swap peak")):
+        try:
+            value = int(props.get(key) or "0")
+        except ValueError:
+            value = 0
+        if value:
+            lines.append(f"{label}: {human_bytes(value)}")
+    oom = latest_runtime_oom()
+    if oom:
+        lines.append("systemd:\n" + oom)
+    return "\n".join(lines)
+
+
+def load_failure_message(job: dict, fallback: str) -> str:
+    message = str(job.get("message") or fallback)
+    launch = job.get("backend_launch_status") if isinstance(job.get("backend_launch_status"), dict) else {}
+    if "backend emitted an error" not in message and "last backend log" in message:
+        return message
+    details = []
+    if "backend emitted an error" in message:
+        last_log = launch.get("root_cause_log") or launch.get("last_log")
+        if isinstance(last_log, str) and last_log:
+            details.append(f"last backend log: {last_log}")
+        error_excerpt = launch.get("error_excerpt") or launch.get("previous_error_excerpt")
+        if isinstance(error_excerpt, str) and error_excerpt.strip():
+            details.append("backend exception:\n" + error_excerpt.strip())
+    if "backend emitted an error" in message or "backend process disappeared" in message:
+        oom = latest_runtime_oom(launch.get("started_at"))
+        if oom:
+            details.append("systemd:\n" + oom)
+    if not details:
+        return message
+    return "\n".join([message, *details])
 
 
 def format_gpu_snapshot(gpu: dict) -> str:
@@ -481,10 +710,17 @@ def print_load_progress(job: dict, interval: float, print_json: bool) -> int:
         if job["status"] == "failed":
             if is_tty:
                 print()
-            print(format_multiline_error(str(job.get("message") or message)), flush=True)
+            print(format_multiline_error(load_failure_message(job, message)), flush=True)
             print_memory_breakdown(job.get("backend_launch_status") or {})
             if print_json:
                 print(json.dumps(job, indent=2))
+            return 1
+        service_failure = runtime_service_failure()
+        if service_failure:
+            if is_tty:
+                print()
+            print(format_multiline_error(service_failure), flush=True)
+            print_memory_breakdown(job.get("backend_launch_status") or {})
             return 1
         tick += 1
         time.sleep(interval)
@@ -531,7 +767,7 @@ def print_job_progress(job: dict, prefix: str, interval: float) -> int:
 
     def render_line(job: dict, glyph: str, current_rate: float, average_rate: float, eta: float) -> str:
         cache = job.get("cache") or {}
-        current_bytes = int(cache.get("bytes", 0) or 0)
+        current_bytes = int(cache.get("bytes", 0) or 0) + int(cache.get("incomplete_bytes", 0) or 0)
         total_bytes = int(cache.get("total_bytes", 0) or 0)
         display_bytes = min(current_bytes, total_bytes) if total_bytes else current_bytes
         if job.get("status") == "complete" and total_bytes:
@@ -552,7 +788,7 @@ def print_job_progress(job: dict, prefix: str, interval: float) -> int:
         if job.get("status") not in {"complete", "failed"}:
             job = request("GET", f"/control/jobs/{job['id']}")
         cache = job.get("cache") or {}
-        current_bytes = int(cache.get("bytes", 0) or 0)
+        current_bytes = int(cache.get("bytes", 0) or 0) + int(cache.get("incomplete_bytes", 0) or 0)
         total_bytes = int(cache.get("total_bytes", 0) or 0)
         display_bytes = min(current_bytes, total_bytes) if total_bytes else current_bytes
         if job.get("status") == "complete" and total_bytes:
@@ -699,6 +935,328 @@ def cmd_overhead_report(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def benchmark_missing_deps(skip_quality: bool = False) -> list[str]:
+    missing = []
+    modules = [
+        ("yaml", "pyyaml"),
+        ("requests", "requests"),
+        ("datasets", "datasets"),
+    ]
+    if not skip_quality:
+        modules.extend([("lm_eval", "lm-eval"), ("tenacity", "lm-eval[api]")])
+    for module, package in modules:
+        if importlib.util.find_spec(module) is None:
+            missing.append(package)
+    return missing
+
+
+def check_benchmark_deps(skip_quality: bool = False) -> None:
+    missing = benchmark_missing_deps(skip_quality)
+    if missing:
+        packages = " ".join(missing)
+        raise SystemExit(f"missing benchmark dependencies: {', '.join(missing)}; install with: pip install {packages}")
+
+
+def load_prompt_corpus(name: str, limit: int, min_chars: int, max_chars: int) -> list[str]:
+    try:
+        spec = BENCHMARK_PROMPT_CORPORA[name]
+    except KeyError as exc:
+        choices = ", ".join(sorted(BENCHMARK_PROMPT_CORPORA))
+        raise SystemExit(f"unknown prompt corpus '{name}'; choose one of: {choices}") from exc
+    datasets = importlib.import_module("datasets")
+    kwargs = {"split": spec["split"], "streaming": True}
+    if spec["name"] is not None:
+        kwargs["name"] = spec["name"]
+    token = huggingface_token()
+    if token:
+        kwargs["token"] = token
+    try:
+        rows = datasets.load_dataset(spec["path"], **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        message = f"failed to load prompt corpus '{name}' ({spec['path']}): {exc}"
+        text = str(exc).lower()
+        if ("gated" in text or "access" in text) and spec.get("url"):
+            message += f"\nrequest access: {spec['url']}"
+        raise SystemExit(message) from exc
+    prompts = []
+    for row in rows:
+        text = str(row.get(spec["field"]) or "").strip()
+        if len(text) < min_chars:
+            continue
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars]
+        prompts.append(text)
+        if len(prompts) >= limit:
+            break
+    if not prompts:
+        raise SystemExit(f"prompt corpus '{name}' yielded no texts")
+    return prompts
+
+
+def resolve_benchmark_prompts(args: argparse.Namespace) -> tuple[str, list[str]]:
+    return args.prompt_corpus, load_prompt_corpus(
+        args.prompt_corpus,
+        args.prompt_limit,
+        args.prompt_min_chars,
+        args.prompt_max_chars,
+    )
+
+
+def resolve_benchmark_tasks(args: argparse.Namespace) -> tuple[str, list[str]]:
+    tasks = [task.strip() for task in args.tasks.split(",") if task.strip()]
+    if not tasks:
+        raise SystemExit("--tasks must include at least one lm_eval task")
+    return args.tasks, tasks
+
+
+def load_benchmark_records(model_a: str, model_b: str) -> tuple[dict, dict]:
+    models_path = ROOT / "models.yaml"
+    if not models_path.exists():
+        raise SystemExit(f"config file not found: {models_path}")
+    from control.registry import Registry, RegistryError
+
+    registry = Registry(models_path, ROOT / "hf-cache")
+    try:
+        return registry.get_model(model_a), registry.get_model(model_b)
+    except RegistryError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def benchmark_model_info(record: dict) -> dict:
+    return {
+        "name": record["name"],
+        "served_name": record["name"],
+        "config": {key: record.get(key) for key in BENCHMARK_CONFIG_FIELDS if key in record},
+        "status": "pending",
+    }
+
+
+def local_model_ref(value: str) -> str:
+    prefix = "/models/pruned-models/"
+    if value.startswith(prefix):
+        return str(ROOT / "pruned-models" / value.removeprefix(prefix))
+    return value
+
+
+def benchmark_tokenizer_ref(record: dict) -> str:
+    return local_model_ref(record.get("tokenizer") or record.get("load_target") or record.get("source_model"))
+
+
+def post_completion(model: str, prompt: str, max_tokens: int) -> tuple[dict, float]:
+    started = time.perf_counter()
+    response = requests.post(
+        read_control_url() + "/v1/completions",
+        json={
+            "model": model,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+        },
+        timeout=600,
+    )
+    elapsed = time.perf_counter() - started
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("completion endpoint returned a non-object response")
+    return payload, elapsed
+
+
+def run_completion_benchmark(model: str, prompts: list[str], repetitions: int, max_tokens: int) -> dict:
+    samples = []
+    total_seconds = 0.0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    latencies = []
+    for prompt_index, prompt in enumerate(prompts):
+        for repetition in range(repetitions):
+            payload, elapsed = post_completion(model, prompt, max_tokens)
+            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
+            samples.append(
+                {
+                    "prompt_index": prompt_index,
+                    "repetition": repetition + 1,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "elapsed_seconds": elapsed,
+                }
+            )
+            total_seconds += elapsed
+            total_prompt_tokens += prompt_tokens
+            total_completion_tokens += completion_tokens
+            latencies.append(elapsed)
+    return {
+        "status": "ok",
+        "samples": samples,
+        "totals": {
+            "requests": len(samples),
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "seconds": total_seconds,
+        },
+        "latency_seconds": {
+            "mean": total_seconds / len(latencies) if latencies else 0.0,
+            "max": max(latencies) if latencies else 0.0,
+        },
+        "prompt_tokens_per_second": total_prompt_tokens / total_seconds if total_seconds > 0 else 0.0,
+        "completion_tokens_per_second": total_completion_tokens / total_seconds if total_seconds > 0 else 0.0,
+    }
+
+
+def token_delta(model_a: dict, model_b: dict) -> dict:
+    left = model_a.get("totals", {})
+    right = model_b.get("totals", {})
+    return {
+        "status": "ok",
+        "model_a_prompt_tokens": left.get("prompt_tokens", 0),
+        "model_b_prompt_tokens": right.get("prompt_tokens", 0),
+        "delta_prompt_tokens": right.get("prompt_tokens", 0) - left.get("prompt_tokens", 0),
+        "model_a_completion_tokens": left.get("completion_tokens", 0),
+        "model_b_completion_tokens": right.get("completion_tokens", 0),
+        "delta_completion_tokens": right.get("completion_tokens", 0) - left.get("completion_tokens", 0),
+    }
+
+
+def run_lm_eval(model: str, tokenizer: str, tasks: list[str], limit: int | None, max_tokens: int) -> dict:
+    evaluator = importlib.import_module("lm_eval.evaluator")
+    openai_completions = importlib.import_module("lm_eval.models.openai_completions")
+    original_create_payload = openai_completions.LocalCompletionsAPI._create_payload
+
+    def clean(value):
+        if isinstance(value, float) and math.isnan(value):
+            return 0
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    def create_payload_without_nan(self, *args, **kwargs):
+        return clean(original_create_payload(self, *args, **kwargs))
+
+    openai_completions.LocalCompletionsAPI._create_payload = create_payload_without_nan
+    model_args = (
+        f"model={model},"
+        f"tokenizer={tokenizer},"
+        f"base_url={read_control_url()}/v1/completions,"
+        "tokenized_requests=False,"
+        f"max_gen_toks={max_tokens}"
+    )
+    kwargs = {"model": "local-completions", "model_args": model_args, "tasks": tasks}
+    if limit is not None:
+        kwargs["limit"] = limit
+    return evaluator.simple_evaluate(**kwargs)
+
+
+def error_result(exc: BaseException) -> dict:
+    return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def prompt_corpus_help() -> str:
+    lines = ["prompt corpora:"]
+    for name, spec in sorted(BENCHMARK_PROMPT_CORPORA.items()):
+        hf_name = spec["path"] if spec["name"] is None else f"{spec['path']}:{spec['name']}"
+        lines.append(f"  {name}: {hf_name} [{spec['split']}] - {spec['summary']}")
+    return "\n".join(lines)
+
+
+def benchmark_output_path(path: Path | None, model_a: str, model_b: str) -> Path:
+    if path is None:
+        path = Path(f"{model_a.replace('/', '_')}-vs-{model_b.replace('/', '_')}.json")
+    if path.parent == Path("."):
+        return BENCHMARK_OUTPUT_DIR / path
+    return path
+
+
+def load_benchmark_model(name: str, interval: float) -> None:
+    job = request("POST", "/control/models/load-async", {"name": name})
+    if print_load_progress(job, interval, False):
+        raise RuntimeError(f"failed to load model '{name}'")
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    check_benchmark_deps(args.skip_quality)
+    if args.repetitions < 1:
+        raise SystemExit("--repetitions must be at least 1")
+    if args.max_new_tokens < 1:
+        raise SystemExit("--max-new-tokens must be at least 1")
+    if args.prompt_limit < 1:
+        raise SystemExit("--prompt-limit must be at least 1")
+    if args.prompt_min_chars < 0:
+        raise SystemExit("--prompt-min-chars must be at least 0")
+    if args.prompt_max_chars < 0:
+        raise SystemExit("--prompt-max-chars must be at least 0")
+    prompt_source, prompts = resolve_benchmark_prompts(args)
+    task_source, tasks = ("skipped", []) if args.skip_quality else resolve_benchmark_tasks(args)
+    record_a, record_b = load_benchmark_records(args.model_a, args.model_b)
+    report = {
+        "created_at": time.time(),
+        "params": {
+            "prompt_source": prompt_source,
+            "task_source": task_source,
+            "prompt_count": len(prompts),
+            "prompt_limit": args.prompt_limit,
+            "prompt_min_chars": args.prompt_min_chars,
+            "prompt_max_chars": args.prompt_max_chars,
+            "tasks": tasks,
+            "repetitions": args.repetitions,
+            "max_new_tokens": args.max_new_tokens,
+            "task_limit": args.task_limit,
+        },
+        "model_a": benchmark_model_info(record_a),
+        "model_b": benchmark_model_info(record_b),
+        "benchmarks": {"speed": {}, "quality": {}, "token_delta": {"status": "pending"}},
+    }
+    exit_code = 0
+    completions: dict[str, dict] = {}
+    for side, record in (("model_a", record_a), ("model_b", record_b)):
+        name = record["name"]
+        try:
+            print(f"loading {side}: {name}", file=sys.stderr, flush=True)
+            load_benchmark_model(name, args.load_interval)
+            report[side]["status"] = "ok"
+            print(f"running prompt corpus for {side}: {name}", file=sys.stderr, flush=True)
+            completion_result = run_completion_benchmark(name, prompts, args.repetitions, 1)
+            completions[side] = completion_result
+            report["benchmarks"]["speed"][side] = {
+                key: completion_result[key]
+                for key in ("status", "totals", "latency_seconds", "prompt_tokens_per_second")
+            }
+            if args.skip_quality:
+                report["benchmarks"]["quality"][side] = {"status": "skipped"}
+            else:
+                print(f"running lm_eval for {side}: {name}", file=sys.stderr, flush=True)
+                tokenizer = benchmark_tokenizer_ref(record)
+                report["benchmarks"]["quality"][side] = {
+                    "status": "ok",
+                    "results": run_lm_eval(name, tokenizer, tasks, args.task_limit, args.max_new_tokens),
+                }
+        except Exception as exc:  # noqa: BLE001
+            exit_code = 1
+            result = error_result(exc)
+            report[side]["status"] = "error"
+            report[side]["error"] = result["error"]
+            report["benchmarks"]["speed"].setdefault(side, result)
+            report["benchmarks"]["quality"].setdefault(side, result)
+            print(f"{side} failed: {result['error']}", file=sys.stderr, flush=True)
+            break
+    if "model_a" in completions and "model_b" in completions:
+        report["benchmarks"]["token_delta"] = token_delta(completions["model_a"], completions["model_b"])
+    elif exit_code:
+        report["benchmarks"]["token_delta"] = {"status": "error", "error": "both model prompt runs did not complete"}
+    output = json.dumps(report, indent=2) + "\n"
+    output_path = benchmark_output_path(args.output, args.model_a, args.model_b)
+    if output_path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(output, encoding="utf-8")
+        print(f"wrote {output_path}", file=sys.stderr)
+    else:
+        print(output, end="")
+    return exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Call the local vLLM control API")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -712,7 +1270,6 @@ def build_parser() -> argparse.ArgumentParser:
     add = subparsers.add_parser("add")
     add.add_argument("name")
     add.add_argument("load_target")
-    add.add_argument("--alias")
     add.add_argument("--source-model")
     add.add_argument("--quant-variant")
     add.add_argument("--tokenizer")
@@ -744,9 +1301,27 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--no-stream", action="store_true", help="Use the old blocking load request")
     load.add_argument("--interval", type=float, default=5.0, help="Progress polling interval in seconds")
     load.add_argument("--json", action="store_true", help="Print the final load job JSON after the concise status")
-    load.add_argument("--vram-budget", type=float, help="Temporary GPU memory utilization fraction for this load")
-    load.add_argument("--vram-budget-gb", type=float, help="Temporary GPU memory budget in GiB for this load")
-    load.add_argument("--kv-cache-gb", type=float, help="Temporary explicit KV cache size in GiB for this load")
+    load.add_argument(
+        "--vram-budget",
+        "--gpu-memory-utilization",
+        dest="vram_budget",
+        type=float,
+        help="Temporary GPU memory utilization fraction for this load",
+    )
+    load.add_argument(
+        "--vram-budget-gb",
+        "--gpu-memory-budget-gb",
+        dest="vram_budget_gb",
+        type=float,
+        help="Temporary GPU memory budget in GiB for this load",
+    )
+    load.add_argument(
+        "--kv-cache-gb",
+        "--kv-cache-memory-gb",
+        dest="kv_cache_gb",
+        type=float,
+        help="Temporary explicit KV cache size in GiB for this load",
+    )
     load.add_argument("--attention-backend", help="Temporary attention backend for this load")
     load.add_argument("--moe-backend", help="Temporary MoE backend for this load")
     load.add_argument("--kv-cache-dtype", help="Temporary KV cache dtype for this load")
@@ -790,6 +1365,35 @@ def build_parser() -> argparse.ArgumentParser:
     overhead_report.add_argument("--vram-budget-gb", type=float)
     overhead_report.add_argument("--kv-cache-gb", type=float)
     overhead_report.set_defaults(func=cmd_overhead_report)
+
+    subparsers.add_parser("benchmark-prompt-corpora").set_defaults(
+        func=lambda _: print(json.dumps(BENCHMARK_PROMPT_CORPORA, indent=2)) or 0
+    )
+
+    benchmark = subparsers.add_parser(
+        "benchmark",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=prompt_corpus_help(),
+    )
+    benchmark.add_argument("model_a")
+    benchmark.add_argument("model_b")
+    benchmark.add_argument("--prompt-corpus", default="wikitext2", choices=sorted(BENCHMARK_PROMPT_CORPORA))
+    benchmark.add_argument("--prompt-limit", type=int, default=32, help="Number of corpus texts to use")
+    benchmark.add_argument("--prompt-min-chars", type=int, default=200, help="Skip corpus texts shorter than this")
+    benchmark.add_argument("--prompt-max-chars", type=int, default=12000, help="Truncate corpus texts to this many chars; 0 disables")
+    benchmark.add_argument(
+        "--tasks",
+        default="hellaswag",
+        metavar="TASKS",
+        help=f"Comma-separated lm_eval task names; common: {', '.join(BENCHMARK_TASK_EXAMPLES)}",
+    )
+    benchmark.add_argument("--repetitions", type=int, default=3)
+    benchmark.add_argument("--max-new-tokens", type=int, default=128)
+    benchmark.add_argument("--task-limit", type=int, help="Limit examples per lm_eval task")
+    benchmark.add_argument("--load-interval", type=float, default=5.0, help="Model-load progress polling interval in seconds")
+    benchmark.add_argument("--skip-quality", action="store_true", help="Run prompt corpus benchmark only")
+    benchmark.add_argument("--output", type=Path, help=f"Report file name or path; bare names go under {BENCHMARK_OUTPUT_DIR}")
+    benchmark.set_defaults(func=cmd_benchmark)
 
     return parser
 

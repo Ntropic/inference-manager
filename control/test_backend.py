@@ -12,7 +12,6 @@ def test_runtime_env_explicit_kv_cache_memory_clears_gpu_budget(tmp_path) -> Non
     manager.write_runtime(
         {
             "name": "example",
-            "alias": "example",
             "load_target": "org/example",
             "dtype": "auto",
             "max_model_len": 32768,
@@ -28,6 +27,27 @@ def test_runtime_env_explicit_kv_cache_memory_clears_gpu_budget(tmp_path) -> Non
     assert runtime["VLLM_GPU_MEMORY_BUDGET_GB"] == ""
 
 
+def test_runtime_env_encodes_extra_vllm_args(tmp_path) -> None:
+    env_path = tmp_path / ".env"
+    runtime_path = tmp_path / ".env.vllm-runtime"
+    env_path.write_text("", encoding="utf-8")
+    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
+    manager.write_runtime(
+        {
+            "name": "example",
+            "load_target": "org/example",
+            "dtype": "auto",
+            "max_model_len": "auto",
+            "vllm_args": {"hf-overrides": {"diffusion_sampler": "entropy_bound"}, "bool-flag": True},
+        }
+    )
+
+    runtime = parse_env(runtime_path)
+    assert runtime["VLLM_EXTRA_ARGS"] == (
+        '{"hf-overrides": {"diffusion_sampler": "entropy_bound"}, "bool-flag": true}'
+    )
+
+
 def test_runtime_env_auto_max_model_len_is_not_passed_to_backend(tmp_path) -> None:
     env_path = tmp_path / ".env"
     runtime_path = tmp_path / ".env.vllm-runtime"
@@ -37,7 +57,6 @@ def test_runtime_env_auto_max_model_len_is_not_passed_to_backend(tmp_path) -> No
     manager.write_runtime(
         {
             "name": "example",
-            "alias": "example",
             "load_target": "org/example",
             "dtype": "auto",
             "max_model_len": "auto",
@@ -75,7 +94,7 @@ def test_unloaded_launch_status_has_no_identity() -> None:
     ) is None
 
 
-def test_wait_ready_ignores_same_alias_from_previous_backend(tmp_path, monkeypatch) -> None:
+def test_wait_ready_ignores_same_load_target_from_previous_backend(tmp_path, monkeypatch) -> None:
     env_path = tmp_path / ".env"
     runtime_path = tmp_path / ".env.vllm-runtime"
     env_path.write_text("", encoding="utf-8")

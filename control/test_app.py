@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import sys
 import types
+import os
 
 import pytest
 import yaml
@@ -17,6 +18,7 @@ sys.modules.setdefault(
 )
 
 from .app import apply_load_overrides
+from .app import resolve_huggingface_token
 
 
 def test_load_override_replaces_speculative_config() -> None:
@@ -105,7 +107,6 @@ def test_load_overrides_do_not_modify_models_yaml(tmp_path) -> None:
     stored = {
         "models": {
             "example": {
-                "alias": "example",
                 "load_target": "org/example",
                 "attention_backend": "FLASHINFER",
                 "moe_backend": "flashinfer_cutlass",
@@ -127,3 +128,24 @@ def test_load_overrides_do_not_modify_models_yaml(tmp_path) -> None:
 
     assert record["attention_backend"] == "TRITON_ATTN"
     assert models_path.read_text(encoding="utf-8") == original_text
+
+
+def test_resolve_huggingface_token_prefers_env_file(monkeypatch) -> None:
+    env = {"HUGGING_FACE_HUB_TOKEN": "from_env_file", "HF_TOKEN": "fallback"}
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "from_process")
+    monkeypatch.setenv("HF_TOKEN", "from_hf_token")
+    assert resolve_huggingface_token(env) == "from_env_file"
+
+
+def test_resolve_huggingface_token_falls_back_to_process_env(monkeypatch) -> None:
+    env = {}
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "from_process")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    assert resolve_huggingface_token(env) == "from_process"
+
+
+def test_resolve_huggingface_token_falls_back_to_hf_token(monkeypatch) -> None:
+    env = {}
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "legacy_token")
+    assert resolve_huggingface_token(env) == "legacy_token"

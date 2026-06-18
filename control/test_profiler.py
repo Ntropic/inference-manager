@@ -76,72 +76,75 @@ def test_progress_message_uses_unknown_eta_before_first_case() -> None:
     ) == "progress: [--------------------] 0/10 ok=0 failed=0 skipped=0 eta=-- elapsed=5s"
 
 
-def test_backend_matrix_contains_thirty_cases() -> None:
-    cases = PROFILER["build_cases"](
-        ["FLASHINFER", "TRITON_ATTN"],
-        [
-            "flashinfer_trtllm",
-            "flashinfer_cutedsl",
-            "flashinfer_cutlass",
-            "cutlass",
-            "marlin",
-        ],
-        [None],
-        [0, 1, 2],
-    )
-
-    assert len(cases) == 30
-    assert cases[0] == ("FLASHINFER", "flashinfer_trtllm", None, 0, None, None)
-    assert cases[-1] == ("TRITON_ATTN", "marlin", None, 2, None, None)
-
-
-def test_backend_matrix_varies_tokens_then_mtp_moe_then_target_moe_then_attention() -> None:
-    cases = PROFILER["build_cases"](
-        ["FLASHINFER", "TRITON_ATTN"],
-        ["flashinfer_b12x", "marlin"],
-        ["flashinfer_cutlass", "triton"],
-        [0, 1, 2],
-    )
-
-    assert cases[:5] == [
-        ("FLASHINFER", "flashinfer_b12x", None, 0, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "flashinfer_cutlass", 1, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "flashinfer_cutlass", 2, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "triton", 1, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "triton", 2, None, None),
-    ]
-    assert cases[5][1] == "marlin"
-    assert cases[10][0] == "TRITON_ATTN"
-    assert len(cases) == 20
-
-
-def test_mtp_zero_baseline_is_not_duplicated_per_drafter_backend() -> None:
-    cases = PROFILER["build_cases"](
-        ["FLASHINFER"],
-        ["flashinfer_b12x"],
-        ["flashinfer_cutlass", "triton", "flashinfer_trtllm"],
-        [0],
-    )
-
-    assert cases == [("FLASHINFER", "flashinfer_b12x", None, 0, None, None)]
-
-
-def test_backend_matrix_allows_no_moe_backend_for_dense_models() -> None:
-    cases = PROFILER["build_cases_with_kv"](
-        ["FLASHINFER", "TRITON_ATTN"],
-        [None],
-        [None],
-        [0, 1],
-        [None],
-        [None],
+def test_load_matrix_builds_cartesian_product_in_argument_order() -> None:
+    cases = PROFILER["build_load_cases"](
+        {
+            "attention-backend": ["FLASHINFER", "TRITON_ATTN"],
+            "moe-backend": ["flashinfer_b12x", "marlin"],
+            "speculative-tokens": ["0", "1"],
+        }
     )
 
     assert cases == [
-        ("FLASHINFER", None, None, 0, None, None),
-        ("FLASHINFER", None, None, 1, None, None),
-        ("TRITON_ATTN", None, None, 0, None, None),
-        ("TRITON_ATTN", None, None, 1, None, None),
+        {
+            "attention-backend": "FLASHINFER",
+            "moe-backend": "flashinfer_b12x",
+            "speculative-tokens": "0",
+        },
+        {
+            "attention-backend": "FLASHINFER",
+            "moe-backend": "flashinfer_b12x",
+            "speculative-tokens": "1",
+        },
+        {
+            "attention-backend": "FLASHINFER",
+            "moe-backend": "marlin",
+            "speculative-tokens": "0",
+        },
+        {
+            "attention-backend": "FLASHINFER",
+            "moe-backend": "marlin",
+            "speculative-tokens": "1",
+        },
+        {
+            "attention-backend": "TRITON_ATTN",
+            "moe-backend": "flashinfer_b12x",
+            "speculative-tokens": "0",
+        },
+        {
+            "attention-backend": "TRITON_ATTN",
+            "moe-backend": "flashinfer_b12x",
+            "speculative-tokens": "1",
+        },
+        {
+            "attention-backend": "TRITON_ATTN",
+            "moe-backend": "marlin",
+            "speculative-tokens": "0",
+        },
+        {
+            "attention-backend": "TRITON_ATTN",
+            "moe-backend": "marlin",
+            "speculative-tokens": "1",
+        },
     ]
+
+
+def test_empty_load_matrix_runs_one_default_case() -> None:
+    assert PROFILER["build_load_cases"]({}) == [{}]
+
+
+def test_mtp_skip_key_ignores_only_speculative_token_count() -> None:
+    first = {
+        "attention-backend": "FLASHINFER",
+        "moe-backend": "flashinfer_b12x",
+        "speculative-tokens": "0",
+        "mtp-moe-backend": "triton",
+    }
+    second = dict(first, **{"speculative-tokens": "2"})
+    different_drafter = dict(second, **{"mtp-moe-backend": "flashinfer_cutlass"})
+
+    assert PROFILER["mtp_skip_key"](first) == PROFILER["mtp_skip_key"](second)
+    assert PROFILER["mtp_skip_key"](second) != PROFILER["mtp_skip_key"](different_drafter)
 
 
 def test_config_is_moe_detects_moe_and_dense_configs() -> None:
@@ -163,58 +166,48 @@ def test_config_is_moe_detects_moe_and_dense_configs() -> None:
     )
 
 
-def test_dense_model_rejects_moe_backend_flags() -> None:
+def test_free_load_matrix_parses_all_loader_options() -> None:
     parser = PROFILER["build_parser"]()
-    args = SimpleNamespace(
-        model="dense",
-        moe_backends=["flashinfer_b12x"],
-        mtp_moe_backends=None,
-        case=None,
-        mtp_tokens=[0, 1],
+    args = PROFILER["parse_profiler_args"](
+        parser,
+        [
+            "model",
+            "--attention-backend",
+            "FLASHINFER",
+            "TRITON_ATTN",
+            "--speculative-tokens",
+            "0",
+            "2",
+            "--gpu-memory-utilization",
+            "0.80",
+            "0.90",
+        ],
     )
 
-    with pytest.raises(SystemExit):
-        PROFILER["validate_backend_matrix_for_model"](
-            parser,
-            PROFILER["DENSE_MODEL"],
-            args,
-        )
+    assert args.load_matrix == {
+        "attention-backend": ["FLASHINFER", "TRITON_ATTN"],
+        "speculative-tokens": ["0", "2"],
+        "gpu-memory-utilization": ["0.80", "0.90"],
+    }
 
 
-def test_moe_model_requires_mtp_moe_backend_when_mtp_is_enabled() -> None:
+def test_old_plural_matrix_flags_are_canonicalized() -> None:
     parser = PROFILER["build_parser"]()
-    args = SimpleNamespace(
-        model="moe",
-        moe_backends=["flashinfer_b12x"],
-        mtp_moe_backends=None,
-        case=None,
-        mtp_tokens=[0, 1],
+    args = PROFILER["parse_profiler_args"](
+        parser,
+        [
+            "model",
+            "--attention-backends",
+            "FLASHINFER",
+            "--mtp-tokens",
+            "0",
+        ],
     )
 
-    with pytest.raises(SystemExit):
-        PROFILER["validate_backend_matrix_for_model"](
-            parser,
-            PROFILER["MOE_MODEL"],
-            args,
-        )
-
-
-def test_backend_matrix_expands_kv_cache_dimensions() -> None:
-    cases = PROFILER["build_cases_with_kv"](
-        ["FLASHINFER"],
-        ["flashinfer_b12x"],
-        ["triton"],
-        [0, 1],
-        ["fp8_e4m3", "turboquant_k8v4"],
-        ["HND"],
-    )
-
-    assert cases == [
-        ("FLASHINFER", "flashinfer_b12x", None, 0, "fp8_e4m3", "HND"),
-        ("FLASHINFER", "flashinfer_b12x", "triton", 1, "fp8_e4m3", "HND"),
-        ("FLASHINFER", "flashinfer_b12x", None, 0, "turboquant_k8v4", "HND"),
-        ("FLASHINFER", "flashinfer_b12x", "triton", 1, "turboquant_k8v4", "HND"),
-    ]
+    assert args.load_matrix == {
+        "attention-backend": ["FLASHINFER"],
+        "speculative-tokens": ["0"],
+    }
 
 
 def test_explicit_cases_preserve_order_and_remove_duplicates() -> None:
@@ -248,74 +241,56 @@ def test_explicit_cases_expand_across_mtp_moe_backends() -> None:
     ]
 
 
+def test_wait_for_control_includes_http_error_body() -> None:
+    class FakeResponse:
+        status_code = 400
+        url = "http://control/control/models"
+        text = """{"error": "'name'"}"""
+
+        def raise_for_status(self):
+            raise PROFILER["requests"].HTTPError(
+                "400 Client Error: Bad Request for url: http://control/control/models",
+                response=self,
+            )
+
+    globals_ = PROFILER["wait_for_control"].__globals__
+    original_get = globals_["requests"].get
+    calls = 0
+
+    def fake_get(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return FakeResponse()
+
+    globals_["requests"].get = fake_get
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            PROFILER["wait_for_control"]("http://control", 120)
+    finally:
+        globals_["requests"].get = original_get
+
+    assert calls == 1
+    assert """response: {"error": "'name'"}""" in str(exc_info.value)
+
+
 def test_phase_metrics_use_prefill_and_decode_histogram_deltas() -> None:
     model = "qwen3.6:35b"
     before = "".join(
         [
-            metric_line(
-                "vllm:request_prefill_kv_computed_tokens_sum",
-                100,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_prefill_time_seconds_sum",
-                2,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:generation_tokens_total",
-                20,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_decode_time_seconds_count",
-                4,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_decode_time_seconds_sum",
-                1,
-                model_name=model,
-                engine_index="0",
-            ),
+            metric_line("vllm:request_prefill_kv_computed_tokens_sum", 100, model_name=model),
+            metric_line("vllm:request_prefill_time_seconds_sum", 2, model_name=model),
+            metric_line("vllm:generation_tokens_total", 20, model_name=model),
+            metric_line("vllm:request_decode_time_seconds_count", 4, model_name=model),
+            metric_line("vllm:request_decode_time_seconds_sum", 1, model_name=model),
         ]
     )
     after = "".join(
         [
-            metric_line(
-                "vllm:request_prefill_kv_computed_tokens_sum",
-                700,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_prefill_time_seconds_sum",
-                4,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:generation_tokens_total",
-                50,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_decode_time_seconds_count",
-                7,
-                model_name=model,
-                engine_index="0",
-            ),
-            metric_line(
-                "vllm:request_decode_time_seconds_sum",
-                4,
-                model_name=model,
-                engine_index="0",
-            ),
+            metric_line("vllm:request_prefill_kv_computed_tokens_sum", 700, model_name=model),
+            metric_line("vllm:request_prefill_time_seconds_sum", 4, model_name=model),
+            metric_line("vllm:generation_tokens_total", 50, model_name=model),
+            metric_line("vllm:request_decode_time_seconds_count", 7, model_name=model),
+            metric_line("vllm:request_decode_time_seconds_sum", 4, model_name=model),
         ]
     )
 
@@ -695,6 +670,22 @@ def test_result_table_row_exposes_status_cell() -> None:
     assert PROFILER["result_table_row"](result)[PROFILER["RESULT_TABLE_STATUS_INDEX"]] == "ok"
 
 
+def test_result_table_row_shows_no_mtp_moe_for_mtp_zero() -> None:
+    result = PROFILER["failed_result"](
+        "case",
+        "model",
+        "FLASHINFER",
+        "flashinfer_b12x",
+        0,
+        "",
+        mtp_moe_backend="triton",
+    )
+
+    row = PROFILER["result_table_row"](result)
+
+    assert row[2] == "-"
+
+
 def test_result_table_row_failure_status_excludes_error_details() -> None:
     result = PROFILER["failed_result"](
         "case",
@@ -710,101 +701,28 @@ def test_result_table_row_failure_status_excludes_error_details() -> None:
     assert "secret backend failure" not in row
 
 
-def test_prompts_are_case_independent_for_acceptance_comparison() -> None:
-    first = PROFILER["make_prompt"]("tg", "FLASHINFER__flashinfer_b12x__mtp2", 1, 512)
-    second = PROFILER["make_prompt"]("tg", "TRITON_ATTN__flashinfer_cutlass__mtp2", 1, 512)
-
-    assert first == second
-    assert "FLASHINFER" not in first
-    assert "TRITON_ATTN" not in first
-
-
-def test_request_mode_stops_after_first_failed_run(tmp_path: Path) -> None:
-    calls = 0
-
-    def fail_completion(*args: object, **kwargs: object) -> object:
-        nonlocal calls
-        calls += 1
-        raise RuntimeError("request failed")
-
-    globals_ = PROFILER["run_request_mode"].__globals__
-    original_get_text = globals_["get_text"]
-    original_send_completion = globals_["send_completion"]
-    globals_["get_text"] = lambda *args, **kwargs: ""
-    globals_["send_completion"] = fail_completion
-    try:
-        result = PROFILER["run_request_mode"](
-            "http://control",
-            "model",
-            "case",
-            "tg",
-            3,
-            512,
-            128,
-            0,
-            tmp_path,
-        )
-    finally:
-        globals_["get_text"] = original_get_text
-        globals_["send_completion"] = original_send_completion
-
-    assert calls == 1
-    assert result["runs_ok"] == 0
-    assert result["errors"] == ["RuntimeError: request failed"]
-
-
-def test_request_mode_skips_error_log_when_requested(tmp_path: Path) -> None:
-    def fail_completion(*args: object, **kwargs: object) -> object:
-        raise RuntimeError("secret request failure")
-
-    globals_ = PROFILER["run_request_mode"].__globals__
-    original_get_text = globals_["get_text"]
-    original_send_completion = globals_["send_completion"]
-    globals_["get_text"] = lambda *args, **kwargs: ""
-    globals_["send_completion"] = fail_completion
-    try:
-        result = PROFILER["run_request_mode"](
-            "http://control",
-            "model",
-            "case",
-            "tg",
-            3,
-            512,
-            128,
-            0,
-            tmp_path,
-            no_log_output=True,
-        )
-    finally:
-        globals_["get_text"] = original_get_text
-        globals_["send_completion"] = original_send_completion
-
-    assert result["runs_ok"] == 0
-    assert result["errors"] == [PROFILER["LOG_OUTPUT_DISABLED"]]
-    assert not (tmp_path / "tg").exists()
-    assert not (tmp_path / "tg" / "run-1.error.txt").exists()
-
-
 def test_load_model_omits_moe_backend_when_unset() -> None:
     globals_ = PROFILER["load_model"].__globals__
-    original_run = globals_["subprocess"].run
+    original_run = globals_["run_streamed_command"]
     captured: dict[str, object] = {}
 
-    def fake_run(command, **kwargs):
+    def fake_run(command, timeout, stream_output=False):
         captured["command"] = command
-        captured["kwargs"] = kwargs
+        captured["timeout"] = timeout
+        captured["stream_output"] = stream_output
         return PROFILER["subprocess"].CompletedProcess(command, 0, "")
 
-    globals_["subprocess"].run = fake_run
+    globals_["run_streamed_command"] = fake_run
     try:
         PROFILER["load_model"](
             "qwen3.6:27b",
-            attention_backend="FLASHINFER",
-            moe_backend=None,
-            mtp_tokens=1,
+            {
+                "attention-backend": "FLASHINFER",
+                "speculative-tokens": "1",
+            },
         )
     finally:
-        globals_["subprocess"].run = original_run
+        globals_["run_streamed_command"] = original_run
 
     command = captured["command"]
     assert "--attention-backend" in command
@@ -827,27 +745,29 @@ def test_run_case_skips_failed_load_logs_when_requested(tmp_path: Path) -> None:
             SimpleNamespace(
                 model="model",
                 load_timeout=1,
-                no_log_output=True,
+                no_save=True,
                 pp_tokens=512,
                 tg_tokens=128,
                 runs=1,
                 temperature=0,
             ),
             "http://control",
-            "FLASHINFER",
-            "flashinfer_b12x",
-            None,
-            0,
-            None,
-            None,
+            {
+                "attention-backend": "FLASHINFER",
+                "moe-backend": "flashinfer_b12x",
+                "speculative-tokens": "0",
+            },
             tmp_path,
         )
     finally:
         globals_["load_model"] = original_load_model
 
-    case_dir = tmp_path / "FLASHINFER__flashinfer_b12x__mtp0"
+    case_dir = (
+        tmp_path
+        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-tokens-0"
+    )
     assert result["status"] == "load_failed"
-    assert result["failure_reason"] == PROFILER["LOG_OUTPUT_DISABLED"]
+    assert result["failure_reason"] == "ValueError: secret backend failure"
     assert result["exception"] == ""
     assert not case_dir.exists()
     assert not (case_dir / "load.log").exists()
@@ -886,25 +806,27 @@ def test_run_case_skips_successful_load_log_when_requested(tmp_path: Path) -> No
             SimpleNamespace(
                 model="model",
                 load_timeout=1,
-                no_log_output=True,
+                no_save=True,
                 pp_tokens=8,
                 tg_tokens=2,
                 runs=1,
                 temperature=0,
             ),
             "http://control",
-            "FLASHINFER",
-            "flashinfer_b12x",
-            None,
-            0,
-            None,
-            None,
+            {
+                "attention-backend": "FLASHINFER",
+                "moe-backend": "flashinfer_b12x",
+                "speculative-tokens": "0",
+            },
             tmp_path,
         )
     finally:
         globals_.update(originals)
 
-    case_dir = tmp_path / "FLASHINFER__flashinfer_b12x__mtp0"
+    case_dir = (
+        tmp_path
+        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-tokens-0"
+    )
     assert result["status"] == "ok"
     assert result["kv_cache_dtype"] == "fp8_e4m3"
     assert result["kv_cache_layout"] == "HND"
@@ -912,10 +834,10 @@ def test_run_case_skips_successful_load_log_when_requested(tmp_path: Path) -> No
     assert not (case_dir / "load.log").exists()
 
 
-def test_model_alias_is_in_default_directory_and_result_filenames(
+def test_model_name_is_in_default_directory_and_result_filenames(
     tmp_path: Path,
 ) -> None:
-    slug = PROFILER["model_alias_slug"]("qwen3.6:35b")
+    slug = PROFILER["model_slug"]("qwen3.6:35b")
     paths = PROFILER["result_paths"](tmp_path, "qwen3.6:35b")
 
     assert slug == "qwen3.6_35b"
@@ -929,7 +851,7 @@ def test_model_alias_is_in_default_directory_and_result_filenames(
     }
 
 
-def test_no_log_output_writes_only_results_and_table(tmp_path: Path) -> None:
+def test_no_save_does_not_write_result_artifacts(tmp_path: Path) -> None:
     artifacts = PROFILER["result_paths"](tmp_path, "model")
     result = PROFILER["failed_result"](
         "case",
@@ -937,16 +859,11 @@ def test_no_log_output_writes_only_results_and_table(tmp_path: Path) -> None:
         "FLASHINFER",
         "flashinfer_b12x",
         0,
-        PROFILER["LOG_OUTPUT_DISABLED"],
+        "backend unsupported",
     )
 
-    PROFILER["write_results"](artifacts["results"], [result])
-    PROFILER["write_results_table"](artifacts["table"], [result])
-
-    assert artifacts["results"].exists()
-    assert artifacts["table"].exists()
+    assert result["failure_reason"] == "backend unsupported"
+    assert not artifacts["results"].exists()
+    assert not artifacts["table"].exists()
     assert not artifacts["exceptions"].exists()
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "model-results.tsv",
-        "model-table.txt",
-    ]
+    assert list(tmp_path.iterdir()) == []

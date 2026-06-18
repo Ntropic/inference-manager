@@ -94,6 +94,7 @@ class BackendManager:
             "VLLM_ATTENTION_BACKEND": str(record.get("attention_backend") or defaults.get("VLLM_ATTENTION_BACKEND") or ""),
             "VLLM_KV_CACHE_LAYOUT": str(record.get("kv_cache_layout") or defaults.get("VLLM_KV_CACHE_LAYOUT") or ""),
             "VLLM_MOE_BACKEND": str(record.get("moe_backend") or ""),
+            "VLLM_LAUNCH_ENV": json.dumps(record.get("launch_env") or {}),
             "VLLM_ENABLE_PREFIX_CACHING": "true" if record.get("enable_prefix_caching") else "",
             "VLLM_ENABLE_CHUNKED_PREFILL": "true" if record.get("enable_chunked_prefill") else "",
             "VLLM_ASYNC_SCHEDULING": "true" if record.get("async_scheduling") else "",
@@ -104,6 +105,7 @@ class BackendManager:
             "VLLM_SPECULATIVE_CONFIG": json.dumps(record["speculative_config"])
             if isinstance(record.get("speculative_config"), (dict, list))
             else str(record.get("speculative_config") or ""),
+            "VLLM_EXTRA_ARGS": json.dumps(record.get("vllm_args") or {}),
             "VLLM_TRUST_REMOTE_CODE": "true" if record.get("trust_remote_code") else "",
         }
         write_env(self.runtime_env_path, next_values)

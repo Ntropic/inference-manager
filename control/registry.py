@@ -5,7 +5,7 @@ from typing import Any
 
 import yaml
 
-from .cache import cache_summary
+from .cache import cache_summary, resolve_cache_path
 from .schemas import normalize_model_defaults, normalize_model_payload, served_names
 
 
@@ -54,7 +54,9 @@ class Registry:
     def save(self, data: dict[str, Any]) -> None:
         models = {}
         for name, record in data.get("models", {}).items():
-            models[name] = {key: value for key, value in record.items() if key != "name"}
+            models[name] = {
+                key: value for key, value in record.items() if key not in {"name", "alias"}
+            }
         output = {"defaults": data.get("defaults", {}), "models": models}
         self.path.write_text(yaml.safe_dump(output, sort_keys=False), encoding="utf-8")
 
@@ -73,10 +75,6 @@ class Registry:
                 raise RegistryError(f"model name '{record['name']}' already exists")
             if existing["load_target"] == record["load_target"]:
                 raise RegistryError(f"load_target '{record['load_target']}' already exists")
-            if record.get("alias") and existing.get("alias") == record["alias"]:
-                raise RegistryError(f"alias '{record['alias']}' already exists")
-            if record.get("alias") and existing["load_target"] == record["alias"]:
-                raise RegistryError(f"alias '{record['alias']}' conflicts with another load_target")
 
     def add_model(self, record: dict[str, Any]) -> dict[str, Any]:
         normalized = normalize_model_payload(record)
@@ -135,7 +133,7 @@ class Registry:
                 cache_paths = record.get("cache_paths") or []
                 if not cache_paths:
                     continue
-                missing = [rel for rel in cache_paths if not (self.cache_root / rel).exists()]
+                missing = [rel for rel in cache_paths if not resolve_cache_path(self.cache_root, rel).exists()]
                 if missing:
                     removed.append(name)
                     del data["models"][name]
@@ -150,7 +148,7 @@ class Registry:
         models = []
         for name, record in sorted(data["models"].items()):
             payload = self._merged_record(name, record)
-            payload["served_names"] = served_names(record)
+            payload["served_names"] = served_names(payload)
             cache_paths = record.get("cache_paths", [])
             payload["cache"] = dict(cache_summary(self.cache_root, record), recorded=bool(cache_paths))
             payload["cached"] = payload["cache"]["complete"]

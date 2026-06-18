@@ -1,0 +1,24 @@
+[Unit]
+Description=Native vLLM runtime supervisor
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/vllm/vllm
+EnvironmentFile=/home/vllm/vllm/.env
+Environment=CONTROL_ROOT=/home/vllm/vllm
+Environment=VLLM_STATUS_FILE=/home/vllm/vllm/run/backend-status.json
+Environment=VLLM_RUNTIME_ENV_FILE=/home/vllm/vllm/.env.vllm-runtime
+Environment=HF_HUB_CACHE=/home/vllm/vllm/hf-cache
+Environment=PRUNED_MODELS_DIR=/home/vllm/vllm/pruned-models
+Environment=CUDA_HOME=/opt/cuda
+Environment=CUDA_PATH=/opt/cuda
+Environment=CC=/usr/bin/gcc-15
+Environment=CXX=/usr/bin/g++-15
+Environment=CUDAHOSTCXX=/usr/bin/g++-15
+Environment=PATH=/opt/cuda/bin:/home/vllm/vllm/.venv-runtime/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/vllm/vllm/.venv-runtime/bin/python /home/vllm/vllm/control/start_vllm.py
+Restart=no
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

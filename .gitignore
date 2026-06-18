@@ -3,8 +3,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv*/
+.build/
+.wheelhouse/
 hf-cache/
+pruned-models
+benchmark-results/
 profiles/
 run/
+control/run/
+install_log
 screenlog.*
-

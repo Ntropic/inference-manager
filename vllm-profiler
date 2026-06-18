@@ -52,13 +52,28 @@ RESULT_FIELDS = [
     "accept_rate",
     "mean_accept_len",
 ]
-LOG_OUTPUT_DISABLED = "log output disabled by --no-log-output"
 RESULT_TABLE_STATUS_INDEX = 5
 MOE_MODEL = "moe"
 DENSE_MODEL = "dense"
 UNKNOWN_MODEL = "unknown"
 ACTIVE_PROGRESS_WIDTH = 0
 ACTIVE_PROGRESS_MESSAGE = ""
+LOAD_MATRIX_ALIASES = {
+    "attention-backends": "attention-backend",
+    "moe-backends": "moe-backend",
+    "mtp-tokens": "speculative-tokens",
+    "mtp-moe-backends": "mtp-moe-backend",
+    "kv-cache-dtypes": "kv-cache-dtype",
+    "kv-cache-layouts": "kv-cache-layout",
+}
+RESULT_LOAD_OPTIONS = {
+    "attention-backend": "attention_backend",
+    "moe-backend": "moe_backend",
+    "mtp-moe-backend": "mtp_moe_backend",
+    "speculative-tokens": "mtp_tokens",
+    "kv-cache-dtype": "kv_cache_dtype",
+    "kv-cache-layout": "kv_cache_layout",
+}
 
 
 def log(message: str) -> None:
@@ -161,8 +176,14 @@ def configured_model_record(model: str) -> dict[str, Any]:
     if not models_path.exists():
         return {}
     data = yaml.safe_load(models_path.read_text(encoding="utf-8")) or {}
+    defaults = data.get("defaults") if isinstance(data, dict) else {}
     models = data.get("models") if isinstance(data, dict) else {}
-    record = models.get(model) if isinstance(models, dict) else {}
+    model_record = models.get(model) if isinstance(models, dict) else {}
+    record = {}
+    if isinstance(defaults, dict):
+        record.update(defaults)
+    if isinstance(model_record, dict):
+        record.update(model_record)
     return record if isinstance(record, dict) else {}
 
 
@@ -203,55 +224,56 @@ def classify_model(model: str) -> str:
     return UNKNOWN_MODEL
 
 
-def any_positive_mtp(mtp_tokens: list[int] | None) -> bool:
-    return bool(mtp_tokens) and any(token_count > 0 for token_count in mtp_tokens)
-
-
-def validate_backend_matrix_for_model(
-    parser: argparse.ArgumentParser,
-    model_kind: str,
-    args: argparse.Namespace,
-) -> None:
-    if model_kind == DENSE_MODEL:
-        if args.moe_backends:
-            parser.error(f"{args.model} is dense; do not pass --moe-backends")
-        if args.mtp_moe_backends:
-            parser.error(f"{args.model} is dense; do not pass --mtp-moe-backends")
-        if args.case:
-            parser.error(f"{args.model} is dense; use matrix flags instead of --case")
-        return
-
-    if model_kind != MOE_MODEL:
-        return
-
-    if not args.case and not args.moe_backends:
-        parser.error(f"{args.model} is MoE; provide --moe-backends")
-    if any_positive_mtp(args.mtp_tokens) and not args.mtp_moe_backends:
-        parser.error(
-            f"{args.model} is MoE and mtp-tokens includes values > 0; "
-            "provide --mtp-moe-backends"
-        )
-    if args.case:
-        positive_cases = any(non_negative_int(case[2]) > 0 for case in args.case)
-        if positive_cases and not args.mtp_moe_backends:
-            parser.error(
-                f"{args.model} is MoE and an explicit case has MTP > 0; "
-                "provide --mtp-moe-backends"
-            )
-
-
 def wait_for_control(base_url: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     last_error = "control endpoint did not respond"
     while time.monotonic() < deadline:
         try:
             response = requests.get(base_url + "/control/models", timeout=2)
-            response.raise_for_status()
-            return
+            if response.status_code < 400:
+                return
+            last_error = response_error_message(response)
+            if 400 <= response.status_code < 500:
+                raise RuntimeError(f"control endpoint rejected readiness check: {last_error}")
         except requests.RequestException as exc:
             last_error = str(exc)
-            time.sleep(1)
+        time.sleep(1)
     raise RuntimeError(f"control endpoint is unavailable after {timeout:.0f}s: {last_error}")
+
+
+def response_error_message(response: requests.Response) -> str:
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        message = str(exc)
+    else:
+        message = f"HTTP {response.status_code} response from {response.url}"
+    body = response.text.strip()
+    if body:
+        message = f"{message}; response: {body[:1000]}"
+    return message
+
+
+def backend_status_summary() -> str:
+    path = ROOT / "run" / "backend-status.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+
+    parts = []
+    for key in ("state", "stage", "load_target", "fatal_error", "root_cause_log", "last_log"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(f"{key}={value.strip()[:300]}")
+    gpu = payload.get("gpu_memory")
+    if isinstance(gpu, dict) and gpu.get("used_gib") is not None and gpu.get("total_gib") is not None:
+        parts.append(f"gpu={float(gpu['used_gib']):.2f}/{float(gpu['total_gib']):.2f} GiB")
+    if not parts:
+        return ""
+    return "backend status: " + "; ".join(parts)
 
 
 def start_compose(base_url: str, timeout: float, verbose: bool = True) -> None:
@@ -279,7 +301,13 @@ def start_compose(base_url: str, timeout: float, verbose: bool = True) -> None:
         stdout=None if verbose else subprocess.DEVNULL,
         stderr=None if verbose else subprocess.DEVNULL,
     )
-    wait_for_control(base_url, timeout)
+    try:
+        wait_for_control(base_url, timeout)
+    except RuntimeError as exc:
+        status = backend_status_summary()
+        if status:
+            raise RuntimeError(f"{exc}; {status}") from exc
+        raise
 
 
 def get_json(base_url: str, path: str) -> dict[str, Any]:
@@ -343,27 +371,6 @@ def metric_delta(
     )
 
 
-def metric_label_values(text: str, metric: str, label: str, model: str | None = None) -> set[str]:
-    values: set[str] = set()
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        name = line.split("{", 1)[0].split(None, 1)[0]
-        if name != metric or "{" not in line:
-            continue
-        label_text = line.split("{", 1)[1].split("}", 1)[0]
-        labels = {
-            key: normalize_label_value(value)
-            for key, value in LABEL_RE.findall(label_text)
-        }
-        if model is not None and labels.get("model_name", model) != model:
-            continue
-        if label in labels:
-            values.add(labels[label])
-    return values
-
-
 def phase_metrics(before: str, after: str, model: str) -> dict[str, float]:
     prefill_tokens = metric_delta(
         before,
@@ -406,6 +413,27 @@ def phase_metrics(before: str, after: str, model: str) -> dict[str, float]:
         "decode_seconds": decode_seconds,
         "tg_tps": decode_tokens / decode_seconds if decode_seconds > 0 else 0.0,
     }
+
+
+def metric_label_values(text: str, metric: str, label: str, model: str | None = None) -> set[str]:
+    values: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("{", 1)[0].split(None, 1)[0]
+        if name != metric or "{" not in line:
+            continue
+        label_text = line.split("{", 1)[1].split("}", 1)[0]
+        labels = {
+            key: normalize_label_value(value)
+            for key, value in LABEL_RE.findall(label_text)
+        }
+        if model is not None and labels.get("model_name", model) != model:
+            continue
+        if label in labels:
+            values.add(labels[label])
+    return values
 
 
 def speculative_metrics(
@@ -513,17 +541,9 @@ def run_request_mode(
     pp_tokens: int,
     tg_tokens: int,
     temperature: float,
-    output_dir: Path,
-    no_log_output: bool = False,
     mtp_tokens: int = 0,
 ) -> dict[str, Any]:
-    mode_dir = output_dir / mode
-    if not no_log_output:
-        mode_dir.mkdir(parents=True, exist_ok=True)
     before = get_text(base_url, "/metrics")
-    if not no_log_output:
-        (mode_dir / "before.prom").write_text(before, encoding="utf-8")
-
     runs_ok = 0
     wall_seconds = 0.0
     prompt_tokens = 0
@@ -532,8 +552,6 @@ def run_request_mode(
     max_tokens = 1 if mode == "pp" else tg_tokens
     for run in range(1, runs + 1):
         prompt = make_prompt(mode, case_name, run, pp_tokens)
-        if not no_log_output:
-            (mode_dir / f"prompt-{run}.txt").write_text(prompt, encoding="utf-8")
         try:
             payload, elapsed = send_completion(
                 base_url,
@@ -543,33 +561,14 @@ def run_request_mode(
                 temperature,
             )
         except Exception as exc:  # noqa: BLE001
-            if no_log_output:
-                errors.append(LOG_OUTPUT_DISABLED)
-            else:
-                errors.append(f"{type(exc).__name__}: {exc}")
-                (mode_dir / f"run-{run}.error.txt").write_text(
-                    errors[-1] + "\n",
-                    encoding="utf-8",
-                )
+            errors.append(f"{type(exc).__name__}: {exc}")
             break
         runs_ok += 1
         wall_seconds += elapsed
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         prompt_tokens += int(usage.get("prompt_tokens") or 0)
         generation_tokens += int(usage.get("completion_tokens") or 0)
-        if not no_log_output:
-            (mode_dir / f"run-{run}.json").write_text(
-                json.dumps(payload, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            (mode_dir / f"run-{run}.timing.json").write_text(
-                json.dumps({"elapsed_seconds": elapsed}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-
     after = get_text(base_url, "/metrics")
-    if not no_log_output:
-        (mode_dir / "after.prom").write_text(after, encoding="utf-8")
     return {
         "runs_ok": runs_ok,
         "wall_seconds": wall_seconds,
@@ -582,80 +581,25 @@ def run_request_mode(
 
 
 def case_slug(
-    attention_backend: str,
-    moe_backend: str | None,
-    mtp_tokens: int,
-    mtp_moe_backend: str | None = None,
-    kv_cache_dtype: str | None = None,
-    kv_cache_layout: str | None = None,
+    load_args: dict[str, str] | None = None,
 ) -> str:
-    raw = f"{attention_backend}"
-    if moe_backend:
-        raw += f"__{moe_backend}"
-    raw += f"__mtp{mtp_tokens}"
-    if mtp_moe_backend:
-        raw += f"__mtpmoe-{mtp_moe_backend}"
-    if kv_cache_dtype:
-        raw += f"__kv-{kv_cache_dtype}"
-    if kv_cache_layout:
-        raw += f"__kvlayout-{kv_cache_layout}"
+    raw = "defaults"
+    for option, value in (load_args or {}).items():
+        raw += f"__{option}-{value}"
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw)
 
 
-def build_cases(
-    attention_backends: list[str],
-    moe_backends: list[str | None],
-    mtp_moe_backends: list[str | None],
-    mtp_tokens: list[int],
-) -> list[tuple[str, str | None, str | None, int, str | None, str | None]]:
-    return build_cases_with_kv(
-        attention_backends,
-        moe_backends,
-        mtp_moe_backends,
-        mtp_tokens,
-        [None],
-        [None],
-    )
-
-
-def build_cases_with_kv(
-    attention_backends: list[str],
-    moe_backends: list[str | None],
-    mtp_moe_backends: list[str | None],
-    mtp_tokens: list[int],
-    kv_cache_dtypes: list[str | None],
-    kv_cache_layouts: list[str | None],
-) -> list[tuple[str, str | None, str | None, int, str | None, str | None]]:
-    cases: list[tuple[str, str | None, str | None, int, str | None, str | None]] = []
-    for attention_backend in attention_backends:
-        for moe_backend in moe_backends:
-            for kv_cache_dtype in kv_cache_dtypes:
-                for kv_cache_layout in kv_cache_layouts:
-                    if 0 in mtp_tokens:
-                        cases.append(
-                            (
-                                attention_backend,
-                                moe_backend,
-                                None,
-                                0,
-                                kv_cache_dtype,
-                                kv_cache_layout,
-                            )
-                        )
-                    for mtp_moe_backend in mtp_moe_backends:
-                        for token_count in mtp_tokens:
-                            if token_count > 0:
-                                cases.append(
-                                    (
-                                        attention_backend,
-                                        moe_backend,
-                                        mtp_moe_backend,
-                                        token_count,
-                                        kv_cache_dtype,
-                                        kv_cache_layout,
-                                    )
-                                )
-    return cases
+def build_load_cases(
+    load_matrix: dict[str, list[str]],
+) -> list[dict[str, str]]:
+    if not load_matrix:
+        return [{}]
+    options = list(load_matrix)
+    values = [load_matrix[option] for option in options]
+    return [
+        dict(zip(options, combination, strict=True))
+        for combination in itertools.product(*values)
+    ]
 
 
 def failure_reason(text: str) -> str:
@@ -676,14 +620,6 @@ def failure_reason(text: str) -> str:
     return lines[-1][:500] if lines else "load failed"
 
 
-def stored_failure_reason(text: str, no_log_output: bool) -> str:
-    return LOG_OUTPUT_DISABLED if no_log_output else failure_reason(text)
-
-
-def stored_exception_excerpt(text: str, no_log_output: bool) -> str:
-    return "" if no_log_output else exception_excerpt(text)
-
-
 def exception_excerpt(text: str) -> str:
     marker = "backend exception:\n"
     if marker in text:
@@ -697,30 +633,44 @@ def exception_excerpt(text: str) -> str:
     return ""
 
 
-def load_model(
-    model: str,
-    attention_backend: str | None = None,
-    moe_backend: str | None = None,
-    mtp_tokens: int | None = None,
-    mtp_moe_backend: str | None = None,
-    kv_cache_dtype: str | None = None,
-    kv_cache_layout: str | None = None,
-    timeout: float = 1200,
+def trim_lines(text: str, limit: int = 40) -> str:
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if len(lines) <= limit:
+        return "\n".join(lines)
+    omitted = len(lines) - limit
+    return "\n".join([*lines[:limit], f"... {omitted} more line(s) omitted"])
+
+
+def load_failure_report(text: str) -> str:
+    reason = failure_reason(text)
+    lines = [f"load failed: {reason}"]
+    exception = exception_excerpt(text)
+    if exception:
+        lines.append("backend exception:")
+        lines.append(trim_lines(exception))
+    elif "backend status:" in text:
+        status = text.rsplit("backend status:", 1)[1].strip()
+        if status:
+            lines.append("backend status: " + trim_lines(status, limit=8))
+    return "\n".join(lines)
+
+
+def log_load_failure(text: str) -> None:
+    report = load_failure_report(text)
+    first, *rest = report.splitlines()
+    log(first)
+    if rest:
+        clear_progress_line()
+        print("\n".join(rest), file=sys.stderr, flush=True)
+        redraw_progress_line()
+
+
+def run_streamed_command(
+    command: list[str],
+    timeout: float,
+    stream_output: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    command = [str(ROOT / "vllm-control"), "load", model, "--interval", "1"]
-    if attention_backend is not None:
-        command.extend(["--attention-backend", attention_backend])
-    if moe_backend is not None:
-        command.extend(["--moe-backend", moe_backend])
-    if kv_cache_dtype is not None:
-        command.extend(["--kv-cache-dtype", kv_cache_dtype])
-    if kv_cache_layout is not None:
-        command.extend(["--kv-cache-layout", kv_cache_layout])
-    if mtp_tokens is not None:
-        command.extend(["--speculative-tokens", str(mtp_tokens)])
-    if mtp_moe_backend is not None:
-        command.extend(["--mtp-moe-backend", mtp_moe_backend])
-    return subprocess.run(
+    completed = subprocess.run(
         command,
         cwd=ROOT,
         text=True,
@@ -729,6 +679,23 @@ def load_model(
         timeout=timeout,
         check=False,
     )
+    if stream_output and completed.stdout:
+        clear_progress_line()
+        print(completed.stdout, file=sys.stderr, end="", flush=True)
+        redraw_progress_line()
+    return completed
+
+
+def load_model(
+    model: str,
+    load_args: dict[str, str] | None = None,
+    timeout: float = 1200,
+    stream_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    command = [str(ROOT / "vllm-control"), "load", model, "--interval", "1"]
+    for option, value in (load_args or {}).items():
+        command.extend([f"--{canonical_load_option(option)}", str(value)])
+    return run_streamed_command(command, timeout, stream_output=stream_output)
 
 
 def memory_values(current: dict[str, Any]) -> dict[str, float]:
@@ -850,113 +817,78 @@ def should_skip_case(
 def run_case(
     args: argparse.Namespace,
     base_url: str,
-    attention_backend: str,
-    moe_backend: str | None,
-    mtp_moe_backend: str | None,
-    mtp_tokens: int,
-    kv_cache_dtype: str | None,
-    kv_cache_layout: str | None,
+    load_args: dict[str, str],
     output_root: Path,
 ) -> dict[str, Any]:
-    name = case_slug(
-        attention_backend,
-        moe_backend,
-        mtp_tokens,
-        mtp_moe_backend,
-        kv_cache_dtype,
-        kv_cache_layout,
-    )
-    case_dir = output_root / name
-    no_log_output = bool(args.no_log_output)
-    if not no_log_output:
-        case_dir.mkdir(parents=True, exist_ok=True)
-    log(
-        f"profiling {name}: attention={attention_backend} "
-        f"moe={moe_backend or 'stored'} mtp={mtp_tokens} "
-        f"mtp_moe={mtp_moe_backend or 'inherit'} "
-        f"kv={kv_cache_dtype or 'stored'} "
-        f"kv_layout={kv_cache_layout or 'stored'}"
-    )
+    name = case_slug(load_args)
+    log(f"profiling {name}: {load_args or 'model defaults'}")
+    mtp_tokens = non_negative_int(load_args.get("speculative-tokens", "0"))
     try:
         loaded = load_model(
             args.model,
-            attention_backend,
-            moe_backend,
-            mtp_tokens,
-            mtp_moe_backend,
-            kv_cache_dtype,
-            kv_cache_layout,
+            load_args,
             args.load_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or "") + f"\nload timed out after {args.load_timeout:.0f}s"
-        if not no_log_output:
-            (case_dir / "load.log").write_text(output, encoding="utf-8")
-        return failed_result(
+        log_load_failure(output)
+        result = failed_result(
             name,
             args.model,
-            attention_backend,
-            moe_backend,
+            load_args.get("attention-backend", ""),
+            load_args.get("moe-backend"),
             mtp_tokens,
-            stored_failure_reason(output, no_log_output),
-            stored_exception_excerpt(output, no_log_output),
-            mtp_moe_backend or "",
-            kv_cache_dtype or "",
-            kv_cache_layout or "",
+            failure_reason(output),
+            exception_excerpt(output),
+            load_args.get("mtp-moe-backend", ""),
+            load_args.get("kv-cache-dtype", ""),
+            load_args.get("kv-cache-layout", ""),
         )
+        result.update(
+            {
+                result_key_for_load_option(key): value
+                for key, value in load_args.items()
+            }
+        )
+        return result
 
-    if not no_log_output:
-        (case_dir / "load.log").write_text(loaded.stdout, encoding="utf-8")
     if loaded.returncode != 0:
-        exception = stored_exception_excerpt(loaded.stdout, no_log_output)
-        if exception:
-            (case_dir / "exception.txt").write_text(exception + "\n", encoding="utf-8")
-        return failed_result(
+        exception = exception_excerpt(loaded.stdout)
+        log_load_failure(loaded.stdout)
+        result = failed_result(
             name,
             args.model,
-            attention_backend,
-            moe_backend,
+            load_args.get("attention-backend", ""),
+            load_args.get("moe-backend"),
             mtp_tokens,
-            stored_failure_reason(loaded.stdout, no_log_output),
+            failure_reason(loaded.stdout),
             exception,
-            mtp_moe_backend or "",
-            kv_cache_dtype or "",
-            kv_cache_layout or "",
+            load_args.get("mtp-moe-backend", ""),
+            load_args.get("kv-cache-dtype", ""),
+            load_args.get("kv-cache-layout", ""),
         )
+        result.update(
+            {
+                result_key_for_load_option(key): value
+                for key, value in load_args.items()
+            }
+        )
+        return result
 
     current = get_json(base_url, "/control/models/current")
     effective_kv_cache_dtype = current_record_value(current, "kv_cache_dtype")
     effective_kv_cache_layout = current_record_value(current, "kv_cache_layout")
-    if not no_log_output:
-        (case_dir / "current.json").write_text(
-            json.dumps(current, indent=2) + "\n",
-            encoding="utf-8",
-        )
     try:
         warmup_prompt = make_prompt("tg", name, 0, args.pp_tokens)
-        warmup, warmup_elapsed = send_completion(
+        send_completion(
             base_url,
             args.model,
             warmup_prompt,
             min(64, args.tg_tokens),
             args.temperature,
         )
-        if not no_log_output:
-            (case_dir / "warmup.json").write_text(
-                json.dumps(
-                    {"elapsed_seconds": warmup_elapsed, "response": warmup},
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-    except Exception as exc:  # noqa: BLE001
-        if not no_log_output:
-            (case_dir / "warmup.error.txt").write_text(
-                f"{type(exc).__name__}: {exc}\n",
-                encoding="utf-8",
-            )
-
+    except Exception:
+        pass
     pp = run_request_mode(
         base_url,
         args.model,
@@ -966,8 +898,6 @@ def run_case(
         args.pp_tokens,
         args.tg_tokens,
         args.temperature,
-        case_dir,
-        bool(args.no_log_output),
         mtp_tokens,
     )
     tg = run_request_mode(
@@ -979,8 +909,6 @@ def run_case(
         args.pp_tokens,
         args.tg_tokens,
         args.temperature,
-        case_dir,
-        bool(args.no_log_output),
         mtp_tokens,
     )
     memory = memory_values(current)
@@ -994,12 +922,12 @@ def run_case(
     return {
         "case": name,
         "model": args.model,
-        "attention_backend": attention_backend,
-        "moe_backend": moe_backend or "",
+        "attention_backend": load_args.get("attention-backend", ""),
+        "moe_backend": load_args.get("moe-backend", ""),
         "mtp_tokens": mtp_tokens,
-        "mtp_moe_backend": mtp_moe_backend or "",
-        "kv_cache_dtype": effective_kv_cache_dtype or kv_cache_dtype or "",
-        "kv_cache_layout": effective_kv_cache_layout or kv_cache_layout or "",
+        "mtp_moe_backend": load_args.get("mtp-moe-backend", ""),
+        "kv_cache_dtype": effective_kv_cache_dtype or load_args.get("kv-cache-dtype", ""),
+        "kv_cache_layout": effective_kv_cache_layout or load_args.get("kv-cache-layout", ""),
         "status": status,
         "failure_reason": errors[-1] if errors else "",
         "exception": "",
@@ -1022,6 +950,10 @@ def run_case(
         "accept_rate": spec["accept_rate"],
         "mean_accept_len": spec["mean_accept_len"],
         **{
+            result_key_for_load_option(key): value
+            for key, value in load_args.items()
+        },
+        **{
             key: value
             for key, value in spec.items()
             if re.fullmatch(r"pos\d+_rate", key)
@@ -1043,10 +975,23 @@ def result_position_fields(results: list[dict[str, Any]]) -> list[str]:
     return [f"pos{position}_rate" for position in sorted(positions)]
 
 
+def result_extra_fields(results: list[dict[str, Any]]) -> list[str]:
+    fields: list[str] = []
+    for result in results:
+        for key in result:
+            field = str(key)
+            if field in RESULT_FIELDS or re.fullmatch(r"pos\d+_rate", field):
+                continue
+            if field not in fields:
+                fields.append(field)
+    return fields
+
+
 def write_results(path: Path, results: list[dict[str, Any]]) -> None:
     results = [result for result in results if result.get("status") != "skipped"]
     fieldnames = [
         *RESULT_FIELDS,
+        *result_extra_fields(results),
         *[
             field
             for field in result_position_fields(results)
@@ -1128,15 +1073,21 @@ def write_exceptions(path: Path, results: list[dict[str, Any]]) -> None:
         writer.writerows(grouped_exceptions(results))
 
 
-def result_table_row(result: dict[str, Any], accept_positions: int = 3) -> list[str]:
+def result_table_row(
+    result: dict[str, Any],
+    accept_positions: int = 3,
+    extra_fields: list[str] | None = None,
+) -> list[str]:
     mtp_tokens = int(result.get("mtp_tokens") or 0)
+    mtp_moe_backend = "-" if mtp_tokens == 0 else str(result["mtp_moe_backend"] or "-")
     row = [
         str(result["attention_backend"]),
         str(result["moe_backend"]),
-        str(result["mtp_moe_backend"] or "-"),
+        mtp_moe_backend,
         str(mtp_tokens),
         str(result["kv_cache_dtype"] or "-"),
         str(result["status"]),
+        *[str(result.get(field) or "-") for field in extra_fields or []],
         f"{float(result['pp_tps']):.2f}",
         f"{float(result['tg_tps']):.2f}",
         f"{100 * float(result['accept_rate']):.1f}%",
@@ -1159,6 +1110,7 @@ def render_results_table(
     pp_label = f"pp{pp_tokens} tok/s" if pp_tokens is not None else "pp tok/s"
     tg_label = f"tg{tg_tokens} tok/s" if tg_tokens is not None else "tg tok/s"
     accept_positions = max((int(result.get("mtp_tokens") or 0) for result in results), default=0)
+    extra_fields = result_extra_fields(results)
     headers = [
         "attention",
         "moe",
@@ -1166,13 +1118,17 @@ def render_results_table(
         "mtp",
         "kv",
         "status",
+        *extra_fields,
         pp_label,
         tg_label,
         "accept",
         *[f"acc{position + 1}" for position in range(accept_positions)],
         "GPU GiB",
     ]
-    rows = [result_table_row(result, accept_positions) for result in results]
+    rows = [
+        result_table_row(result, accept_positions, extra_fields)
+        for result in results
+    ]
     widths = [
         max(len(headers[index]), *(len(row[index]) for row in rows))
         for index in range(len(headers))
@@ -1210,18 +1166,18 @@ def print_results(
     print(render_results_table(results, pp_tokens, tg_tokens), end="")
 
 
-def model_alias_slug(model: str) -> str:
+def model_slug(model: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", model).strip("._-")
     return slug or "model"
 
 
 def default_output_dir(model: str) -> Path:
-    name = f"{time.strftime('%Y%m%d-%H%M%S')}-{model_alias_slug(model)}"
+    name = f"{time.strftime('%Y%m%d-%H%M%S')}-{model_slug(model)}"
     return ROOT / "profiles" / name
 
 
 def result_paths(output_root: Path, model: str) -> dict[str, Path]:
-    prefix = model_alias_slug(model)
+    prefix = model_slug(model)
     return {
         "results": output_root / f"{prefix}-results.tsv",
         "table": output_root / f"{prefix}-table.txt",
@@ -1259,6 +1215,17 @@ def explicit_cases(values: list[list[str]] | None) -> list[tuple[str, str, int]]
     return cases
 
 
+def explicit_load_cases(values: list[list[str]] | None) -> list[dict[str, str]]:
+    return [
+        {
+            "attention-backend": attention_backend,
+            "moe-backend": moe_backend,
+            "speculative-tokens": str(mtp_tokens),
+        }
+        for attention_backend, moe_backend, mtp_tokens in explicit_cases(values)
+    ]
+
+
 def expand_explicit_cases(
     cases: list[tuple[str, str, int]],
     mtp_moe_backends: list[str | None],
@@ -1282,23 +1249,58 @@ def expand_explicit_cases(
     return expanded
 
 
+def canonical_load_option(raw_option: str) -> str:
+    option = raw_option.strip().lstrip("-").replace("_", "-")
+    return LOAD_MATRIX_ALIASES.get(option, option)
+
+
+def result_key_for_load_option(option: str) -> str:
+    canonical = canonical_load_option(option)
+    return RESULT_LOAD_OPTIONS.get(canonical, canonical.replace("-", "_"))
+
+
+def parse_load_matrix_args(
+    parser: argparse.ArgumentParser,
+    tokens: list[str],
+) -> dict[str, list[str]]:
+    load_matrix: dict[str, list[str]] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("--"):
+            parser.error(f"unexpected matrix value without an option: {token}")
+        raw_option, separator, first_value = token[2:].partition("=")
+        option = canonical_load_option(raw_option)
+        values: list[str] = [first_value] if separator else []
+        index += 1
+        while index < len(tokens) and not tokens[index].startswith("--"):
+            values.append(tokens[index])
+            index += 1
+        if not values:
+            parser.error(f"--{raw_option} needs at least one matrix value")
+        load_matrix.setdefault(option, []).extend(values)
+    return load_matrix
+
+
+def parse_profiler_args(
+    parser: argparse.ArgumentParser,
+    argv: list[str] | None = None,
+) -> argparse.Namespace:
+    args, load_matrix_tokens = parser.parse_known_args(argv)
+    args.load_matrix = parse_load_matrix_args(parser, load_matrix_tokens)
+    return args
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Profile a model across attention, MoE, and MTP backend combinations"
+        description="Profile a model across vllm-control load argument combinations",
+        epilog=(
+            "Any unknown vllm-control load option becomes a matrix dimension. "
+            "For example: --attention-backend FLASHINFER TRITON_ATTN "
+            "--kv-cache-dtype fp8_e4m3."
+        ),
     )
     parser.add_argument("model", help="Configured model name, for example qwen3.6:35b")
-    parser.add_argument("--attention-backends", nargs="+")
-    parser.add_argument("--moe-backends", nargs="+")
-    parser.add_argument("--mtp-tokens", nargs="+", type=non_negative_int)
-    parser.add_argument("--kv-cache-dtypes", nargs="+")
-    parser.add_argument("--kv-cache-layouts", nargs="+")
-    parser.add_argument(
-        "--mtp-moe-backends",
-        "--mtp-moe-backend",
-        dest="mtp_moe_backends",
-        nargs="+",
-        help="MoE backends for the MTP drafter",
-    )
     parser.add_argument(
         "--case",
         nargs=3,
@@ -1324,57 +1326,79 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --resume, rerun failed cases instead of treating them as complete",
     )
     parser.add_argument(
-        "--no-log-output",
+        "--no-save",
         action="store_true",
-        help=(
-            "Do not write load, restore, or error log artifacts; failed cases "
-            "still record status metadata"
-        ),
+        help="Do not write profile artifacts; print the summary and failure diagnostics only",
     )
     return parser
 
 
+def mtp_tokens_for_load_args(load_args: dict[str, str]) -> int:
+    return non_negative_int(load_args.get("speculative-tokens", "0"))
+
+
+def mtp_skip_key(load_args: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        sorted(
+            (key, value)
+            for key, value in load_args.items()
+            if key != "speculative-tokens"
+        )
+    )
+
+
+def skipped_load_result(
+    name: str,
+    model: str,
+    load_args: dict[str, str],
+    reason: str,
+) -> dict[str, Any]:
+    mtp_tokens = mtp_tokens_for_load_args(load_args)
+    result = skipped_result(
+        name,
+        model,
+        load_args.get("attention-backend", ""),
+        load_args.get("moe-backend"),
+        mtp_tokens,
+        reason,
+        mtp_moe_backend=load_args.get("mtp-moe-backend", ""),
+        kv_cache_dtype=load_args.get("kv-cache-dtype", ""),
+        kv_cache_layout=load_args.get("kv-cache-layout", ""),
+    )
+    result.update(
+        {
+            result_key_for_load_option(key): value
+            for key, value in load_args.items()
+        }
+    )
+    return result
+
+
 def main() -> int:
     parser = build_parser()
-    args = parser.parse_args()
-    model_kind = classify_model(args.model)
-    validate_backend_matrix_for_model(parser, model_kind, args)
-    mtp_moe_backends: list[str | None] = args.mtp_moe_backends or [None]
-    kv_cache_dtypes: list[str | None] = args.kv_cache_dtypes or [None]
-    kv_cache_layouts: list[str | None] = args.kv_cache_layouts or [None]
-    selected_cases = expand_explicit_cases(
-        explicit_cases(args.case),
-        mtp_moe_backends,
-    )
-    required_matrix_values = (
-        args.attention_backends,
-        args.mtp_tokens,
-    )
-    matrix_values = (
-        *required_matrix_values,
-        args.moe_backends,
-        args.kv_cache_dtypes,
-        args.kv_cache_layouts,
-    )
-    if selected_cases and any(value is not None for value in matrix_values):
-        parser.error("--case cannot be combined with matrix backend options")
-    if not selected_cases:
-        if any(value is None for value in required_matrix_values):
-            parser.error(
-                "provide one or more --case entries, or all of "
-                "--attention-backends and --mtp-tokens"
-            )
-        moe_backends = args.moe_backends or [None]
-        selected_cases = build_cases_with_kv(
-            args.attention_backends,
-            moe_backends,
-            mtp_moe_backends,
-            args.mtp_tokens,
-            kv_cache_dtypes,
-            kv_cache_layouts,
-        )
+    args = parse_profiler_args(parser)
+    explicit = explicit_load_cases(args.case)
+    if explicit:
+        conflicts = sorted(set().union(*(case.keys() for case in explicit)) & args.load_matrix.keys())
+        if conflicts:
+            rendered = ", ".join(f"--{option}" for option in conflicts)
+            parser.error(f"--case already defines {rendered}")
+        matrix_cases = build_load_cases(args.load_matrix)
+        selected_cases = [
+            {**case, **matrix_case}
+            for case in explicit
+            for matrix_case in matrix_cases
+        ]
+    else:
+        selected_cases = build_load_cases(args.load_matrix)
     output_root = (args.output or default_output_dir(args.model)).resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
+    save_artifacts = not args.no_save
+    if args.no_save and args.output:
+        parser.error("--no-save cannot be combined with --output")
+    if args.no_save and args.resume:
+        parser.error("--no-save cannot be combined with --resume")
+    if save_artifacts:
+        output_root.mkdir(parents=True, exist_ok=True)
     artifacts = result_paths(output_root, args.model)
     base_url = control_url()
     if args.retry_failed and not args.resume:
@@ -1391,42 +1415,26 @@ def main() -> int:
     exit_code = 0
     total_cases = len(selected_cases)
     progress_started_at = time.monotonic()
-    failed_case_skip_keys: set[
-        tuple[str, str | None, str | None, str | None, str | None]
-    ] = set()
+    failed_mtp_skip_keys: set[tuple[tuple[str, str], ...]] = set()
     skipped_count = 0
     succeeded_count = 0
     failed_count = 0
 
     settings = vars(args).copy()
     settings["output"] = str(output_root)
-    if not args.no_log_output:
+    if save_artifacts:
         (output_root / "settings.json").write_text(
             json.dumps(settings, indent=2, default=str) + "\n",
             encoding="utf-8",
         )
 
     try:
-        start_compose(base_url, args.startup_timeout, verbose=not args.no_log_output)
+        start_compose(base_url, args.startup_timeout)
         original_active = get_json(base_url, "/control/models/current").get("active_model")
-        if not args.no_log_output:
-            log(f"running {total_cases} backend combinations")
-        for case_index, (
-            attention_backend,
-            moe_backend,
-            mtp_moe_backend,
-            mtp_tokens,
-            kv_cache_dtype,
-            kv_cache_layout,
-        ) in enumerate(selected_cases, start=1):
-            name = case_slug(
-                attention_backend,
-                moe_backend,
-                mtp_tokens,
-                mtp_moe_backend,
-                kv_cache_dtype,
-                kv_cache_layout,
-            )
+        log(f"running {total_cases} backend combinations")
+        for case_index, load_args in enumerate(selected_cases, start=1):
+            name = case_slug(load_args)
+            mtp_tokens = mtp_tokens_for_load_args(load_args)
             print_progress(
                 progress_message(
                     case_index - 1,
@@ -1445,16 +1453,7 @@ def main() -> int:
                 else:
                     failed_count += 1
                     if resumed["status"] == "load_failed":
-                        failed_case_skip_keys.update(
-                            skip_keys_for_failed_case(
-                                attention_backend,
-                                moe_backend,
-                                mtp_moe_backend,
-                                mtp_tokens,
-                                kv_cache_dtype,
-                                kv_cache_layout,
-                            )
-                        )
+                        failed_mtp_skip_keys.add(mtp_skip_key(load_args))
                 print_progress(
                     progress_message(
                         case_index,
@@ -1469,85 +1468,47 @@ def main() -> int:
                 if resumed["status"] != "ok":
                     exit_code = 1
                 continue
-            if should_skip_case(
-                failed_case_skip_keys,
-                attention_backend,
-                moe_backend,
-                mtp_moe_backend,
-                mtp_tokens,
-                kv_cache_dtype,
-                kv_cache_layout,
-            ):
-                result = skipped_result(
+            if mtp_tokens > 0 and mtp_skip_key(load_args) in failed_mtp_skip_keys:
+                result = skipped_load_result(
                     name,
                     args.model,
-                    attention_backend,
-                    moe_backend,
-                    mtp_tokens,
-                    "skipped after earlier load failure for this backend prefix",
-                    mtp_moe_backend=mtp_moe_backend or "",
-                    kv_cache_dtype=kv_cache_dtype or "",
-                    kv_cache_layout=kv_cache_layout or "",
+                    load_args,
+                    "skipped after earlier load failure for this MTP backend prefix",
                 )
                 skipped_count += 1
             else:
                 try:
-                    result = run_case(
-                        args,
-                        base_url,
-                        attention_backend,
-                        moe_backend,
-                        mtp_moe_backend,
-                        mtp_tokens,
-                        kv_cache_dtype,
-                        kv_cache_layout,
-                        output_root,
-                    )
+                    result = run_case(args, base_url, load_args, output_root)
                 except Exception as exc:  # noqa: BLE001
-                    name = case_slug(
-                        attention_backend,
-                        moe_backend,
-                        mtp_tokens,
-                        mtp_moe_backend,
-                        kv_cache_dtype,
-                        kv_cache_layout,
-                    )
-                    reason = (
-                        LOG_OUTPUT_DISABLED
-                        if args.no_log_output
-                        else f"{type(exc).__name__}: {exc}"
-                    )
+                    reason = f"{type(exc).__name__}: {exc}"
                     result = failed_result(
                         name,
                         args.model,
-                        attention_backend,
-                        moe_backend,
+                        load_args.get("attention-backend", ""),
+                        load_args.get("moe-backend"),
                         mtp_tokens,
                         reason,
-                        mtp_moe_backend=mtp_moe_backend or "",
-                        kv_cache_dtype=kv_cache_dtype or "",
-                        kv_cache_layout=kv_cache_layout or "",
+                        mtp_moe_backend=load_args.get("mtp-moe-backend", ""),
+                        kv_cache_dtype=load_args.get("kv-cache-dtype", ""),
+                        kv_cache_layout=load_args.get("kv-cache-layout", ""),
+                    )
+                    result.update(
+                        {
+                            result_key_for_load_option(key): value
+                            for key, value in load_args.items()
+                        }
                     )
                 if result["status"] == "load_failed":
-                    failed_case_skip_keys.update(
-                        skip_keys_for_failed_case(
-                            attention_backend,
-                            moe_backend,
-                            mtp_moe_backend,
-                            mtp_tokens,
-                            kv_cache_dtype,
-                            kv_cache_layout,
-                        )
-                    )
+                    failed_mtp_skip_keys.add(mtp_skip_key(load_args))
                 results.append(result)
-                write_results(artifacts["results"], results)
-                write_results_table(
-                    artifacts["table"],
-                    results,
-                    args.pp_tokens,
-                    args.tg_tokens,
-                )
-                if not args.no_log_output:
+                if save_artifacts:
+                    write_results(artifacts["results"], results)
+                    write_results_table(
+                        artifacts["table"],
+                        results,
+                        args.pp_tokens,
+                        args.tg_tokens,
+                    )
                     write_exceptions(artifacts["exceptions"], results)
                 log(f"status: {result_table_row(result)[RESULT_TABLE_STATUS_INDEX]}")
             if result["status"] == "ok":
@@ -1568,50 +1529,20 @@ def main() -> int:
             if result["status"] not in ("ok", "skipped"):
                 exit_code = 1
     finally:
-        if original_active:
-            if not args.no_log_output:
-                log(f"restoring stored configuration for {original_active}")
-            try:
-                restored = load_model(
-                    original_active,
-                    timeout=args.load_timeout,
-                )
-                if not args.no_log_output:
-                    (output_root / "restore.log").write_text(
-                        restored.stdout,
-                        encoding="utf-8",
-                    )
-                if restored.returncode != 0:
-                    reason = stored_failure_reason(
-                        restored.stdout,
-                        args.no_log_output,
-                    )
-                    if not args.no_log_output:
-                        log(f"restore failed: {reason}")
-                    exit_code = 1
-            except Exception as exc:  # noqa: BLE001
-                if not args.no_log_output:
-                    (output_root / "restore.log").write_text(
-                        f"{type(exc).__name__}: {exc}\n",
-                        encoding="utf-8",
-                    )
-                reason = LOG_OUTPUT_DISABLED if args.no_log_output else str(exc)
-                if not args.no_log_output:
-                    log(f"restore failed: {reason}")
-                exit_code = 1
+        pass
 
     clear_progress_line()
     if results:
         print_results(results, args.pp_tokens, args.tg_tokens)
         failures = sum(result["status"] != "ok" for result in results)
-        if failures and not args.no_log_output:
+        if failures and save_artifacts:
             print(
                 f"\n{failures} failed case(s); details: "
                 f"{artifacts['exceptions']}"
             )
-        if not args.no_log_output:
+        if save_artifacts:
             print(f"table: {artifacts['table']}")
-    if not args.no_log_output:
+    if save_artifacts:
         print(f"\nresults: {output_root}")
     return exit_code
 

@@ -10,15 +10,25 @@ shift || true
 
 case "$cmd" in
   up)
+    systemctl --user start vllm-runtime
     exec podman-compose up -d proxy "$@"
     ;;
   down)
-    exec podman-compose stop proxy "$@"
+    podman-compose stop proxy "$@"
+    exec systemctl --user stop vllm-runtime
     ;;
   logs)
+    exec journalctl --user -u vllm-runtime -f "$@"
+    ;;
+  proxy-logs)
     exec podman logs -f vllm-proxy "$@"
     ;;
+  status)
+    systemctl --user status vllm-runtime --no-pager
+    exec podman ps --filter name=vllm-proxy
+    ;;
   restart)
+    systemctl --user restart vllm-runtime
     exec podman-compose up -d --build proxy "$@"
     ;;
   *)

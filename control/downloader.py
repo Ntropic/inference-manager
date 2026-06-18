@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,17 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
 class DownloadError(RuntimeError):
     pass
+
+
+TOKENPRUNER_HF_DOWNLOAD_MARKER = "tokenpruner_hf_download.json"
+TOKENPRUNER_HF_MARKER_SCHEMA = 1
+TOKENPRUNER_CHECKPOINT_ALLOW_PATTERNS = (
+    "*.json",
+    "*.safetensors",
+    "*.model",
+    "*.txt",
+    "README.md",
+)
 
 
 class Downloader:
@@ -25,6 +37,57 @@ class Downloader:
             repo_path = Path(*parts[:snapshot_index])
             return str(repo_path.relative_to(self.cache_root))
         return str(path.relative_to(self.cache_root))
+
+    def _repo_cache_path_for_snapshot(self, snapshot_path: Path) -> Path:
+        parts = snapshot_path.parts
+        if "snapshots" not in parts:
+            raise DownloadError(
+                f"download did not return a Hugging Face snapshot path: {snapshot_path}"
+            )
+        snapshot_index = parts.index("snapshots")
+        repo_path = Path(*parts[:snapshot_index])
+        repo_path.relative_to(self.cache_root)
+        return repo_path
+
+    def _verified_snapshot_repo_path(self, snapshot_path: str) -> Path:
+        snapshot = Path(snapshot_path)
+        repo_path = self._repo_cache_path_for_snapshot(snapshot)
+        if not snapshot.is_dir():
+            raise DownloadError(f"downloaded snapshot path is missing: {snapshot}")
+        if not repo_path.is_dir():
+            raise DownloadError(f"Hugging Face repo cache is missing: {repo_path}")
+        incomplete = next(repo_path.rglob("*.incomplete"), None)
+        if incomplete is not None:
+            raise DownloadError(f"Hugging Face download is incomplete: {incomplete}")
+        return repo_path
+
+    def _write_tokenpruner_checkpoint_marker(
+        self,
+        *,
+        model: str,
+        trust_remote_code: bool,
+        snapshot_path: str,
+    ) -> None:
+        repo_path = self._verified_snapshot_repo_path(snapshot_path)
+        snapshot = Path(snapshot_path).resolve()
+        allow_patterns = list(TOKENPRUNER_CHECKPOINT_ALLOW_PATTERNS)
+        if trust_remote_code:
+            allow_patterns.append("*.py")
+        marker = {
+            "schema": TOKENPRUNER_HF_MARKER_SCHEMA,
+            "model": model,
+            "kind": "checkpoint",
+            "trust_remote_code": trust_remote_code,
+            "allow_patterns": allow_patterns,
+            "snapshot_path": str(snapshot),
+        }
+        marker_path = repo_path / TOKENPRUNER_HF_DOWNLOAD_MARKER
+        tmp_path = marker_path.with_name(f".{marker_path.name}.tmp")
+        tmp_path.write_text(
+            json.dumps(marker, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        tmp_path.replace(marker_path)
 
     def download(self, record: dict[str, Any]) -> dict[str, Any]:
         self.cache_root.mkdir(parents=True, exist_ok=True)
@@ -68,6 +131,11 @@ class Downloader:
                     token=token,
                 )
                 details["cache_paths"].append(self._recorded_cache_path(snapshot_path))
+                self._write_tokenpruner_checkpoint_marker(
+                    model=record["load_target"],
+                    trust_remote_code=bool(record.get("trust_remote_code")),
+                    snapshot_path=snapshot_path,
+                )
         except Exception as exc:  # noqa: BLE001
             raise DownloadError(str(exc)) from exc
         merged = dict(record)

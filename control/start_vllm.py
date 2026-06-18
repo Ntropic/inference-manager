@@ -52,6 +52,7 @@ def runtime_config(runtime_file: Path) -> dict[str, str]:
         "kv_cache_layout": runtime.get("VLLM_KV_CACHE_LAYOUT") or os.environ.get("VLLM_KV_CACHE_LAYOUT", ""),
         "attention_backend": runtime.get("VLLM_ATTENTION_BACKEND") or os.environ.get("VLLM_ATTENTION_BACKEND", ""),
         "moe_backend": runtime.get("VLLM_MOE_BACKEND") or os.environ.get("VLLM_MOE_BACKEND", ""),
+        "launch_env": runtime.get("VLLM_LAUNCH_ENV") or os.environ.get("VLLM_LAUNCH_ENV", ""),
         "enable_prefix_caching": runtime.get("VLLM_ENABLE_PREFIX_CACHING")
         or os.environ.get("VLLM_ENABLE_PREFIX_CACHING", ""),
         "enable_chunked_prefill": runtime.get("VLLM_ENABLE_CHUNKED_PREFILL")
@@ -64,6 +65,7 @@ def runtime_config(runtime_file: Path) -> dict[str, str]:
         "tool_call_parser": runtime.get("VLLM_TOOL_CALL_PARSER") or os.environ.get("VLLM_TOOL_CALL_PARSER", ""),
         "speculative_config": runtime.get("VLLM_SPECULATIVE_CONFIG")
         or os.environ.get("VLLM_SPECULATIVE_CONFIG", ""),
+        "vllm_args": runtime.get("VLLM_EXTRA_ARGS") or os.environ.get("VLLM_EXTRA_ARGS", ""),
         "trust_remote_code": runtime.get("VLLM_TRUST_REMOTE_CODE")
         or os.environ.get("VLLM_TRUST_REMOTE_CODE", ""),
     }
@@ -95,6 +97,8 @@ def config_signature(config: dict[str, str]) -> tuple[str, ...]:
         config["reasoning_parser"],
         config["tool_call_parser"],
         config["speculative_config"],
+        config["vllm_args"],
+        config["launch_env"],
         config["trust_remote_code"],
     )
 
@@ -103,11 +107,89 @@ def is_unloaded(config: dict[str, str]) -> bool:
     return config["unloaded"].lower() in {"1", "true", "yes", "on"}
 
 
+def _append_vllm_args(config: dict[str, str], args: list[str]) -> None:
+    raw_args = config.get("vllm_args", "")
+    if not raw_args:
+        return
+    try:
+        parsed_args = json.loads(raw_args)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("VLLM_EXTRA_ARGS must be a JSON object") from exc
+    if not isinstance(parsed_args, dict):
+        raise RuntimeError("VLLM_EXTRA_ARGS must be a JSON object")
+    for key, value in parsed_args.items():
+        flag = str(key).strip()
+        if not flag:
+            continue
+        flag = flag.replace("_", "-")
+        if not flag.startswith("--"):
+            flag = f"--{flag}"
+        if isinstance(value, bool):
+            if value:
+                args.append(flag)
+            continue
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, bool):
+                    if item:
+                        args.append(flag)
+                    continue
+                if item is None:
+                    continue
+                if isinstance(item, (int, float, str)):
+                    args.extend([flag, str(item)])
+                else:
+                    args.extend([flag, json.dumps(item)])
+            continue
+        if isinstance(value, (int, float, str)):
+            args.extend([flag, str(value)])
+        else:
+            args.extend([flag, json.dumps(value)])
+
+
+def _append_launch_env(config: dict[str, str], env: dict[str, str]) -> None:
+    raw_launch_env = config.get("launch_env", "")
+    if not raw_launch_env:
+        return
+    try:
+        launch_env = json.loads(raw_launch_env)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("VLLM_LAUNCH_ENV must be a JSON object") from exc
+    if not isinstance(launch_env, dict):
+        raise RuntimeError("VLLM_LAUNCH_ENV must be a JSON object")
+    for key, value in launch_env.items():
+        env[str(key)] = str(value)
+
+
+def triton_libcuda_path() -> str:
+    for path in (
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/local/nvidia/lib64",
+        "/usr/local/cuda/lib64",
+    ):
+        if os.path.exists(os.path.join(path, "libcuda.so.1")):
+            return path
+    return ""
+
+
+def resolve_load_target(load_target: str) -> str:
+    prefix = "/models/pruned-models/"
+    if not load_target.startswith(prefix):
+        return load_target
+    pruned_dir = os.environ.get("PRUNED_MODELS_DIR")
+    if not pruned_dir:
+        return load_target
+    return str(Path(pruned_dir) / load_target.removeprefix(prefix))
+
+
 def build_args(config: dict[str, str]) -> list[str]:
     args = [
         "vllm",
         "serve",
-        config["load_target"],
+        resolve_load_target(config["load_target"]),
         "--host",
         "0.0.0.0",
         "--port",
@@ -165,6 +247,7 @@ def build_args(config: dict[str, str]) -> list[str]:
     speculative_config = config["speculative_config"]
     if speculative_config:
         args.extend(["--speculative-config", speculative_config])
+    _append_vllm_args(config, args)
     if config["trust_remote_code"].lower() in {"1", "true", "yes", "on"}:
         args.append("--trust-remote-code")
     served_names = config["served_names"]
@@ -361,7 +444,7 @@ def error_excerpt_from_lines(lines: list[str], limit: int = 80) -> str:
 
     exception_pattern = re.compile(
         r"(?:AssertionError|ImportError|KeyError|NotImplementedError|RuntimeError|"
-        r"TypeError|ValueError|torch\.\w*Error):"
+        r"KeyboardInterrupt|TypeError|ValueError|torch\.\w*Error):"
     )
     generic = "RuntimeError: Engine core initialization failed."
 
@@ -421,7 +504,9 @@ def stage_from_log(line: str) -> str | None:
         return "starting API server"
     if "uvicorn running" in lower or "application startup complete" in lower:
         return "API server running"
-    if "error" in lower or "traceback" in lower:
+    if " warning " not in lower and (
+        re.search(r"\berror\b", lower) or "traceback (most recent call last)" in lower
+    ):
         return "backend emitted an error"
     return None
 
@@ -570,6 +655,11 @@ def launch_child(config: dict[str, str]) -> subprocess.Popen[str]:
         child_env["VLLM_ATTENTION_BACKEND"] = config["attention_backend"]
     if config["kv_cache_layout"]:
         child_env["VLLM_KV_CACHE_LAYOUT"] = config["kv_cache_layout"]
+    _append_launch_env(config, child_env)
+    if not child_env.get("TRITON_LIBCUDA_PATH"):
+        libcuda_path = triton_libcuda_path()
+        if libcuda_path:
+            child_env["TRITON_LIBCUDA_PATH"] = libcuda_path
     return subprocess.Popen(args, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 
 
@@ -678,7 +768,7 @@ def main() -> int:
         if return_code is not None:
             if should_stop:
                 return return_code
-            print(json.dumps({"event": "restart", "return_code": return_code, "load_target": config["load_target"]}), flush=True)
+            print(json.dumps({"event": "exit", "return_code": return_code, "load_target": config["load_target"]}), flush=True)
             previous_status = {}
             try:
                 previous_status = json.loads(status_path.read_text(encoding="utf-8"))
@@ -689,35 +779,15 @@ def main() -> int:
                 status_path,
                 dict(
                     status_base,
-                    state="restarting",
-                    stage=f"backend exited with code {return_code}; restarting",
+                    state="failed",
+                    stage=f"backend exited with code {return_code}",
+                    fatal_error=f"backend exited with code {return_code}",
                     return_code=return_code,
                     gpu_memory=gpu_memory_snapshot(),
                     previous_error_excerpt=previous_error_excerpt,
                 ),
             )
-            time.sleep(2)
-            restart_count += 1
-            config = runtime_config(runtime_file)
-            signature = config_signature(config)
-            baseline_gpu_memory = prepare_gpu_for_launch(
-                status_path,
-                dict(status_base, state="restarting", stage="preparing GPU for restart"),
-            )
-            child = launch_child(config)
-            status_base = {
-                "state": "running",
-                "stage": "restarted backend process",
-                "load_target": config["load_target"],
-                "pid": child.pid,
-                "started_at": time.time(),
-                "restart_count": restart_count,
-                "baseline_gpu_memory": baseline_gpu_memory,
-            }
-            if isinstance(previous_error_excerpt, str) and previous_error_excerpt:
-                status_base["previous_error_excerpt"] = previous_error_excerpt
-            write_status(status_path, dict(status_base, gpu_memory=gpu_memory_snapshot()))
-            stream_child_logs(child, status_path, status_base)
+            child = None
             continue
 
         time.sleep(1)

@@ -3,150 +3,250 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
+LOG_FILE="${INSTALL_LOG_FILE:-./install_log}"
+
+if : > "$LOG_FILE" 2>/dev/null; then
+  exec > >(tee "$LOG_FILE")
+  exec 2> >(tee -a "$LOG_FILE" >&2)
+fi
 
 usage() {
   cat <<'EOF'
-Usage: ./install-vllm [--clean] [--no-up]
-
+Usage: ./install-vllm [--clean] [--prune] [--no-up] [--rebuild] [--yes]
 Options:
-  --clean   Reset rootless Podman storage for the current user before pulling.
-  --no-up   Pull/build images only; do not start services with podman-compose.
-  -h, --help
-            Show this help text.
-
-Environment overrides:
-  VLLM_IMAGE      Default: localhost/vllm-openai:local
-  PROXY_IMAGE     Default: localhost/vllm-control-proxy:local
-  VLLM_SRC_DIR    Default: ../vllm-src-main
-  VLLM_SRC_REMOTE Default: git@github.com:Ntropic/vllm.git
-  VLLM_SRC_BRANCH Default: qwen3-5-mtp-share-backbone
+  --clean    Reset rootless Podman storage for the current user.
+  --prune    Remove local localhost/vllm* containers/images and dangling images.
+  --no-up    Build/install only; do not start the proxy.
+  --rebuild  Recreate .venv-runtime and reinstall vLLM/proxy image.
+  --yes      Do not prompt for --prune.
+  -h, --help Show this help text.
+Environment is read from .env.
 EOF
 }
 
-require_cmd() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    printf 'missing required command: %s\n' "$1" >&2
-    exit 1
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+ask() {
+  local prompt="$1" answer
+  if (( yes )); then
+    printf '%s [y/N]: y\n' "$prompt"
+    return 0
+  fi
+  read -r -p "$prompt [y/N]: " answer
+  [[ "$answer" == y || "$answer" == Y || "$answer" == yes || "$answer" == YES ]]
+}
+
+abs_path() {
+  [[ "$1" == /* ]] && printf '%s\n' "$1" || printf '%s\n' "$SCRIPT_DIR/$1"
+}
+
+pip_install() {
+  local -a args
+  args=(--python "$RUNTIME_PYTHON")
+  [[ -n "$VLLM_WHEELHOUSE_DIR" && -d "$VLLM_WHEELHOUSE_DIR" ]] &&
+    args+=(--find-links "$VLLM_WHEELHOUSE_DIR")
+  args+=(--index-strategy unsafe-best-match)
+  args+=(--extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/${VLLM_WHEELHOUSE_CUDA_TAG}")
+  UV_LINK_MODE=copy uv pip install "${args[@]}" "$@"
+}
+
+source_env() {
+  if [[ -f .env ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . ./.env
+    set +a
   fi
 }
 
+prune_artifacts() {
+  local containers images
+
+  containers="$(podman ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}' |
+    awk -F '\t' '$2 ~ /vllm/ || $3 ~ /^localhost\/vllm/ {print}')"
+  images="$(podman images -a --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}' |
+    awk -F '\t' '$2 ~ /^localhost\/vllm/ {print}')"
+
+  printf 'Prune review: local vLLM containers marked REMOVE\n'
+  [[ -n "$containers" ]] && printf '%s\n' "$containers" | awk -F '\t' '{printf "  REMOVE container %s name=%s image=%s status=%s\n",$1,$2,$3,$4}' || printf '  none\n'
+
+  printf 'Prune review: local vLLM images marked REMOVE\n'
+  [[ -n "$images" ]] && printf '%s\n' "$images" | awk -F '\t' '{printf "  REMOVE image %s ref=%s:%s size=%s\n",$1,$2,$3,$4}' || printf '  none\n'
+
+  ask 'Remove the listed containers/images and dangling images?' || return 0
+
+  [[ -n "$containers" ]] && printf '%s\n' "$containers" | awk -F '\t' '{print $1}' | xargs -r podman rm -f
+  [[ -n "$images" ]] && printf '%s\n' "$images" | awk -F '\t' '{print $1}' | xargs -r podman rmi -f
+  podman image prune -f
+}
+
+check_source_clean() {
+  [[ -d "$VLLM_SRC_DIR/.git" ]] || die "not a git repo: $VLLM_SRC_DIR"
+  source_dirty="$(git -C "$VLLM_SRC_DIR" status --porcelain)"
+  [[ -z "$source_dirty" ]] || die "dirty vLLM source tree: $VLLM_SRC_DIR"
+}
+
+ensure_runtime_venv() {
+  if (( rebuild )); then
+    rm -rf -- "$RUNTIME_VENV_DIR"
+  fi
+  if [[ ! -x "$RUNTIME_PYTHON" ]]; then
+    uv venv --python "$RUNTIME_PYTHON_VERSION" "$RUNTIME_VENV_DIR"
+  fi
+}
+
+install_runtime_deps() {
+  printf 'Installing runtime/build dependencies into %s\n' "$RUNTIME_VENV_DIR"
+  pip_install -r "$VLLM_SRC_DIR/requirements/build/cuda.txt"
+  pip_install -r "$VLLM_SRC_DIR/requirements/cuda.txt"
+  pip_install 'nvidia-cuda-runtime==13.0.96'
+  [[ -d "$PYTHON_CUDA_HOME/lib" ]] && ln -sfn lib "$PYTHON_CUDA_HOME/lib64"
+  [[ -f "$PYTHON_CUDA_HOME/lib/libcudart.so.13" ]] &&
+    ln -sfn libcudart.so.13 "$PYTHON_CUDA_HOME/lib/libcudart.so"
+  [[ -f "$PYTHON_CUDA_HOME/lib/libnvrtc.so.13" ]] &&
+    ln -sfn libnvrtc.so.13 "$PYTHON_CUDA_HOME/lib/libnvrtc.so"
+  [[ -f "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so.13.0" ]] &&
+    ln -sfn libnvrtc-builtins.so.13.0 "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so"
+}
+
+install_runtime_vllm() {
+  local marker expected_marker
+  local -a precompiled_env
+  marker="$RUNTIME_VENV_DIR/.vllm-source-commit"
+  expected_marker="mode=precompiled-editable
+source=$source_commit
+precompiled=${VLLM_PRECOMPILED_WHEEL_LOCATION:-$VLLM_PRECOMPILED_WHEEL_COMMIT}
+variant=$VLLM_PRECOMPILED_WHEEL_VARIANT"
+
+  if (( ! rebuild )) && [[ -x "$RUNTIME_VENV_DIR/bin/vllm" && -f "$marker" ]] &&
+    [[ "$(cat "$marker")" == "$expected_marker" ]]; then
+    printf 'vLLM runtime already installed for commit %s\n' "$source_commit"
+    return 0
+  fi
+
+  install_runtime_deps
+  printf 'Installing host vLLM from %s with precompiled artifacts (%s/%s)\n' \
+    "$source_commit" "${VLLM_PRECOMPILED_WHEEL_LOCATION:-$VLLM_PRECOMPILED_WHEEL_COMMIT}" "$VLLM_PRECOMPILED_WHEEL_VARIANT"
+  precompiled_env=(
+    VLLM_USE_PRECOMPILED=1
+    VLLM_PRECOMPILED_WHEEL_COMMIT="$VLLM_PRECOMPILED_WHEEL_COMMIT"
+    VLLM_PRECOMPILED_WHEEL_VARIANT="$VLLM_PRECOMPILED_WHEEL_VARIANT"
+  )
+  [[ -n "$VLLM_PRECOMPILED_WHEEL_LOCATION" ]] &&
+    precompiled_env+=(VLLM_PRECOMPILED_WHEEL_LOCATION="$VLLM_PRECOMPILED_WHEEL_LOCATION")
+  export "${precompiled_env[@]}"
+  pip_install --reinstall --torch-backend=auto --editable "$VLLM_SRC_DIR"
+  printf '%s\n' "$expected_marker" > "$marker"
+}
+
+install_systemd_unit() {
+  mkdir -p "$HOME/.config/systemd/user"
+  ln -sf "$SCRIPT_DIR/systemd/vllm-runtime.service" "$HOME/.config/systemd/user/vllm-runtime.service"
+  systemctl --user daemon-reload
+  printf 'Installed user unit: %s\n' "$HOME/.config/systemd/user/vllm-runtime.service"
+}
+
+build_proxy_image() {
+  local -a build_args
+  if (( ! rebuild )) && podman image exists "$PROXY_IMAGE"; then
+    return 0
+  fi
+  printf 'Building proxy image: %s\n' "$PROXY_IMAGE"
+  build_args=(--format docker -t "$PROXY_IMAGE" -f "$SCRIPT_DIR/control/Dockerfile")
+  (( rebuild )) && build_args+=(--no-cache)
+  podman build "${build_args[@]}" "$SCRIPT_DIR"
+}
+
 clean=0
+prune=0
 no_up=0
+rebuild=0
+yes=0
 
 while (($#)); do
   case "$1" in
-    --clean)
-      clean=1
-      ;;
-    --no-up)
-      no_up=1
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      printf 'unknown argument: %s\n\n' "$1" >&2
-      usage >&2
-      exit 1
-      ;;
+    --clean) clean=1 ;;
+    --prune) prune=1 ;;
+    --no-up) no_up=1 ;;
+    --rebuild) rebuild=1 ;;
+    --yes) yes=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
   esac
   shift
 done
 
-require_cmd podman
-require_cmd podman-compose
-require_cmd git
+need git
+need podman
+need podman-compose
+need systemctl
+need uv
 
-load_env_defaults() {
-  local env_file="$1"
-  local key value
-  [[ -f "$env_file" ]] || return 0
-  while IFS='=' read -r key value; do
-    [[ -n "$key" ]] || continue
-    [[ "$key" =~ ^[[:space:]]*# ]] && continue
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    if [[ -z "${!key+x}" ]]; then
-      export "$key=$value"
-    fi
-  done <"$env_file"
-}
+source_env
 
-absolute_path() {
-  local path="$1"
-  if [[ "$path" == /* ]]; then
-    printf '%s\n' "$path"
-  else
-    printf '%s\n' "$SCRIPT_DIR/$path"
-  fi
-}
-
-load_env_defaults "$SCRIPT_DIR/.env"
-
-VLLM_IMAGE="${VLLM_IMAGE:-localhost/vllm-openai:local}"
+VLLM_SRC_DIR="$(abs_path "${VLLM_SRC_DIR:-../vllm-src-main}")"
 PROXY_IMAGE="${PROXY_IMAGE:-localhost/vllm-control-proxy:local}"
-VLLM_SRC_DIR="$(absolute_path "${VLLM_SRC_DIR:-../vllm-src-main}")"
-VLLM_SRC_REMOTE="${VLLM_SRC_REMOTE:-git@github.com:Ntropic/vllm.git}"
-VLLM_SRC_BRANCH="${VLLM_SRC_BRANCH:-qwen3-5-mtp-share-backbone}"
+RUNTIME_VENV_DIR="$(abs_path "${RUNTIME_VENV_DIR:-.venv-runtime}")"
+RUNTIME_PYTHON_VERSION="${RUNTIME_PYTHON_VERSION:-3.12}"
+RUNTIME_PYTHON="$RUNTIME_VENV_DIR/bin/python"
+VLLM_WHEELHOUSE_DIR="$(abs_path "${VLLM_WHEELHOUSE_DIR:-.wheelhouse/cuda}")"
+VLLM_WHEELHOUSE_CUDA_TAG="${VLLM_WHEELHOUSE_CUDA_TAG:-cu130}"
+VLLM_PRECOMPILED_WHEEL_COMMIT="${VLLM_PRECOMPILED_WHEEL_COMMIT:-nightly}"
+VLLM_PRECOMPILED_WHEEL_VARIANT="${VLLM_PRECOMPILED_WHEEL_VARIANT:-cu130}"
+VLLM_PRECOMPILED_WHEEL_LOCATION="${VLLM_PRECOMPILED_WHEEL_LOCATION:-}"
+PYTORCH_CUDA_INDEX_BASE_URL="${PYTORCH_CUDA_INDEX_BASE_URL:-https://download.pytorch.org/whl}"
+VLLM_TORCH_CUDA_ARCH_LIST="${VLLM_TORCH_CUDA_ARCH_LIST:-12.0}"
+BASE_BUILD_MAX_JOBS="${BASE_BUILD_MAX_JOBS:-}"
+BASE_BUILD_NVCC_THREADS="${BASE_BUILD_NVCC_THREADS:-}"
+HOST_CC="${HOST_CC:-/usr/bin/gcc-15}"
+HOST_CXX="${HOST_CXX:-/usr/bin/g++-15}"
+PYTHON_CUDA_HOME="$RUNTIME_VENV_DIR/lib/python3.12/site-packages/nvidia/cu13"
+BUILD_CUDA_HOME="${BUILD_CUDA_HOME:-${CUDA_HOME:-}}"
+if [[ -z "$BUILD_CUDA_HOME" ]]; then
+  if [[ -x /opt/cuda/bin/nvcc ]]; then
+    BUILD_CUDA_HOME=/opt/cuda
+  else
+    BUILD_CUDA_HOME="$PYTHON_CUDA_HOME"
+  fi
+fi
+BUILD_CUDA_LIB_DIR="${BUILD_CUDA_LIB_DIR:-$BUILD_CUDA_HOME/lib64}"
+[[ -d "$BUILD_CUDA_LIB_DIR" ]] || BUILD_CUDA_LIB_DIR="$BUILD_CUDA_HOME/lib"
+
+need "$HOST_CC"
+need "$HOST_CXX"
+need "$BUILD_CUDA_HOME/bin/nvcc"
 
 mkdir -p hf-cache run
 
-if ((clean)); then
+if (( clean )); then
   podman-compose down --remove-orphans || true
   podman system reset -f
 fi
 
-if [[ ! -e "$VLLM_SRC_DIR" ]]; then
-  printf 'cloning vLLM source: %s -> %s\n' "$VLLM_SRC_REMOTE" "$VLLM_SRC_DIR"
-  git clone "$VLLM_SRC_REMOTE" "$VLLM_SRC_DIR"
-  git -C "$VLLM_SRC_DIR" checkout "$VLLM_SRC_BRANCH"
-elif [[ ! -d "$VLLM_SRC_DIR/.git" ]]; then
-  printf 'configured VLLM_SRC_DIR exists but is not a git repository: %s\n' "$VLLM_SRC_DIR" >&2
-  exit 2
+if (( prune )); then
+  prune_artifacts
 fi
 
+check_source_clean
 source_branch="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref HEAD)"
 source_commit="$(git -C "$VLLM_SRC_DIR" rev-parse HEAD)"
-source_upstream="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-source_remote="$(git -C "$VLLM_SRC_DIR" remote get-url origin 2>/dev/null || true)"
-if [[ "$source_upstream" == */* ]]; then
-  source_remote_name="${source_upstream%%/*}"
-  source_remote="$(git -C "$VLLM_SRC_DIR" remote get-url "$source_remote_name" 2>/dev/null || printf '%s' "$source_remote")"
-fi
-printf 'vLLM source: %s branch=%s tracking=%s commit=%s\n' "${source_remote:-unknown}" "$source_branch" "${source_upstream:-none}" "$source_commit"
+printf 'vLLM source: branch=%s commit=%s\n' "$source_branch" "$source_commit"
 
-if podman image exists "$VLLM_IMAGE"; then
-  :
-elif [[ "$VLLM_IMAGE" == localhost/* ]]; then
-  build_args=(
-    --format docker
-    -t "$VLLM_IMAGE"
-    -f "$SCRIPT_DIR/Containerfile.local-vllm"
-    --build-arg "VLLM_SOURCE_COMMIT=$source_commit"
-    --build-arg "VLLM_IMAGE_TAG=$VLLM_IMAGE"
-  )
-  if [[ -n "${VLLM_PRECOMPILED_WHEEL_COMMIT:-}" ]]; then
-    build_args+=(--build-arg "VLLM_PRECOMPILED_WHEEL_COMMIT=$VLLM_PRECOMPILED_WHEEL_COMMIT")
-  fi
-  if [[ -n "${VLLM_PRECOMPILED_WHEEL_VARIANT:-}" ]]; then
-    build_args+=(--build-arg "VLLM_PRECOMPILED_WHEEL_VARIANT=$VLLM_PRECOMPILED_WHEEL_VARIANT")
-  fi
-  if [[ -n "${VLLM_BASE_IMAGE:-}" ]]; then
-    build_args+=(--build-arg "VLLM_BASE_IMAGE=$VLLM_BASE_IMAGE")
-  fi
-  podman build "${build_args[@]}" "$VLLM_SRC_DIR"
-else
-  podman pull "$VLLM_IMAGE"
-fi
+ensure_runtime_venv
+install_runtime_vllm
+install_systemd_unit
+build_proxy_image
 
-podman build \
-  --format docker \
-  -t "$PROXY_IMAGE" \
-  -f "$SCRIPT_DIR/control/Dockerfile" \
-  "$SCRIPT_DIR"
-
-if ((no_up)); then
+if (( no_up )); then
+  printf 'Build/install complete. Proxy not started (--no-up).\n'
   exit 0
 fi
 
-podman-compose up -d --build
+podman-compose up -d proxy
