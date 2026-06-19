@@ -32,6 +32,12 @@ models:
     max_model_len: 65536
     max_num_batched_tokens: 4096
     gpu_memory_utilization: 0.94
+    launch_env:
+      VLLM_USE_FLASHINFER_SAMPLER: '0'
+      LIBRARY_PATH: /usr/lib
+    vllm_args:
+      language-model-only: true
+      linear-backend: cutlass
     speculative_config:
       method: mtp
       num_speculative_tokens: 2

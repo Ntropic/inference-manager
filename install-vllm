@@ -12,12 +12,16 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: ./install-vllm [--clean] [--prune] [--no-up] [--rebuild] [--yes]
+Usage: ./install-vllm [--clean] [--prune] [--no-up] [--rebuild] [--precompiled|--local-wheel] [--yes]
 Options:
   --clean    Reset rootless Podman storage for the current user.
   --prune    Remove local localhost/vllm* containers/images and dangling images.
   --no-up    Build/install only; do not start the proxy.
   --rebuild  Recreate .venv-runtime and reinstall vLLM/proxy image.
+  --precompiled
+             Install editable vLLM using remote precompiled extensions.
+  --local-wheel
+             Build and install a local compiled wheel.
   --yes      Do not prompt for --prune.
   -h, --help Show this help text.
 Environment is read from .env.
@@ -47,6 +51,20 @@ abs_path() {
   [[ "$1" == /* ]] && printf '%s\n' "$1" || printf '%s\n' "$SCRIPT_DIR/$1"
 }
 
+detect_cuda_arch_list() {
+  local caps
+  command -v nvidia-smi >/dev/null 2>&1 ||
+    die "VLLM_TORCH_CUDA_ARCH_LIST=auto requires nvidia-smi"
+  caps="$(
+    nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits |
+      awk 'match($0, /[0-9]+[.][0-9]+/) {print substr($0, RSTART, RLENGTH)}' |
+      sort -Vu |
+      paste -sd';' -
+  )"
+  [[ -n "$caps" ]] || die "could not detect GPU compute capability"
+  printf '%s\n' "$caps"
+}
+
 pip_install() {
   local -a args
   args=(--python "$RUNTIME_PYTHON")
@@ -58,11 +76,15 @@ pip_install() {
 }
 
 source_env() {
+  local env_vllm_src_dir="${VLLM_SRC_DIR:-}"
   if [[ -f .env ]]; then
     set -a
     # shellcheck disable=SC1091
     . ./.env
     set +a
+  fi
+  if [[ -n "$env_vllm_src_dir" ]]; then
+    VLLM_SRC_DIR="$env_vllm_src_dir"
   fi
 }
 
@@ -88,9 +110,17 @@ prune_artifacts() {
 }
 
 check_source_clean() {
-  [[ -d "$VLLM_SRC_DIR/.git" ]] || die "not a git repo: $VLLM_SRC_DIR"
+  git -C "$VLLM_SRC_DIR" rev-parse --git-dir >/dev/null || die "not a git repo: $VLLM_SRC_DIR"
   source_dirty="$(git -C "$VLLM_SRC_DIR" status --porcelain)"
   [[ -z "$source_dirty" ]] || die "dirty vLLM source tree: $VLLM_SRC_DIR"
+}
+
+clean_source_artifacts() {
+  (
+    cd "$VLLM_SRC_DIR"
+    find vllm -name '*.so' -delete
+    rm -rf build dist vllm.egg-info
+  )
 }
 
 ensure_runtime_venv() {
@@ -106,7 +136,21 @@ install_runtime_deps() {
   printf 'Installing runtime/build dependencies into %s\n' "$RUNTIME_VENV_DIR"
   pip_install -r "$VLLM_SRC_DIR/requirements/build/cuda.txt"
   pip_install -r "$VLLM_SRC_DIR/requirements/cuda.txt"
-  pip_install 'nvidia-cuda-runtime==13.0.96'
+  pin_runtime_packages
+  link_cuda_libs
+}
+
+pin_runtime_packages() {
+  pip_install \
+    'nvidia-cuda-runtime==13.0.96' \
+    'nvidia-cuda-nvcc==13.0.88' \
+    'nvidia-cuda-crt==13.0.88' \
+    'nvidia-cuda-cccl==13.0.85' \
+    'nvidia-nvvm==13.0.88'
+  pip_install 'fastapi==0.128.0' 'starlette==0.50.0'
+}
+
+link_cuda_libs() {
   [[ -d "$PYTHON_CUDA_HOME/lib" ]] && ln -sfn lib "$PYTHON_CUDA_HOME/lib64"
   [[ -f "$PYTHON_CUDA_HOME/lib/libcudart.so.13" ]] &&
     ln -sfn libcudart.so.13 "$PYTHON_CUDA_HOME/lib/libcudart.so"
@@ -117,32 +161,80 @@ install_runtime_deps() {
 }
 
 install_runtime_vllm() {
-  local marker expected_marker
-  local -a precompiled_env
+  local marker expected_marker wheel_dir wheel
+  local -a build_env
   marker="$RUNTIME_VENV_DIR/.vllm-source-commit"
-  expected_marker="mode=precompiled-editable
+  expected_marker="mode=$VLLM_INSTALL_MODE
 source=$source_commit
-precompiled=${VLLM_PRECOMPILED_WHEEL_LOCATION:-$VLLM_PRECOMPILED_WHEEL_COMMIT}
-variant=$VLLM_PRECOMPILED_WHEEL_VARIANT"
+precompiled_commit=${VLLM_PRECOMPILED_WHEEL_COMMIT:-}
+precompiled_location=${VLLM_PRECOMPILED_WHEEL_LOCATION:-}
+precompiled_variant=${VLLM_PRECOMPILED_WHEEL_VARIANT:-}
+cuda_home=$BUILD_CUDA_HOME
+torch_cuda_arch_list=$VLLM_TORCH_CUDA_ARCH_LIST"
 
   if (( ! rebuild )) && [[ -x "$RUNTIME_VENV_DIR/bin/vllm" && -f "$marker" ]] &&
     [[ "$(cat "$marker")" == "$expected_marker" ]]; then
+    pin_runtime_packages
+    link_cuda_libs
     printf 'vLLM runtime already installed for commit %s\n' "$source_commit"
     return 0
   fi
 
   install_runtime_deps
-  printf 'Installing host vLLM from %s with precompiled artifacts (%s/%s)\n' \
-    "$source_commit" "${VLLM_PRECOMPILED_WHEEL_LOCATION:-$VLLM_PRECOMPILED_WHEEL_COMMIT}" "$VLLM_PRECOMPILED_WHEEL_VARIANT"
-  precompiled_env=(
-    VLLM_USE_PRECOMPILED=1
-    VLLM_PRECOMPILED_WHEEL_COMMIT="$VLLM_PRECOMPILED_WHEEL_COMMIT"
-    VLLM_PRECOMPILED_WHEEL_VARIANT="$VLLM_PRECOMPILED_WHEEL_VARIANT"
+  if [[ "$VLLM_INSTALL_MODE" == precompiled ]]; then
+    printf 'Installing editable vLLM from %s with remote precompiled extensions\n' "$source_commit"
+    (
+      export VLLM_USE_PRECOMPILED=1
+      [[ -n "${VLLM_PRECOMPILED_WHEEL_COMMIT:-}" ]] &&
+        export VLLM_PRECOMPILED_WHEEL_COMMIT
+      [[ -n "${VLLM_PRECOMPILED_WHEEL_LOCATION:-}" ]] &&
+        export VLLM_PRECOMPILED_WHEEL_LOCATION
+      [[ -n "${VLLM_PRECOMPILED_WHEEL_VARIANT:-}" ]] &&
+        export VLLM_PRECOMPILED_WHEEL_VARIANT
+      pip_install --reinstall --torch-backend=auto --editable "$VLLM_SRC_DIR"
+    )
+    pin_runtime_packages
+    link_cuda_libs
+    printf '%s\n' "$expected_marker" > "$marker"
+    return 0
+  fi
+
+  need "$BUILD_CUDA_HOME/bin/nvcc"
+  printf 'Building host vLLM from local source %s\n' "$source_commit"
+  build_env=(
+    -u VLLM_USE_PRECOMPILED
+    -u VLLM_PRECOMPILED_WHEEL_COMMIT
+    -u VLLM_PRECOMPILED_WHEEL_LOCATION
+    -u VLLM_PRECOMPILED_WHEEL_VARIANT
+    CUDA_HOME="$BUILD_CUDA_HOME"
+    CUDA_PATH="$BUILD_CUDA_HOME"
+    CUDAToolkit_ROOT="$BUILD_CUDA_HOME"
+    CUDA_TOOLKIT_ROOT_DIR="$BUILD_CUDA_HOME"
+    CMAKE_CUDA_COMPILER="$BUILD_CUDA_HOME/bin/nvcc"
+    PATH="$BUILD_CUDA_HOME/bin:$PATH"
+    LD_LIBRARY_PATH="$BUILD_CUDA_LIB_DIR$HOST_COMPILER_LIB_PATH:${LD_LIBRARY_PATH:-}"
+    LIBRARY_PATH="$BUILD_CUDA_LIB_DIR$HOST_COMPILER_LIB_PATH:${LIBRARY_PATH:-}"
+    CC="$HOST_CC"
+    CXX="$HOST_CXX"
+    CUDAHOSTCXX="$HOST_CXX"
+    VLLM_TORCH_CUDA_ARCH_LIST="$VLLM_TORCH_CUDA_ARCH_LIST"
+    TORCH_CUDA_ARCH_LIST="$VLLM_TORCH_CUDA_ARCH_LIST"
   )
-  [[ -n "$VLLM_PRECOMPILED_WHEEL_LOCATION" ]] &&
-    precompiled_env+=(VLLM_PRECOMPILED_WHEEL_LOCATION="$VLLM_PRECOMPILED_WHEEL_LOCATION")
-  export "${precompiled_env[@]}"
-  pip_install --reinstall --torch-backend=auto --editable "$VLLM_SRC_DIR"
+  [[ -n "$VLLM_CMAKE_CUDA_FLAGS" ]] && build_env+=(VLLM_CMAKE_CUDA_FLAGS="$VLLM_CMAKE_CUDA_FLAGS")
+  [[ -n "$BASE_BUILD_MAX_JOBS" ]] && build_env+=(MAX_JOBS="$BASE_BUILD_MAX_JOBS")
+  [[ -n "$BASE_BUILD_NVCC_THREADS" ]] && build_env+=(NVCC_THREADS="$BASE_BUILD_NVCC_THREADS")
+
+  wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/vllm-wheel.XXXXXX")"
+  (
+    cd "$VLLM_SRC_DIR"
+    env "${build_env[@]}" "$RUNTIME_PYTHON" setup.py bdist_wheel --dist-dir="$wheel_dir" --py-limited-api=cp38
+  )
+  wheel="$(find "$wheel_dir" -maxdepth 1 -name 'vllm-*.whl' -print -quit)"
+  [[ -n "$wheel" ]] || die "vLLM wheel build produced no wheel"
+  pip_install --reinstall --no-deps "$wheel"
+  pin_runtime_packages
+  link_cuda_libs
+  rm -rf "$wheel_dir"
   printf '%s\n' "$expected_marker" > "$marker"
 }
 
@@ -169,6 +261,7 @@ prune=0
 no_up=0
 rebuild=0
 yes=0
+install_mode_arg=""
 
 while (($#)); do
   case "$1" in
@@ -176,6 +269,8 @@ while (($#)); do
     --prune) prune=1 ;;
     --no-up) no_up=1 ;;
     --rebuild) rebuild=1 ;;
+    --precompiled) install_mode_arg=precompiled ;;
+    --local-wheel) install_mode_arg=local-wheel ;;
     --yes) yes=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
@@ -198,30 +293,42 @@ RUNTIME_PYTHON_VERSION="${RUNTIME_PYTHON_VERSION:-3.12}"
 RUNTIME_PYTHON="$RUNTIME_VENV_DIR/bin/python"
 VLLM_WHEELHOUSE_DIR="$(abs_path "${VLLM_WHEELHOUSE_DIR:-.wheelhouse/cuda}")"
 VLLM_WHEELHOUSE_CUDA_TAG="${VLLM_WHEELHOUSE_CUDA_TAG:-cu130}"
-VLLM_PRECOMPILED_WHEEL_COMMIT="${VLLM_PRECOMPILED_WHEEL_COMMIT:-nightly}"
-VLLM_PRECOMPILED_WHEEL_VARIANT="${VLLM_PRECOMPILED_WHEEL_VARIANT:-cu130}"
-VLLM_PRECOMPILED_WHEEL_LOCATION="${VLLM_PRECOMPILED_WHEEL_LOCATION:-}"
 PYTORCH_CUDA_INDEX_BASE_URL="${PYTORCH_CUDA_INDEX_BASE_URL:-https://download.pytorch.org/whl}"
-VLLM_TORCH_CUDA_ARCH_LIST="${VLLM_TORCH_CUDA_ARCH_LIST:-12.0}"
+VLLM_INSTALL_MODE="${install_mode_arg:-${VLLM_INSTALL_MODE:-precompiled}}"
+case "$VLLM_INSTALL_MODE" in
+  precompiled|local-wheel) ;;
+  *) die "VLLM_INSTALL_MODE must be precompiled or local-wheel" ;;
+esac
+VLLM_PRECOMPILED_WHEEL_COMMIT="${VLLM_PRECOMPILED_WHEEL_COMMIT:-}"
+VLLM_PRECOMPILED_WHEEL_LOCATION="${VLLM_PRECOMPILED_WHEEL_LOCATION:-}"
+VLLM_PRECOMPILED_WHEEL_VARIANT="${VLLM_PRECOMPILED_WHEEL_VARIANT:-}"
+VLLM_TORCH_CUDA_ARCH_LIST="${VLLM_TORCH_CUDA_ARCH_LIST:-auto}"
+if [[ "$VLLM_TORCH_CUDA_ARCH_LIST" == auto ]]; then
+  VLLM_TORCH_CUDA_ARCH_LIST="$(detect_cuda_arch_list)"
+fi
+VLLM_CMAKE_CUDA_FLAGS="${VLLM_CMAKE_CUDA_FLAGS:-}"
 BASE_BUILD_MAX_JOBS="${BASE_BUILD_MAX_JOBS:-}"
 BASE_BUILD_NVCC_THREADS="${BASE_BUILD_NVCC_THREADS:-}"
-HOST_CC="${HOST_CC:-/usr/bin/gcc-15}"
-HOST_CXX="${HOST_CXX:-/usr/bin/g++-15}"
-PYTHON_CUDA_HOME="$RUNTIME_VENV_DIR/lib/python3.12/site-packages/nvidia/cu13"
-BUILD_CUDA_HOME="${BUILD_CUDA_HOME:-${CUDA_HOME:-}}"
-if [[ -z "$BUILD_CUDA_HOME" ]]; then
-  if [[ -x /opt/cuda/bin/nvcc ]]; then
-    BUILD_CUDA_HOME=/opt/cuda
-  else
-    BUILD_CUDA_HOME="$PYTHON_CUDA_HOME"
-  fi
+CONDA_GCC11_DIR="$(abs_path "${CONDA_GCC11_DIR:-.conda-gcc11}")"
+if [[ -z "${HOST_CC:-}" && -x "$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-gcc" ]]; then
+  HOST_CC="$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-gcc"
+else
+  HOST_CC="${HOST_CC:-/usr/bin/gcc-15}"
 fi
+if [[ -z "${HOST_CXX:-}" && -x "$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-g++" ]]; then
+  HOST_CXX="$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-g++"
+else
+  HOST_CXX="${HOST_CXX:-/usr/bin/g++-15}"
+fi
+HOST_COMPILER_LIB_PATH=""
+[[ "$HOST_CC" == "$CONDA_GCC11_DIR/"* ]] && HOST_COMPILER_LIB_PATH=":$CONDA_GCC11_DIR/lib"
+PYTHON_CUDA_HOME="$RUNTIME_VENV_DIR/lib/python3.12/site-packages/nvidia/cu13"
+BUILD_CUDA_HOME="${BUILD_CUDA_HOME:-${CUDA_HOME:-$PYTHON_CUDA_HOME}}"
 BUILD_CUDA_LIB_DIR="${BUILD_CUDA_LIB_DIR:-$BUILD_CUDA_HOME/lib64}"
 [[ -d "$BUILD_CUDA_LIB_DIR" ]] || BUILD_CUDA_LIB_DIR="$BUILD_CUDA_HOME/lib"
 
 need "$HOST_CC"
 need "$HOST_CXX"
-need "$BUILD_CUDA_HOME/bin/nvcc"
 
 mkdir -p hf-cache run
 
@@ -234,10 +341,13 @@ if (( prune )); then
   prune_artifacts
 fi
 
+clean_source_artifacts
 check_source_clean
 source_branch="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref HEAD)"
 source_commit="$(git -C "$VLLM_SRC_DIR" rev-parse HEAD)"
 printf 'vLLM source: branch=%s commit=%s\n' "$source_branch" "$source_commit"
+printf 'Install mode: %s\n' "$VLLM_INSTALL_MODE"
+printf 'CUDA arch list: %s\n' "$VLLM_TORCH_CUDA_ARCH_LIST"
 
 ensure_runtime_venv
 install_runtime_vllm

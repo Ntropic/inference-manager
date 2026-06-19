@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv*/
+.conda-gcc11/
 .build/
 .wheelhouse/
 hf-cache/
@@ -14,3 +15,4 @@ run/
 control/run/
 install_log
 screenlog.*
+cufile.log

@@ -80,6 +80,8 @@ def test_load_override_rejects_negative_speculative_token_count() -> None:
 
 def test_load_override_replaces_attention_moe_and_kv_settings() -> None:
     record = {
+        "max_model_len": 65536,
+        "enforce_eager": False,
         "attention_backend": "FLASHINFER",
         "moe_backend": "flashinfer_cutlass",
         "kv_cache_dtype": "fp8_e4m3",
@@ -89,6 +91,8 @@ def test_load_override_replaces_attention_moe_and_kv_settings() -> None:
     apply_load_overrides(
         record,
         {
+            "max_model_len": 32768,
+            "enforce_eager": True,
             "attention_backend": "TRITON_ATTN",
             "moe_backend": "marlin",
             "kv_cache_dtype": "turboquant_k8v4",
@@ -96,6 +100,8 @@ def test_load_override_replaces_attention_moe_and_kv_settings() -> None:
         },
     )
 
+    assert record["max_model_len"] == 32768
+    assert record["enforce_eager"] is True
     assert record["attention_backend"] == "TRITON_ATTN"
     assert record["moe_backend"] == "marlin"
     assert record["kv_cache_dtype"] == "turboquant_k8v4"

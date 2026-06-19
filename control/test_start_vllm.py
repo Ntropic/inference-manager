@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
+
 from .start_vllm import (
     build_args,
+    child_env_for_vllm,
     cleanup_stale_vllm_processes,
     error_excerpt_from_lines,
     fatal_error_from_log,
+    merge_status,
     parse_memory_line,
     resolve_load_target,
     stage_from_log,
@@ -56,6 +60,22 @@ def test_parse_memory_profile_line() -> None:
     assert payload["torch_peak_gib"] == 1.25
     assert payload["non_torch_gib"] == 0.75
     assert payload["weights_gib"] == 4.5
+
+
+def test_child_env_strips_supervisor_vllm_names(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_STATUS_FILE", "/tmp/status.json")
+    monkeypatch.setenv("VLLM_RUNTIME_ENV_FILE", "/tmp/runtime.env")
+    monkeypatch.setenv("VLLM_SRC_DIR", "/src")
+    monkeypatch.setenv("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
+    monkeypatch.setenv("VLLM_USE_V1", "1")
+
+    env = child_env_for_vllm()
+
+    assert "VLLM_STATUS_FILE" not in env
+    assert "VLLM_RUNTIME_ENV_FILE" not in env
+    assert "VLLM_SRC_DIR" not in env
+    assert "VLLM_ATTENTION_BACKEND" not in env
+    assert env["VLLM_USE_V1"] == "1"
 
 
 def test_parse_cuda_graph_line() -> None:
@@ -147,6 +167,15 @@ def test_stage_reports_current_activity_after_completion_logs() -> None:
     )
     assert stage_from_log("Available KV cache memory: 10.75 GiB") == "capturing CUDA graphs"
     assert stage_from_log("Graph capturing finished in 12 secs, took 2.25 GiB") == "starting API server"
+
+
+def test_merge_status_does_not_revive_failed_state(tmp_path) -> None:
+    path = tmp_path / "status.json"
+    path.write_text('{"state":"failed","stage":"runtime supervisor stopped"}', encoding="utf-8")
+
+    merge_status(path, state="running", last_log="KeyboardInterrupt: terminated")
+
+    assert json.loads(path.read_text(encoding="utf-8"))["state"] == "failed"
 
 
 def test_stage_ignores_warning_tracebacks_from_compile_cache_fallback() -> None:

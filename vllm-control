@@ -238,7 +238,6 @@ def cmd_add(args: argparse.Namespace) -> int:
     print(json.dumps(request("POST", "/control/models", payload), indent=2))
     return 0
 
-
 def cmd_load(args: argparse.Namespace) -> int:
     memory_overrides = [
         name
@@ -258,6 +257,12 @@ def cmd_load(args: argparse.Namespace) -> int:
         payload["gpu_memory_budget_gb"] = args.vram_budget_gb
     if args.kv_cache_gb is not None:
         payload["kv_cache_memory_gb"] = args.kv_cache_gb
+    max_model_len = getattr(args, "max_model_len", None)
+    enforce_eager = getattr(args, "enforce_eager", None)
+    if max_model_len is not None:
+        payload["max_model_len"] = max_model_len
+    if enforce_eager:
+        payload["enforce_eager"] = True
     attention_backend = getattr(args, "attention_backend", None)
     moe_backend = getattr(args, "moe_backend", None)
     if attention_backend is not None:
@@ -357,6 +362,13 @@ def latest_runtime_oom(since: float | None = None) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return ""
+    oom_lines = [
+        line
+        for line in output.splitlines()
+        if "oom-kill" in line or "OOM killer" in line
+    ]
+    if not oom_lines:
+        return ""
     lines = [
         line
         for line in output.splitlines()
@@ -439,8 +451,9 @@ def load_failure_message(job: dict, fallback: str) -> str:
         error_excerpt = launch.get("error_excerpt") or launch.get("previous_error_excerpt")
         if isinstance(error_excerpt, str) and error_excerpt.strip():
             details.append("backend exception:\n" + error_excerpt.strip())
-    if "backend emitted an error" in message or "backend process disappeared" in message:
-        oom = latest_runtime_oom(launch.get("started_at"))
+    started_at = launch.get("started_at")
+    if isinstance(started_at, (int, float)):
+        oom = latest_runtime_oom(started_at)
         if oom:
             details.append("systemd:\n" + oom)
     if not details:
@@ -843,10 +856,6 @@ def cmd_pull(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def cmd_job(args: argparse.Namespace) -> int:
-    return print_job_progress({"id": args.id}, "job", args.interval)
-
-
 def cmd_rm(args: argparse.Namespace) -> int:
     print(json.dumps(request("DELETE", f"/control/models/{args.name}"), indent=2))
     return 0
@@ -890,49 +899,6 @@ def cmd_overhead(args: argparse.Namespace) -> int:
     if not complete:
         print("note: memory profile is partial; overhead is the sum of known components only")
     return 0
-
-
-def cmd_overhead_report(args: argparse.Namespace) -> int:
-    memory_overrides = [
-        name
-        for name, value in (
-            ("--vram-budget", args.vram_budget),
-            ("--vram-budget-gb", args.vram_budget_gb),
-            ("--kv-cache-gb", args.kv_cache_gb),
-        )
-        if value is not None
-    ]
-    if len(memory_overrides) > 1:
-        raise SystemExit(f"choose only one memory override: {', '.join(memory_overrides)}")
-    models = [record["name"] for record in request("GET", "/control/models").get("models", [])]
-    results = []
-    exit_code = 0
-    for model in models:
-        print(f"== loading {model} ==", flush=True)
-        load_args = argparse.Namespace(
-            name=model,
-            no_stream=False,
-            interval=args.interval,
-            json=False,
-            vram_budget=args.vram_budget,
-            vram_budget_gb=args.vram_budget_gb,
-            kv_cache_gb=args.kv_cache_gb,
-        )
-        result = cmd_load(load_args)
-        overhead = request("GET", "/control/overhead")
-        results.append({"model": model, "load_exit_code": result, "overhead": overhead})
-        if result:
-            exit_code = result
-            if not args.keep_going:
-                break
-    output = {
-        "created_at": time.time(),
-        "models": results,
-    }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {args.output}")
-    return exit_code
 
 
 def benchmark_missing_deps(skip_quality: bool = False) -> list[str]:
@@ -1009,7 +975,7 @@ def resolve_benchmark_tasks(args: argparse.Namespace) -> tuple[str, list[str]]:
     return args.tasks, tasks
 
 
-def load_benchmark_records(model_a: str, model_b: str) -> tuple[dict, dict]:
+def load_benchmark_record(model: str) -> dict:
     models_path = ROOT / "models.yaml"
     if not models_path.exists():
         raise SystemExit(f"config file not found: {models_path}")
@@ -1017,7 +983,7 @@ def load_benchmark_records(model_a: str, model_b: str) -> tuple[dict, dict]:
 
     registry = Registry(models_path, ROOT / "hf-cache")
     try:
-        return registry.get_model(model_a), registry.get_model(model_b)
+        return registry.get_model(model)
     except RegistryError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -1105,20 +1071,6 @@ def run_completion_benchmark(model: str, prompts: list[str], repetitions: int, m
     }
 
 
-def token_delta(model_a: dict, model_b: dict) -> dict:
-    left = model_a.get("totals", {})
-    right = model_b.get("totals", {})
-    return {
-        "status": "ok",
-        "model_a_prompt_tokens": left.get("prompt_tokens", 0),
-        "model_b_prompt_tokens": right.get("prompt_tokens", 0),
-        "delta_prompt_tokens": right.get("prompt_tokens", 0) - left.get("prompt_tokens", 0),
-        "model_a_completion_tokens": left.get("completion_tokens", 0),
-        "model_b_completion_tokens": right.get("completion_tokens", 0),
-        "delta_completion_tokens": right.get("completion_tokens", 0) - left.get("completion_tokens", 0),
-    }
-
-
 def run_lm_eval(model: str, tokenizer: str, tasks: list[str], limit: int | None, max_tokens: int) -> dict:
     evaluator = importlib.import_module("lm_eval.evaluator")
     openai_completions = importlib.import_module("lm_eval.models.openai_completions")
@@ -1162,21 +1114,29 @@ def prompt_corpus_help() -> str:
     return "\n".join(lines)
 
 
-def benchmark_output_path(path: Path | None, model_a: str, model_b: str) -> Path:
+def benchmark_output_path(path: Path | None, model: str) -> Path:
     if path is None:
-        path = Path(f"{model_a.replace('/', '_')}-vs-{model_b.replace('/', '_')}.json")
+        path = Path(f"{model.replace('/', '_')}.json")
     if path.parent == Path("."):
         return BENCHMARK_OUTPUT_DIR / path
     return path
 
 
-def load_benchmark_model(name: str, interval: float) -> None:
-    job = request("POST", "/control/models/load-async", {"name": name})
-    if print_load_progress(job, interval, False):
-        raise RuntimeError(f"failed to load model '{name}'")
+def run_load_command(name: str, interval: float, load_args: list[str]) -> subprocess.CompletedProcess[str]:
+    command = [str(ROOT / "vllm-control"), "load", name, "--interval", str(interval), *load_args]
+    return subprocess.run(command, text=True, check=False)
+
+
+def load_benchmark_model(name: str, interval: float, load_args: list[str]) -> None:
+    completed = run_load_command(name, interval, load_args)
+    if completed.returncode:
+        raise RuntimeError(f"load command failed with exit code {completed.returncode}")
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
+    load_args = getattr(args, "load_args", [])
+    if load_args and not load_args[0].startswith("-"):
+        raise SystemExit("benchmark accepts one model; run it once per model")
     check_benchmark_deps(args.skip_quality)
     if args.repetitions < 1:
         raise SystemExit("--repetitions must be at least 1")
@@ -1190,7 +1150,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         raise SystemExit("--prompt-max-chars must be at least 0")
     prompt_source, prompts = resolve_benchmark_prompts(args)
     task_source, tasks = ("skipped", []) if args.skip_quality else resolve_benchmark_tasks(args)
-    record_a, record_b = load_benchmark_records(args.model_a, args.model_b)
+    record = load_benchmark_record(args.model)
     report = {
         "created_at": time.time(),
         "params": {
@@ -1204,50 +1164,42 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             "repetitions": args.repetitions,
             "max_new_tokens": args.max_new_tokens,
             "task_limit": args.task_limit,
+            "load_args": load_args,
         },
-        "model_a": benchmark_model_info(record_a),
-        "model_b": benchmark_model_info(record_b),
-        "benchmarks": {"speed": {}, "quality": {}, "token_delta": {"status": "pending"}},
+        "model": benchmark_model_info(record),
+        "benchmarks": {"speed": {}, "quality": {}},
     }
     exit_code = 0
-    completions: dict[str, dict] = {}
-    for side, record in (("model_a", record_a), ("model_b", record_b)):
-        name = record["name"]
-        try:
-            print(f"loading {side}: {name}", file=sys.stderr, flush=True)
-            load_benchmark_model(name, args.load_interval)
-            report[side]["status"] = "ok"
-            print(f"running prompt corpus for {side}: {name}", file=sys.stderr, flush=True)
-            completion_result = run_completion_benchmark(name, prompts, args.repetitions, 1)
-            completions[side] = completion_result
-            report["benchmarks"]["speed"][side] = {
-                key: completion_result[key]
-                for key in ("status", "totals", "latency_seconds", "prompt_tokens_per_second")
+    name = record["name"]
+    try:
+        print(f"loading model: {name}", file=sys.stderr, flush=True)
+        load_benchmark_model(name, args.load_interval, load_args)
+        report["model"]["status"] = "ok"
+        print(f"running prompt corpus for model: {name}", file=sys.stderr, flush=True)
+        completion_result = run_completion_benchmark(name, prompts, args.repetitions, 1)
+        report["benchmarks"]["speed"] = {
+            key: completion_result[key]
+            for key in ("status", "totals", "latency_seconds", "prompt_tokens_per_second")
+        }
+        if args.skip_quality:
+            report["benchmarks"]["quality"] = {"status": "skipped"}
+        else:
+            print(f"running lm_eval for model: {name}", file=sys.stderr, flush=True)
+            tokenizer = benchmark_tokenizer_ref(record)
+            report["benchmarks"]["quality"] = {
+                "status": "ok",
+                "results": run_lm_eval(name, tokenizer, tasks, args.task_limit, args.max_new_tokens),
             }
-            if args.skip_quality:
-                report["benchmarks"]["quality"][side] = {"status": "skipped"}
-            else:
-                print(f"running lm_eval for {side}: {name}", file=sys.stderr, flush=True)
-                tokenizer = benchmark_tokenizer_ref(record)
-                report["benchmarks"]["quality"][side] = {
-                    "status": "ok",
-                    "results": run_lm_eval(name, tokenizer, tasks, args.task_limit, args.max_new_tokens),
-                }
-        except Exception as exc:  # noqa: BLE001
-            exit_code = 1
-            result = error_result(exc)
-            report[side]["status"] = "error"
-            report[side]["error"] = result["error"]
-            report["benchmarks"]["speed"].setdefault(side, result)
-            report["benchmarks"]["quality"].setdefault(side, result)
-            print(f"{side} failed: {result['error']}", file=sys.stderr, flush=True)
-            break
-    if "model_a" in completions and "model_b" in completions:
-        report["benchmarks"]["token_delta"] = token_delta(completions["model_a"], completions["model_b"])
-    elif exit_code:
-        report["benchmarks"]["token_delta"] = {"status": "error", "error": "both model prompt runs did not complete"}
+    except Exception as exc:  # noqa: BLE001
+        exit_code = 1
+        result = error_result(exc)
+        report["model"]["status"] = "error"
+        report["model"]["error"] = result["error"]
+        report["benchmarks"]["speed"] = result
+        report["benchmarks"]["quality"] = result
+        print(f"benchmark failed: {result['error']}", file=sys.stderr, flush=True)
     output = json.dumps(report, indent=2) + "\n"
-    output_path = benchmark_output_path(args.output, args.model_a, args.model_b)
+    output_path = benchmark_output_path(args.output, args.model)
     if output_path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(output, encoding="utf-8")
@@ -1255,6 +1207,12 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     else:
         print(output, end="")
     return exit_code
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    from control.cli import profile
+
+    return profile.main(args.profile_args, prog="vllm-control profile")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1323,6 +1281,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Temporary explicit KV cache size in GiB for this load",
     )
     load.add_argument("--attention-backend", help="Temporary attention backend for this load")
+    load.add_argument("--max-model-len", type=int, help="Temporary context length for this load")
+    load.add_argument("--enforce-eager", action="store_true", help="Temporarily disable torch.compile/CUDA graphs")
     load.add_argument("--moe-backend", help="Temporary MoE backend for this load")
     load.add_argument("--kv-cache-dtype", help="Temporary KV cache dtype for this load")
     load.add_argument("--kv-cache-layout", help="Temporary KV cache layout for this load")
@@ -1344,11 +1304,6 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("--keep-going", action="store_true", help="Continue pulling remaining models after a failure")
     pull.set_defaults(func=cmd_pull)
 
-    job = subparsers.add_parser("job")
-    job.add_argument("id")
-    job.add_argument("--interval", type=float, default=2.0, help="Progress polling interval in seconds")
-    job.set_defaults(func=cmd_job)
-
     rm = subparsers.add_parser("rm")
     rm.add_argument("name")
     rm.set_defaults(func=cmd_rm)
@@ -1357,26 +1312,16 @@ def build_parser() -> argparse.ArgumentParser:
     overhead.add_argument("--json", action="store_true")
     overhead.set_defaults(func=cmd_overhead)
 
-    overhead_report = subparsers.add_parser("overhead-report")
-    overhead_report.add_argument("--output", type=Path, required=True)
-    overhead_report.add_argument("--interval", type=float, default=5.0)
-    overhead_report.add_argument("--keep-going", action="store_true")
-    overhead_report.add_argument("--vram-budget", type=float)
-    overhead_report.add_argument("--vram-budget-gb", type=float)
-    overhead_report.add_argument("--kv-cache-gb", type=float)
-    overhead_report.set_defaults(func=cmd_overhead_report)
-
-    subparsers.add_parser("benchmark-prompt-corpora").set_defaults(
-        func=lambda _: print(json.dumps(BENCHMARK_PROMPT_CORPORA, indent=2)) or 0
-    )
+    profile = subparsers.add_parser("profile", add_help=False)
+    profile.add_argument("profile_args", nargs=argparse.REMAINDER)
+    profile.set_defaults(func=cmd_profile)
 
     benchmark = subparsers.add_parser(
         "benchmark",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=prompt_corpus_help(),
+        epilog=prompt_corpus_help() + "\n\nUnknown options are forwarded to `vllm-control load`.",
     )
-    benchmark.add_argument("model_a")
-    benchmark.add_argument("model_b")
+    benchmark.add_argument("model")
     benchmark.add_argument("--prompt-corpus", default="wikitext2", choices=sorted(BENCHMARK_PROMPT_CORPORA))
     benchmark.add_argument("--prompt-limit", type=int, default=32, help="Number of corpus texts to use")
     benchmark.add_argument("--prompt-min-chars", type=int, default=200, help="Skip corpus texts shorter than this")
@@ -1398,9 +1343,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "profile":
+        from control.cli import profile
+
+        return profile.main(argv[1:], prog="vllm-control profile")
     parser = build_parser()
-    args = parser.parse_args()
+    args, unknown = parser.parse_known_args(argv)
+    if args.command == "benchmark":
+        args.load_args = unknown
+    elif unknown:
+        parser.error("unrecognized arguments: " + " ".join(unknown))
     try:
         return args.func(args)
     except requests.RequestException as exc:

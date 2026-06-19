@@ -28,6 +28,8 @@ def test_load_command_sends_temporary_backend_overrides(capsys) -> None:
         vram_budget=None,
         vram_budget_gb=None,
         kv_cache_gb=None,
+        max_model_len=32768,
+        enforce_eager=True,
         attention_backend="TRITON_ATTN",
         moe_backend="marlin",
         kv_cache_dtype="turboquant_k8v4",
@@ -44,6 +46,8 @@ def test_load_command_sends_temporary_backend_overrides(capsys) -> None:
             "/control/models/load",
             {
                 "name": "qwen3.6:35b",
+                "max_model_len": 32768,
+                "enforce_eager": True,
                 "attention_backend": "TRITON_ATTN",
                 "moe_backend": "marlin",
                 "kv_cache_dtype": "turboquant_k8v4",
@@ -78,6 +82,7 @@ def test_load_failure_message_includes_backend_error(monkeypatch) -> None:
         {
             "message": "backend emitted an error",
             "backend_launch_status": {
+                "started_at": 1.0,
                 "last_log": "Traceback (most recent call last):",
                 "error_excerpt": "RuntimeError: backend broke",
             },
@@ -91,7 +96,7 @@ def test_load_failure_message_includes_backend_error(monkeypatch) -> None:
 
 
 def test_benchmark_config_loads_merged_models(tmp_path, monkeypatch) -> None:
-    monkeypatch.setitem(CONTROL, "ROOT", tmp_path)
+    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "ROOT", tmp_path)
     (tmp_path / "models.yaml").write_text(
         yaml.safe_dump(
             {
@@ -105,13 +110,11 @@ def test_benchmark_config_loads_merged_models(tmp_path, monkeypatch) -> None:
         encoding="utf-8",
     )
 
-    left, right = CONTROL["load_benchmark_records"]("a", "b")
+    record = CONTROL["load_benchmark_record"]("a")
 
-    assert left["kv_cache_dtype"] == "fp8_e4m3"
-    assert left["max_num_seqs"] == 8
-    assert right["kv_cache_dtype"] == "fp8_e4m3"
-    assert right["max_num_seqs"] == 2
-    assert left["source_model"] == right["source_model"] == "org/base"
+    assert record["kv_cache_dtype"] == "fp8_e4m3"
+    assert record["max_num_seqs"] == 8
+    assert record["source_model"] == "org/base"
 
 
 def test_benchmark_tokenizer_uses_pruned_load_target(tmp_path, monkeypatch) -> None:
@@ -128,10 +131,10 @@ def test_benchmark_tokenizer_uses_pruned_load_target(tmp_path, monkeypatch) -> N
 
 
 def test_benchmark_missing_config_fails_cleanly(tmp_path, monkeypatch) -> None:
-    monkeypatch.setitem(CONTROL, "ROOT", tmp_path)
+    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "ROOT", tmp_path)
 
     with pytest.raises(SystemExit, match="config file not found"):
-        CONTROL["load_benchmark_records"]("a", "b")
+        CONTROL["load_benchmark_record"]("a")
 
 
 def test_benchmark_speed_uses_vllm_completion_path(monkeypatch) -> None:
@@ -157,20 +160,53 @@ def test_benchmark_speed_uses_vllm_completion_path(monkeypatch) -> None:
     assert result["totals"]["completion_tokens"] == 5
 
 
+def test_benchmark_load_forwards_unknown_args(monkeypatch) -> None:
+    calls = []
+
+    class Completed:
+        returncode = 0
+
+    def fake_run(command, text=None, check=None):
+        calls.append((command, text, check))
+        return Completed()
+
+    monkeypatch.setattr(CONTROL["subprocess"], "run", fake_run)
+
+    CONTROL["load_benchmark_model"]("qwen3.6:27b", 1, ["--max-model-len", "32768"])
+
+    assert calls == [
+        (
+            [
+                str(Path(__file__).resolve().parent.parent / "vllm-control"),
+                "load",
+                "qwen3.6:27b",
+                "--interval",
+                "1",
+                "--max-model-len",
+                "32768",
+            ],
+            True,
+            False,
+        )
+    ]
+
+
 def test_benchmark_report_shape_and_partial_failure(tmp_path, monkeypatch, capsys) -> None:
     output = tmp_path / "report.json"
     args = argparse.Namespace(
-        model_a="a",
-        model_b="b",
+        model="a",
         prompt_corpus="wikitext2",
         prompt_limit=2,
         prompt_min_chars=10,
+        prompt_max_chars=12000,
         tasks="task1",
         repetitions=1,
         max_new_tokens=4,
         task_limit=None,
         skip_quality=False,
         output=output,
+        load_interval=1,
+        load_args=["--max-model-len", "32768"],
     )
     loads = []
 
@@ -178,21 +214,13 @@ def test_benchmark_report_shape_and_partial_failure(tmp_path, monkeypatch, capsy
     monkeypatch.setitem(CONTROL["cmd_benchmark"].__globals__, "load_prompt_corpus", lambda *args: ["some corpus text"])
     monkeypatch.setitem(
         CONTROL["cmd_benchmark"].__globals__,
-        "load_benchmark_records",
-        lambda *_: (
-            {"name": "a", "source_model": "org/a", "load_target": "org/a"},
-            {"name": "b", "source_model": "org/b", "load_target": "org/b"},
-        ),
+        "load_benchmark_record",
+        lambda *_: {"name": "a", "source_model": "org/a", "load_target": "org/a"},
     )
     monkeypatch.setitem(CONTROL["cmd_benchmark"].__globals__, "run_lm_eval", lambda *args: {"results": {"acc": 1}})
-
-    def fake_request(method, path, payload=None):
-        loads.append((method, path, payload))
-        return {"ok": True}
+    monkeypatch.setitem(CONTROL["cmd_benchmark"].__globals__, "load_benchmark_model", lambda *args: loads.append(args))
 
     def fake_completion(model, *_):
-        if model == "b":
-            raise RuntimeError("boom")
         return {
             "status": "ok",
             "samples": [{"prompt_index": 0, "repetition": 1, "prompt_tokens": 1, "completion_tokens": 2, "elapsed_seconds": 0.5}],
@@ -201,29 +229,27 @@ def test_benchmark_report_shape_and_partial_failure(tmp_path, monkeypatch, capsy
             "prompt_tokens_per_second": 2.0,
         }
 
-    monkeypatch.setitem(CONTROL["cmd_benchmark"].__globals__, "request", fake_request)
     monkeypatch.setitem(CONTROL["cmd_benchmark"].__globals__, "run_completion_benchmark", fake_completion)
 
-    assert CONTROL["cmd_benchmark"](args) == 1
+    assert CONTROL["cmd_benchmark"](args) == 0
     report = json.loads(output.read_text(encoding="utf-8"))
 
-    assert loads == [("POST", "/control/models/load", {"name": "a"}), ("POST", "/control/models/load", {"name": "b"})]
-    assert report["model_a"]["status"] == "ok"
-    assert report["model_b"]["status"] == "error"
-    assert report["benchmarks"]["speed"]["model_a"]["prompt_tokens_per_second"] == 2.0
-    assert report["benchmarks"]["token_delta"]["status"] == "error"
+    assert loads == [("a", 1, ["--max-model-len", "32768"])]
+    assert report["model"]["status"] == "ok"
+    assert report["params"]["load_args"] == ["--max-model-len", "32768"]
+    assert report["benchmarks"]["speed"]["prompt_tokens_per_second"] == 2.0
     assert "wrote" in capsys.readouterr().err
 
 
 def test_benchmark_missing_deps_one_install_hint(monkeypatch) -> None:
-    monkeypatch.setitem(CONTROL["check_benchmark_deps"].__globals__, "benchmark_missing_deps", lambda: ["lm-eval"])
+    monkeypatch.setitem(CONTROL["check_benchmark_deps"].__globals__, "benchmark_missing_deps", lambda *_: ["lm-eval"])
 
     with pytest.raises(SystemExit, match="pip install lm-eval"):
         CONTROL["check_benchmark_deps"]()
 
 
 def test_benchmark_builtin_prompt_and_task_sets(monkeypatch) -> None:
-    args = argparse.Namespace(prompt_corpus="wikitext2", prompt_limit=1, prompt_min_chars=0, tasks="gsm8k")
+    args = argparse.Namespace(prompt_corpus="wikitext2", prompt_limit=1, prompt_min_chars=0, prompt_max_chars=12000, tasks="gsm8k")
     monkeypatch.setitem(CONTROL["resolve_benchmark_prompts"].__globals__, "load_prompt_corpus", lambda *args: ["corpus text"])
 
     prompt_source, prompts = CONTROL["resolve_benchmark_prompts"](args)

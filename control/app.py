@@ -36,6 +36,10 @@ def resolve_huggingface_token(env: dict[str, str]) -> str:
 
 
 def apply_load_overrides(record: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("max_model_len") is not None:
+        record["max_model_len"] = payload["max_model_len"]
+    if payload.get("enforce_eager") is not None:
+        record["enforce_eager"] = payload["enforce_eager"]
     if payload.get("gpu_memory_utilization") is not None:
         record["gpu_memory_utilization"] = payload["gpu_memory_utilization"]
         record["gpu_memory_budget_gb"] = None
@@ -423,6 +427,10 @@ class ControlService:
                         backend_replaced = True
                     launch_matches = launch_status.get("load_target") == record["load_target"]
                     if backend_replaced and launch_matches:
+                        if launch_status.get("state") == "failed":
+                            self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
+                            summary = str(launch_status.get("fatal_error") or launch_status.get("stage") or "backend failed")
+                            raise BackendError(self._format_backend_failure(summary, launch_status))
                         stage = launch_status.get("stage")
                         if isinstance(stage, str) and stage:
                             last_message = stage

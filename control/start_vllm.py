@@ -12,6 +12,48 @@ from pathlib import Path
 from typing import Any
 
 
+SUPERVISOR_VLLM_ENV = {
+    "VLLM_ASYNC_SCHEDULING",
+    "VLLM_ATTENTION_BACKEND",
+    "VLLM_BACKEND_PORT",
+    "VLLM_CMAKE_CUDA_FLAGS",
+    "VLLM_DTYPE",
+    "VLLM_ENABLE_CHUNKED_PREFILL",
+    "VLLM_ENABLE_EXPERT_PARALLEL",
+    "VLLM_ENABLE_PREFIX_CACHING",
+    "VLLM_ENFORCE_EAGER",
+    "VLLM_EXTRA_ARGS",
+    "VLLM_GPU_MEMORY_BUDGET_GB",
+    "VLLM_GPU_MEMORY_UTILIZATION",
+    "VLLM_IMAGE",
+    "VLLM_KV_CACHE_DTYPE",
+    "VLLM_KV_CACHE_LAYOUT",
+    "VLLM_KV_CACHE_MEMORY_BYTES",
+    "VLLM_LAUNCH_ENV",
+    "VLLM_LOAD_TARGET",
+    "VLLM_MAX_MODEL_LEN",
+    "VLLM_MAX_NUM_BATCHED_TOKENS",
+    "VLLM_MAX_NUM_SEQS",
+    "VLLM_MODEL",
+    "VLLM_MOE_BACKEND",
+    "VLLM_QUANTIZATION",
+    "VLLM_REASONING_PARSER",
+    "VLLM_RUNTIME_ENV_FILE",
+    "VLLM_SERVED_MODEL_NAMES",
+    "VLLM_SPECULATIVE_CONFIG",
+    "VLLM_SRC_BRANCH",
+    "VLLM_SRC_DIR",
+    "VLLM_SRC_REMOTE",
+    "VLLM_STATUS_FILE",
+    "VLLM_TOKENIZER",
+    "VLLM_TOOL_CALL_PARSER",
+    "VLLM_TORCH_CUDA_ARCH_LIST",
+    "VLLM_TRUST_REMOTE_CODE",
+    "VLLM_UNLOADED",
+    "VLLM_WHEELHOUSE_DIR",
+}
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     env: dict[str, str] = {}
     if not path.exists():
@@ -161,6 +203,13 @@ def _append_launch_env(config: dict[str, str], env: dict[str, str]) -> None:
         raise RuntimeError("VLLM_LAUNCH_ENV must be a JSON object")
     for key, value in launch_env.items():
         env[str(key)] = str(value)
+
+
+def child_env_for_vllm() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in SUPERVISOR_VLLM_ENV:
+        env.pop(key, None)
+    return env
 
 
 def triton_libcuda_path() -> str:
@@ -326,6 +375,8 @@ def merge_status(path: Path, **updates: Any) -> None:
             current = {}
     except (OSError, json.JSONDecodeError):
         current = {}
+    if current.get("state") in {"failed", "stopping"} and updates.get("state") == "running":
+        updates.pop("state")
     if isinstance(current.get("memory_profile"), dict) and isinstance(updates.get("memory_profile"), dict):
         updates["memory_profile"] = {**current["memory_profile"], **updates["memory_profile"]}
     if (
@@ -650,11 +701,7 @@ def prepare_gpu_for_launch(
 def launch_child(config: dict[str, str]) -> subprocess.Popen[str]:
     args = build_args(config)
     print(json.dumps({"event": "launch", "load_target": config["load_target"], "args": args}), flush=True)
-    child_env = os.environ.copy()
-    if config["attention_backend"]:
-        child_env["VLLM_ATTENTION_BACKEND"] = config["attention_backend"]
-    if config["kv_cache_layout"]:
-        child_env["VLLM_KV_CACHE_LAYOUT"] = config["kv_cache_layout"]
+    child_env = child_env_for_vllm()
     _append_launch_env(config, child_env)
     if not child_env.get("TRITON_LIBCUDA_PATH"):
         libcuda_path = triton_libcuda_path()
@@ -673,6 +720,16 @@ def main() -> int:
         nonlocal should_stop
         should_stop = True
         print(json.dumps({"event": "signal", "signal": signum}))
+        try:
+            merge_status(
+                status_path,
+                state="failed",
+                stage=f"runtime supervisor stopped by signal {signum}",
+                fatal_error=f"runtime supervisor stopped by signal {signum}",
+                gpu_memory=gpu_memory_snapshot(),
+            )
+        except Exception:
+            pass
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
