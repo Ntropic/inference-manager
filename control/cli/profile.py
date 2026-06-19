@@ -58,14 +58,6 @@ DENSE_MODEL = "dense"
 UNKNOWN_MODEL = "unknown"
 ACTIVE_PROGRESS_WIDTH = 0
 ACTIVE_PROGRESS_MESSAGE = ""
-LOAD_MATRIX_ALIASES = {
-    "attention-backends": "attention-backend",
-    "moe-backends": "moe-backend",
-    "mtp-tokens": "speculative-tokens",
-    "mtp-moe-backends": "mtp-moe-backend",
-    "kv-cache-dtypes": "kv-cache-dtype",
-    "kv-cache-layouts": "kv-cache-layout",
-}
 RESULT_LOAD_OPTIONS = {
     "attention-backend": "attention_backend",
     "moe-backend": "moe_backend",
@@ -1250,8 +1242,7 @@ def expand_explicit_cases(
 
 
 def canonical_load_option(raw_option: str) -> str:
-    option = raw_option.strip().lstrip("-").replace("_", "-")
-    return LOAD_MATRIX_ALIASES.get(option, option)
+    return raw_option.strip().lstrip("-").replace("_", "-")
 
 
 def result_key_for_load_option(option: str) -> str:

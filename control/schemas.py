@@ -65,20 +65,6 @@ def optional_str(payload: dict[str, Any], key: str) -> str | None:
     return value.strip()
 
 
-def optional_json_text(payload: dict[str, Any], key: str) -> str | None:
-    value = payload.get(key)
-    if value is None:
-        return None
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError(f"{key} must be a JSON string or object when provided")
-        return stripped
-    if isinstance(value, (dict, list)):
-        return json.dumps(value)
-    raise ValueError(f"{key} must be a JSON string or object when provided")
-
-
 def optional_object(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
     value = payload.get(key)
     if value is None:
@@ -188,14 +174,6 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if speculative_config is not None and not isinstance(speculative_config, (dict, list, str)):
         raise ValueError("speculative_config must be a JSON object, array, or string when provided")
     vllm_args = optional_object(payload, "vllm_args") or {}
-    hf_overrides = optional_json_text(payload, "hf_overrides")
-    diffusion_config = optional_json_text(payload, "diffusion_config")
-    if hf_overrides is not None:
-        vllm_args = dict(vllm_args)
-        vllm_args.setdefault("hf-overrides", hf_overrides)
-    if diffusion_config is not None:
-        vllm_args = dict(vllm_args)
-        vllm_args.setdefault("diffusion-config", diffusion_config)
 
     trust_remote_code = optional_bool(payload, "trust_remote_code")
     enable_prefix_caching = optional_bool(payload, "enable_prefix_caching")

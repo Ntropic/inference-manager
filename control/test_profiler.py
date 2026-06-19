@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 
-PROFILER = runpy.run_path(str(Path(__file__).resolve().parent.parent / "vllm-profiler"))
+PROFILER = runpy.run_path(str(Path(__file__).resolve().parent / "cli" / "profile.py"))
 
 
 def metric_line(name: str, value: float, **labels: str) -> str:
@@ -188,25 +188,6 @@ def test_free_load_matrix_parses_all_loader_options() -> None:
         "attention-backend": ["FLASHINFER", "TRITON_ATTN"],
         "speculative-tokens": ["0", "2"],
         "gpu-memory-utilization": ["0.80", "0.90"],
-    }
-
-
-def test_old_plural_matrix_flags_are_canonicalized() -> None:
-    parser = PROFILER["build_parser"]()
-    args = PROFILER["parse_profiler_args"](
-        parser,
-        [
-            "model",
-            "--attention-backends",
-            "FLASHINFER",
-            "--mtp-tokens",
-            "0",
-        ],
-    )
-
-    assert args.load_matrix == {
-        "attention-backend": ["FLASHINFER"],
-        "speculative-tokens": ["0"],
     }
 
 

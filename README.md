@@ -42,7 +42,6 @@ Continue or other OpenAI-compatible clients should talk to:
 - `models.yaml`
 - `control/`
 - `vllm-control`
-- `vllm-profiler`
 - `vllm-proxy`
 
 ## Start Clean
@@ -351,7 +350,7 @@ podman logs -f vllm-proxy
 
 ## Backend Profiler
 
-`vllm-profiler` starts the Compose services, profiles the Cartesian product of
+`vllm-control profile` starts the Compose services, profiles the Cartesian product of
 all loader arguments passed after the model name, and restores the previously
 active model using its stored configuration. Profiler-specific flags include
 `--pp-tokens`, `--tg-tokens`, `--runs`, `--temperature`, `--load-timeout`,
@@ -365,7 +364,7 @@ token count. KV cache dtype stays at the model default and no MoE backend is
 set:
 
 ```bash
-./vllm-profiler qwen3.6:27b \
+./vllm-control profile qwen3.6:27b \
   --attention-backend FLASHINFER TRITON_ATTN \
   --speculative-tokens 0 1 2 3 4 \
   --runs 20
@@ -374,7 +373,7 @@ set:
 KV cache dtype and layout can be added as profiler matrix dimensions:
 
 ```bash
-./vllm-profiler qwen3.6:27b \
+./vllm-control profile qwen3.6:27b \
   --attention-backend FLASHINFER TRITON_ATTN \
   --moe-backend flashinfer_b12x \
   --mtp-moe-backend flashinfer_cutlass triton \
@@ -426,6 +425,6 @@ diagnostics, and the final table.
 - base-model switching restarts the `vllm` process inside the container
 - `control/` is the implementation directory mounted into the containers
 - `vllm-control` is the user-facing CLI for the control API
-- `vllm-profiler` owns Compose startup only for profiling runs
+- `vllm-control profile` owns Compose startup only for profiling runs
 - `vllm-proxy` is an optional shell wrapper for starting only the proxy service
 - `/control/*` has no authentication in this setup

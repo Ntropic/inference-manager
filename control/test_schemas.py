@@ -92,16 +92,3 @@ def test_vllm_args_accepts_key_value_mapping() -> None:
     assert record["vllm_args"]["some-flag"] is True
     assert record["vllm_args"]["diffusion-config"] == {"canvas_length": 256}
 
-
-def test_legacy_diffusion_fields_merge_into_vllm_args() -> None:
-    record = normalize_model_payload(
-        nvfp4_payload(
-            hf_overrides={"diffusion_sampler": "entropy_bound", "diffusion_entropy_bound": 0.1},
-            diffusion_config={"canvas_length": 256},
-        )
-    )
-
-    assert record["vllm_args"] == {
-        "hf-overrides": '{"diffusion_sampler": "entropy_bound", "diffusion_entropy_bound": 0.1}',
-        "diffusion-config": '{"canvas_length": 256}',
-    }
