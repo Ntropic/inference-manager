@@ -1,0 +1,9 @@
+benchmark:
+  apply_chat_template: true
+  fewshot_as_multiturn: false
+  gen_kwargs:
+    do_sample: true
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 20
+    min_p: 0.0

@@ -2,93 +2,83 @@ from __future__ import annotations
 
 import pytest
 
-from .schemas import normalize_model_payload
+from .schemas import normalize_backend_defaults, normalize_model_payload
 
 
-def nvfp4_payload(**overrides):
-    payload = {
+def payload(**overrides):
+    value = {
         "name": "test-model",
-        "load_target": "example/nvfp4-model",
-        "kv_cache_dtype": "nvfp4",
+        "backend": "vllm",
+        "load_target": "example/model",
+        "args": {"max-model-len": 2048},
     }
-    payload.update(overrides)
-    return payload
+    value.update(overrides)
+    return value
 
 
-def test_nvfp4_kv_cache_pins_flashinfer_hnd() -> None:
-    record = normalize_model_payload(nvfp4_payload())
-
-    assert record["attention_backend"] == "FLASHINFER"
-    assert record["kv_cache_layout"] == "HND"
-    assert record["enforce_eager"] is False
+def test_model_requires_explicit_backend() -> None:
+    with pytest.raises(ValueError, match="backend must"):
+        normalize_model_payload({"name": "model", "load_target": "model.gguf"})
 
 
-@pytest.mark.parametrize("backend", ["FLASH_ATTN", "TRITON_ATTN", "TURBOQUANT"])
-def test_nvfp4_kv_cache_rejects_incompatible_attention_backend(backend: str) -> None:
-    with pytest.raises(ValueError, match="requires attention_backend=FLASHINFER"):
-        normalize_model_payload(nvfp4_payload(attention_backend=backend))
+def test_native_args_preserve_values_without_translation() -> None:
+    args = {
+        "max-model-len": "auto",
+        "some-flag": True,
+        "disabled": False,
+        "diffusion-config": {"canvas_length": 256},
+        "lora-modules": ["one", "two"],
+    }
+    assert normalize_model_payload(payload(args=args))["args"] == args
 
 
-def test_nvfp4_kv_cache_rejects_non_hnd_layout() -> None:
-    with pytest.raises(ValueError, match="requires kv_cache_layout=HND"):
-        normalize_model_payload(nvfp4_payload(kv_cache_layout="NHD"))
+@pytest.mark.parametrize("key", ["--max-model-len", "max_model_len"])
+def test_native_arg_names_must_be_exact(key: str) -> None:
+    with pytest.raises(ValueError, match="exact hyphenated"):
+        normalize_model_payload(payload(args={key: 1}))
 
 
-def test_max_model_len_accepts_auto() -> None:
-    record = normalize_model_payload(nvfp4_payload(max_model_len="auto"))
-
-    assert record["max_model_len"] == "auto"
-
-
-def test_gpu_memory_utilization_must_be_fraction() -> None:
-    with pytest.raises(ValueError, match="gpu_memory_utilization"):
-        normalize_model_payload(nvfp4_payload(gpu_memory_utilization=1.5))
+@pytest.mark.parametrize(
+    ("backend", "key"),
+    [("vllm", "model"), ("vllm", "host"), ("vllm", "served-model-name"), ("llama.cpp", "model"), ("llama.cpp", "alias")],
+)
+def test_manager_owned_args_are_rejected(backend: str, key: str) -> None:
+    with pytest.raises(ValueError, match="manager-owned"):
+        normalize_model_payload(payload(backend=backend, args={key: "bad"}))
 
 
-def test_max_model_len_keeps_gpu_memory_utilization() -> None:
-    record = normalize_model_payload(
-        nvfp4_payload(max_model_len=32768, gpu_memory_utilization=0.9)
+def test_backend_defaults_use_native_args() -> None:
+    defaults = normalize_backend_defaults(
+        {"vllm": {"args": {"max-num-seqs": 8}}, "llama.cpp": {"args": {"gpu-layers": "auto"}}}
     )
-
-    assert record["max_model_len"] == 32768
-    assert record["gpu_memory_utilization"] == 0.9
-
-
-def test_gpu_memory_budget_gb_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="gpu_memory_budget_gb"):
-        normalize_model_payload(nvfp4_payload(gpu_memory_budget_gb=0))
+    assert defaults["vllm"]["args"] == {"max-num-seqs": 8}
+    assert defaults["llama.cpp"]["args"] == {"gpu-layers": "auto"}
 
 
-def test_kv_cache_memory_gb_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="kv_cache_memory_gb"):
-        normalize_model_payload(nvfp4_payload(kv_cache_memory_gb=0))
+def test_request_profiles_are_preserved_and_validated() -> None:
+    request_profile = {
+        "parameters": {"temperature": 1.0},
+        "subprofiles": [
+            {"conditions": {"chat_template_kwargs.enable_thinking": False}, "parameters": {"temperature": 0.7}}
+        ],
+    }
+    virtual = {"fim": {"endpoint": "completions", "fim": True}}
+    record = normalize_model_payload(payload(request_profile=request_profile, request_profiles=virtual))
+    assert record["request_profile"] == request_profile
+    assert record["request_profiles"] == virtual
 
 
-def test_kv_cache_memory_gb_is_preserved() -> None:
-    record = normalize_model_payload(nvfp4_payload(kv_cache_memory_gb=1.5))
+def test_vllm_patches_are_allowlisted_and_cpu_vision_uses_native_limits() -> None:
+    record = normalize_model_payload(payload(vision_device="cpu", vllm_patches=["qwen_mtp_shared_weights"]))
 
-    assert record["kv_cache_memory_gb"] == 1.5
-
-
-def test_name_is_used_as_served_name_input_key() -> None:
-    record = normalize_model_payload({"name": "short", "alias": "ignored", "load_target": "provider/model"})
-
-    assert record["name"] == "short"
-    assert "alias" not in record
+    assert record["args"]["enable-mm-embeds"] is True
+    assert record["args"]["language-model-only"] is False
+    assert record["args"]["limit-mm-per-prompt"] == {"image": 0, "video": 0}
+    assert record["vision_device"] == "cpu"
+    assert record["vllm_patches"] == ["qwen_mtp_shared_weights"]
+    assert record["launch_env"]["VLLM_CONTROL_PATCHES"] == '["qwen_mtp_shared_weights"]'
 
 
-def test_vllm_args_accepts_key_value_mapping() -> None:
-    record = normalize_model_payload(
-        nvfp4_payload(
-            vllm_args={
-                "max-model-len": 2048,
-                "some-flag": True,
-                "diffusion-config": {"canvas_length": 256},
-            }
-        )
-    )
-
-    assert record["vllm_args"]["max-model-len"] == 2048
-    assert record["vllm_args"]["some-flag"] is True
-    assert record["vllm_args"]["diffusion-config"] == {"canvas_length": 256}
-
+def test_unknown_vllm_patch_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown vllm patch"):
+        normalize_model_payload(payload(vllm_patches=["arbitrary_code"]))

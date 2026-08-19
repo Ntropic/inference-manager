@@ -116,7 +116,7 @@ class Downloader:
                 )
                 details["cache_paths"].append(self._recorded_cache_path(model_path))
                 details["selected_file"] = filename
-                tokenizer = record.get("tokenizer")
+                tokenizer = (record.get("args") or {}).get("tokenizer")
                 if tokenizer:
                     tokenizer_path = snapshot_download(
                         repo_id=tokenizer,
@@ -133,7 +133,7 @@ class Downloader:
                 details["cache_paths"].append(self._recorded_cache_path(snapshot_path))
                 self._write_tokenpruner_checkpoint_marker(
                     model=record["load_target"],
-                    trust_remote_code=bool(record.get("trust_remote_code")),
+                    trust_remote_code=bool((record.get("args") or {}).get("trust-remote-code")),
                     snapshot_path=snapshot_path,
                 )
         except Exception as exc:  # noqa: BLE001

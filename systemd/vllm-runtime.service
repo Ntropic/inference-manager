@@ -9,16 +9,19 @@ Environment=CONTROL_ROOT=/home/vllm/vllm
 Environment=VLLM_STATUS_FILE=/home/vllm/vllm/run/backend-status.json
 Environment=VLLM_RUNTIME_ENV_FILE=/home/vllm/vllm/.env.vllm-runtime
 Environment=VLLM_CACHE_ROOT=/home/vllm/vllm/run/vllm-cache
-Environment=HF_HUB_CACHE=/home/vllm/vllm/hf-cache
-Environment=PRUNED_MODELS_DIR=/home/vllm/vllm/pruned-models
-Environment=CUDA_HOME=/home/vllm/vllm/.venv-runtime/lib/python3.12/site-packages/nvidia/cu13
-Environment=CUDA_PATH=/home/vllm/vllm/.venv-runtime/lib/python3.12/site-packages/nvidia/cu13
+Environment=FLASHINFER_WORKSPACE_BASE=/home/vllm/vllm/run/flashinfer
+Environment=HF_HUB_CACHE=/models/models
+Environment=PRUNED_MODELS_DIR=/models/pruned
+Environment=CUDA_HOME=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13
+Environment=CUDA_PATH=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13
 Environment=CC=/home/vllm/vllm/.conda-gcc11/bin/x86_64-conda-linux-gnu-gcc
 Environment=CXX=/home/vllm/vllm/.conda-gcc11/bin/x86_64-conda-linux-gnu-g++
 Environment=CUDAHOSTCXX=/home/vllm/vllm/.conda-gcc11/bin/x86_64-conda-linux-gnu-g++
-Environment=LD_LIBRARY_PATH=/home/vllm/vllm/.venv-runtime/lib/python3.12/site-packages/nvidia/cu13/lib:/home/vllm/vllm/.venv-runtime/lib/python3.12/site-packages/torch/lib:/home/vllm/vllm/.conda-gcc11/lib
-Environment=PATH=/home/vllm/vllm/.venv-runtime/lib/python3.12/site-packages/nvidia/cu13/bin:/home/vllm/vllm/.conda-gcc11/bin:/home/vllm/vllm/.venv-runtime/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/vllm/vllm/.venv-runtime/bin/python /home/vllm/vllm/control/start_vllm.py
+Environment=LIBRARY_PATH=/usr/lib
+Environment=VLLM_USE_FLASHINFER_SAMPLER=0
+Environment=LD_LIBRARY_PATH=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13/lib:/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/torch/lib:/home/vllm/vllm/.conda-gcc11/lib
+Environment=PATH=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13/bin:/home/vllm/vllm/.conda-gcc11/bin:/home/vllm/vllm/.venv-pr45005/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/vllm/vllm/.venv-pr45005/bin/python /home/vllm/vllm/control/start_vllm.py
 Restart=no
 TimeoutStopSec=45
 

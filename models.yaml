@@ -1,81 +1,112 @@
-defaults:
-  max_num_seqs: 16
-  max_num_batched_tokens: 8192
-  gpu_memory_utilization: 0.97
-  enable_prefix_caching: true
-  enable_chunked_prefill: true
-  kv_cache_dtype: fp8_e4m3
-  attention_backend: TRITON_ATTN
-  vllm_args:
-    language-model-only: true
+backend_defaults:
+  vllm:
+    args:
+      max-num-seqs: 4
+      gpu-memory-utilization: 0.9
+      enable-chunked-prefill: true
+      no-async-scheduling: true
+      kv-cache-dtype: fp8
+      reasoning-parser: qwen3
+      quantization: modelopt
+      language-model-only: true
+  llama.cpp:
+    args:
+      gpu-layers: auto
+      flash-attn: auto
+
 models:
-  qwen3.6:35b:
-    load_target: nvidia/Qwen3.6-35B-A3B-NVFP4
-    max_model_len: 65536
-    moe_backend: flashinfer_b12x
-    speculative_config:
-      method: mtp
-      num_speculative_tokens: 2
-      moe_backend: triton
-    cache_paths:
-    - models--nvidia--Qwen3.6-35B-A3B-NVFP4
-  qwen3.6:35b-pruned:
-    load_target: /models/pruned-models/nvidia-qwen3-6-35b-a3b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
-    max_model_len: 65536
-    moe_backend: flashinfer_b12x
-    speculative_config:
-      method: mtp
-      num_speculative_tokens: 2
-      moe_backend: triton
-  qwen3.6:27b:
-    load_target: inferRouter/Qwen3.6-27B-NVFP4
-    max_model_len: 65536
-    max_num_batched_tokens: 4096
-    gpu_memory_utilization: 0.94
-    launch_env:
-      VLLM_USE_FLASHINFER_SAMPLER: '0'
-      LIBRARY_PATH: /usr/lib
-    vllm_args:
-      language-model-only: true
+  qwen3.8:27b:
+    backend: vllm
+    load_target: unsloth/Qwen3.8-27B-NVFP4
+    args:
+      max-model-len: 128000
+      max-num-batched-tokens: 4096
+      gpu-memory-utilization: 0.92
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
       linear-backend: cutlass
-    speculative_config:
-      method: mtp
-      num_speculative_tokens: 2
-    cache_paths:
-    - models--inferRouter--Qwen3.6-27B-NVFP4
-  qwen3.6:27b-pruned:
-    load_target: /models/pruned-models/inferrouter-qwen3-6-27b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
-    max_model_len: 65536
-    max_num_batched_tokens: 4096
-    gpu_memory_utilization: 0.94
-    speculative_config:
-      method: mtp
-      num_speculative_tokens: 2
-  gemma4:31b:
-    load_target: google/gemma-4-31B-it-qat-q4_0-unquantized-assistant
-    max_model_len: 131072
-    reasoning_parser: gemma4
-    tool_call_parser: gemma4
-    trust_remote_code: true
-    vllm_args:
-      language-model-only: true
       enable-auto-tool-choice: true
-      override-generation-config:
-        max_new_tokens: null
-      default-chat-template-kwargs:
-        enable_thinking: true
-    cache_paths:
-    - models--google--gemma-4-31B-it-qat-q4_0-unquantized-assistant
-  gemma4:31b-pruned:
-    load_target: /models/pruned-models/google-gemma-4-31b-it-qat-q4-0-unquantized-assistant__scripts-common-inherited-latin__symbols-all__langs-de-en-es__zipf-3
-    max_model_len: 131072
-    reasoning_parser: gemma4
-    tool_call_parser: gemma4
-    trust_remote_code: true
-    vllm_args:
-      language-model-only: true
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 2
+    request_profile: &qwen38_request_profile
+      parameters:
+        temperature: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repetition_penalty: 1.0
+      subprofiles:
+        - conditions:
+            reasoning_effort: none
+          parameters: &qwen38_instruct_parameters
+            temperature: 0.7
+            top_p: 0.8
+            presence_penalty: 1.5
+        - conditions:
+            chat_template_kwargs.enable_thinking: false
+          parameters: *qwen38_instruct_parameters
+
+
+  qwen3.8:27b-pruned:
+    backend: vllm
+    load_target: /models/pruned/unsloth-qwen3-8-27b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-en__no-wordfreq
+    vision_device: cpu
+    vllm_patches:
+      - qwen_mtp_shared_weights
+    args:
+      max-model-len: 192000
+      max-num-batched-tokens: 4096
+      gpu-memory-utilization: 0.92
+      quantization: compressed-tensors
+      enable-prefix-caching: true
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      linear-backend: cutlass
       enable-auto-tool-choice: true
-      override-generation-config:
-        max_new_tokens: null
-      default-chat-template-kwargs:
-        enable_thinking: true
+      kv-offloading-size: 16
+      kv-offloading-backend: native
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 2
+    request_profile: *qwen38_request_profile
+    request_profiles:
+      fim:
+        endpoint: completions
+        fim: true
+
+  qwen3.8:27b-gguf-q4-xl:
+    backend: llama.cpp
+    load_target: /models/models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/f1bfb127c64f7072bdd2cad55f258b9c8b2910fe/Qwen3.8-27B-UD-Q4_K_XL.gguf
+    args:
+      ctx-size: 262144
+      parallel: 4
+      batch-size: 2048
+      cache-type-k: q8_0
+      cache-type-v: q8_0
+      spec-type: draft-mtp
+      spec-draft-n-max: 3
+      metrics: true
+      kv-unified: true
+      no-kv-offload: true
+      min-p: 0.0
+    request_profile: *qwen38_request_profile
+
+  qwen3.8:27b-gguf-q4-xl-pruned:
+    backend: llama.cpp
+    load_target: /models/pruned/unsloth-qwen3-8-27b-gguf__scripts-common-inherited-latin__symbols-all__langs-en__no-wordfreq/Qwen3.8-27B-UD-Q4_K_XL-pruned.gguf
+    args:
+      ctx-size: 262144
+      parallel: 4
+      batch-size: 2048
+      cache-type-k: q8_0
+      cache-type-v: q8_0
+      spec-type: draft-mtp
+      spec-draft-n-max: 3
+      metrics: true
+      kv-unified: true
+      no-kv-offload: true
+      min-p: 0.0
+    request_profile: *qwen38_request_profile

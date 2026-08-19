@@ -2,46 +2,60 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as futures
 import importlib
 import importlib.util
 import json
 import math
+import numbers
 import os
+import re
+import shlex
+import shutil
+import ssl
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import requests
+import yaml
 
 
 ROOT = Path(__file__).resolve().parent
-BENCHMARK_OUTPUT_DIR = ROOT / "benchmark-results"
+BENCHMARK_ROOT = Path(os.environ.get("VLLM_BENCHMARK_ROOT", "/models/benchmarks"))
+BENCHMARK_FILES_DIR = BENCHMARK_ROOT / "benchmark-files"
+BENCHMARK_OUTPUT_DIR = BENCHMARK_ROOT / "benchmark-results"
+MODEL_FAMILIES_DIR = ROOT / "model-families"
+BENCHMARK_VENV = BENCHMARK_FILES_DIR / "venv-benchmark"
+BENCHMARK_VENV_ENV = "VLLM_CONTROL_BENCHMARK_VENV"
+EVAL_OUTPUT_DIR = BENCHMARK_FILES_DIR / "eval-results"
+EVAL_TOOLS = {
+    "livecodebench": {
+        "venv": BENCHMARK_FILES_DIR / "venv-livecodebench",
+        "packages": ["git+https://github.com/LiveCodeBench/LiveCodeBench.git"],
+    },
+    "terminal-bench": {
+        "venv": BENCHMARK_FILES_DIR / "venv-terminal-bench",
+        "packages": ["terminal-bench"],
+    },
+}
+BENCHMARK_PACKAGES = [
+    "pyyaml",
+    "requests",
+    "datasets",
+    "lm-eval[api]",
+    "transformers",
+    "langdetect",
+    "immutabledict",
+    "nltk",
+]
 BENCHMARK_CONFIG_FIELDS = [
+    "backend",
     "source_model",
     "load_target",
-    "dtype",
-    "max_model_len",
-    "max_num_seqs",
-    "max_num_batched_tokens",
-    "gpu_memory_utilization",
-    "gpu_memory_budget_gb",
-    "kv_cache_memory_gb",
-    "quantization",
-    "kv_cache_dtype",
-    "kv_cache_layout",
-    "attention_backend",
-    "moe_backend",
-    "enable_prefix_caching",
-    "enable_chunked_prefill",
-    "async_scheduling",
-    "enable_expert_parallel",
-    "enforce_eager",
-    "reasoning_parser",
-    "tool_call_parser",
-    "speculative_config",
-    "vllm_args",
-    "trust_remote_code",
+    "args",
+    "model_family",
 ]
 BENCHMARK_PROMPT_CORPORA = {
     "wikitext2": {
@@ -105,6 +119,12 @@ BENCHMARK_PROMPT_CORPORA = {
     },
 }
 BENCHMARK_TASK_EXAMPLES = ["hellaswag", "gsm8k", "mmlu", "arc_easy", "arc_challenge", "truthfulqa_mc1", "winogrande"]
+BENCHMARK_TASK_PRESETS = {
+    "smoke": "mmlu_pro,ifeval",
+    "parity": "mmlu_pro,mmlu_redux_generative,gpqa_diamond_zeroshot,aime25,ifeval",
+}
+BENCHMARK_TASK_POLICIES = {}
+BENCHMARK_DEFAULT_MAX_TOKENS = None
 
 
 def read_control_url() -> str:
@@ -163,7 +183,7 @@ def print_table(rows: list[list[str]]) -> None:
 
 def cmd_ls(_: argparse.Namespace) -> int:
     payload = request("GET", "/control/models")
-    rows = [["ACTIVE", "NAME", "QUANT", "KV", "DTYPE", "MAX LEN", "CACHE"]]
+    rows = [["ACTIVE", "NAME", "BACKEND", "MAX LEN", "CACHE"]]
     for record in payload.get("models", []):
         cache = record.get("cache") or {}
         cache_gib = cache.get("bytes", 0) / (1024**3)
@@ -173,17 +193,9 @@ def cmd_ls(_: argparse.Namespace) -> int:
             cache_text = f"ok {cache_gib:.1f}G"
         else:
             cache_text = f"partial {cache_gib:.1f}G/{cache.get('incomplete_files', 0)}"
-        rows.append(
-            [
-                "*" if payload.get("active_model") == record["name"] else "",
-                record["name"],
-                record.get("quantization") or "",
-                record.get("kv_cache_dtype") or "",
-                record.get("dtype", ""),
-                str(record.get("max_model_len", "")),
-                cache_text,
-            ]
-        )
+        args = record.get("args") or {}
+        max_len = args.get("max-model-len") or args.get("ctx-size") or ""
+        rows.append(["*" if payload.get("active_model") == record["name"] else "", record["name"], record["backend"], str(max_len), cache_text])
     print_table(rows)
     if payload.get("startup_removed"):
         print(f"startup_removed={json.dumps(payload['startup_removed'])}")
@@ -192,6 +204,17 @@ def cmd_ls(_: argparse.Namespace) -> int:
 
 def cmd_current(_: argparse.Namespace) -> int:
     print(json.dumps(request("GET", "/control/models/current"), indent=2))
+    return 0
+
+
+def cmd_completion(args: argparse.Namespace) -> int:
+    print((ROOT / "completions" / f"vllm-control.{args.shell}").read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def print_model_names() -> int:
+    data = yaml.safe_load((ROOT / "models.yaml").read_text(encoding="utf-8")) or {}
+    print("\n".join((data.get("models") or {}).keys()))
     return 0
 
 
@@ -210,91 +233,45 @@ def cmd_add(args: argparse.Namespace) -> int:
     payload = {
         "name": args.name,
         "load_target": args.load_target,
+        "backend": args.backend,
         "source_model": args.source_model,
         "quant_variant": args.quant_variant,
-        "tokenizer": args.tokenizer,
-        "dtype": args.dtype,
-        "max_model_len": args.max_model_len,
-        "max_num_seqs": args.max_num_seqs,
-        "max_num_batched_tokens": args.max_num_batched_tokens,
-        "gpu_memory_utilization": args.gpu_memory_utilization,
-        "gpu_memory_budget_gb": args.gpu_memory_budget_gb,
-        "kv_cache_memory_gb": args.kv_cache_memory_gb,
-        "quantization": args.quantization,
-        "kv_cache_dtype": args.kv_cache_dtype,
-        "kv_cache_layout": args.kv_cache_layout,
-        "attention_backend": args.attention_backend,
-        "moe_backend": args.moe_backend,
-        "enable_prefix_caching": args.enable_prefix_caching,
-        "enable_chunked_prefill": args.enable_chunked_prefill,
-        "async_scheduling": args.async_scheduling,
-        "enable_expert_parallel": args.enable_expert_parallel,
-        "enforce_eager": args.enforce_eager,
-        "reasoning_parser": args.reasoning_parser,
-        "tool_call_parser": args.tool_call_parser,
-        "speculative_config": json.loads(args.speculative_config) if args.speculative_config else None,
-        "trust_remote_code": args.trust_remote_code,
+        "args": parse_forwarded_args(getattr(args, "backend_args", [])),
     }
     print(json.dumps(request("POST", "/control/models", payload), indent=2))
     return 0
 
 def cmd_load(args: argparse.Namespace) -> int:
-    memory_overrides = [
-        name
-        for name, value in (
-            ("--vram-budget", args.vram_budget),
-            ("--vram-budget-gb", args.vram_budget_gb),
-            ("--kv-cache-gb", args.kv_cache_gb),
-        )
-        if value is not None
-    ]
-    if len(memory_overrides) > 1:
-        raise SystemExit(f"choose only one memory override: {', '.join(memory_overrides)}")
     payload = {"name": args.name}
-    if args.vram_budget is not None:
-        payload["gpu_memory_utilization"] = args.vram_budget
-    if args.vram_budget_gb is not None:
-        payload["gpu_memory_budget_gb"] = args.vram_budget_gb
-    if args.kv_cache_gb is not None:
-        payload["kv_cache_memory_gb"] = args.kv_cache_gb
-    max_model_len = getattr(args, "max_model_len", None)
-    enforce_eager = getattr(args, "enforce_eager", None)
-    if max_model_len is not None:
-        payload["max_model_len"] = max_model_len
-    if enforce_eager:
-        payload["enforce_eager"] = True
-    attention_backend = getattr(args, "attention_backend", None)
-    moe_backend = getattr(args, "moe_backend", None)
-    if attention_backend is not None:
-        payload["attention_backend"] = attention_backend
-    if moe_backend is not None:
-        payload["moe_backend"] = moe_backend
-    kv_cache_dtype = getattr(args, "kv_cache_dtype", None)
-    kv_cache_layout = getattr(args, "kv_cache_layout", None)
-    if kv_cache_dtype is not None:
-        payload["kv_cache_dtype"] = kv_cache_dtype
-    if kv_cache_layout is not None:
-        payload["kv_cache_layout"] = kv_cache_layout
-    mtp_moe_backend = getattr(args, "mtp_moe_backend", None)
-    speculative_config = getattr(args, "speculative_config", None)
-    speculative_tokens = getattr(args, "speculative_tokens", None)
-    if speculative_config and speculative_tokens is not None:
-        raise SystemExit("choose only one speculative override: --speculative-config or --speculative-tokens")
-    if speculative_config:
-        payload["speculative_config"] = json.loads(speculative_config)
-    if speculative_tokens is not None:
-        payload["num_speculative_tokens"] = speculative_tokens
-    if mtp_moe_backend is not None:
-        payload["mtp_moe_backend"] = mtp_moe_backend
+    if getattr(args, "load_args", None):
+        payload["extra_args"] = parse_forwarded_args(args.load_args)
     if args.no_stream:
-        result = request("POST", "/control/models/load", payload)
-        start_runtime_service()
-        print(json.dumps(result, indent=2))
-        return 0
+        job = request("POST", "/control/models/load-async", payload)
+        ensure_runtime_service()
+        return wait_load_job(job, args.interval)
 
     job = request("POST", "/control/models/load-async", payload)
-    start_runtime_service()
+    ensure_runtime_service()
     return print_load_progress(job, args.interval, args.json)
+
+
+def parse_forwarded_args(tokens: list[str]) -> dict[str, object]:
+    parsed: dict[str, object] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("--"):
+            raise SystemExit(f"backend argument must start with --: {token}")
+        flag, separator, inline_value = token.partition("=")
+        value: object = inline_value if separator else True
+        if not separator and index + 1 < len(tokens) and not tokens[index + 1].startswith("--"):
+            index += 1
+            value = tokens[index]
+        key = flag.removeprefix("--")
+        previous = parsed.get(key)
+        parsed[key] = [*previous, value] if isinstance(previous, list) else [previous, value] if previous is not None else value
+        index += 1
+    return parsed
 
 
 def human_bytes(value: float) -> str:
@@ -377,8 +354,22 @@ def latest_runtime_oom(since: float | None = None) -> str:
     return "\n".join(lines[-2:])
 
 
-def start_runtime_service() -> None:
+def ensure_runtime_service() -> None:
     try:
+        active = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "vllm-runtime"],
+            check=False,
+            timeout=2,
+        )
+        if active.returncode == 0:
+            return
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
         subprocess.run(
             ["systemctl", "--user", "reset-failed", "vllm-runtime"],
             check=False,
@@ -395,6 +386,15 @@ def start_runtime_service() -> None:
         )
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def wait_load_job(job: dict, interval: float) -> int:
+    while True:
+        current = request("GET", f"/control/jobs/{job['id']}")
+        if current.get("status") in {"complete", "failed"}:
+            print(json.dumps(current, indent=2))
+            return 0 if current.get("status") == "complete" else 1
+        time.sleep(interval)
 
 
 def runtime_service_failure() -> str:
@@ -786,15 +786,17 @@ def print_job_progress(job: dict, prefix: str, interval: float) -> int:
         if job.get("status") == "complete" and total_bytes:
             display_bytes = total_bytes
         percent = min(100.0, (100 * display_bytes / total_bytes)) if total_bytes else 0
+        token = job.get("hf_token") or "unknown"
         if job.get("message") == "already downloaded":
             return (
                 f"✓ {prefix} {job['model']} {progress_bar(display_bytes, total_bytes)} "
-                f"{percent:5.1f}% {human_bytes(display_bytes)}/{human_bytes(total_bytes)} already downloaded"
+                f"{percent:5.1f}% {human_bytes(display_bytes)}/{human_bytes(total_bytes)} "
+                f"token {token} already downloaded"
             )
         return (
             f"{glyph} {prefix} {job['model']} {progress_bar(display_bytes, total_bytes)} "
             f"{percent:5.1f}% {human_bytes(display_bytes)}/{human_bytes(total_bytes)} "
-            f"now {human_bytes(current_rate)}/s avg {human_bytes(average_rate)}/s eta {human_time(eta)}"
+            f"token {token} now {human_bytes(current_rate)}/s avg {human_bytes(average_rate)}/s eta {human_time(eta)}"
         )
 
     while True:
@@ -901,6 +903,44 @@ def cmd_overhead(args: argparse.Namespace) -> int:
     return 0
 
 
+def benchmark_python() -> Path:
+    return BENCHMARK_VENV / "bin" / "python"
+
+
+def venv_python(venv: Path) -> Path:
+    return venv / "bin" / "python"
+
+
+def run_checked(command: list[str], description: str) -> None:
+    print(description, file=sys.stderr, flush=True)
+    completed = subprocess.run(command, text=True, check=False)
+    if completed.returncode:
+        raise SystemExit(f"{description} failed with exit code {completed.returncode}")
+
+
+def ensure_uv_env(venv: Path, packages: list[str], description: str) -> Path:
+    uv = shutil.which("uv")
+    if not uv:
+        raise SystemExit("missing uv; install uv before using auto-installed benchmark tools")
+    python = venv_python(venv)
+    if not python.exists():
+        py_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        run_checked([uv, "venv", "--python", py_version, str(venv)], f"creating {description} uv environment")
+    run_checked([uv, "pip", "install", "--python", str(python), *packages], f"installing {description} dependencies")
+    return python
+
+
+def ensure_benchmark_uv_env(skip_quality: bool = False) -> None:
+    if os.environ.get(BENCHMARK_VENV_ENV):
+        return
+    packages = BENCHMARK_PACKAGES if not skip_quality else BENCHMARK_PACKAGES[:3]
+    python = ensure_uv_env(BENCHMARK_VENV, packages, "benchmark")
+    env = os.environ.copy()
+    env[BENCHMARK_VENV_ENV] = "1"
+    completed = subprocess.run([str(python), str(ROOT / "vllm-control"), *sys.argv[1:]], env=env, text=True, check=False)
+    raise SystemExit(completed.returncode)
+
+
 def benchmark_missing_deps(skip_quality: bool = False) -> list[str]:
     missing = []
     modules = [
@@ -917,10 +957,27 @@ def benchmark_missing_deps(skip_quality: bool = False) -> list[str]:
 
 
 def check_benchmark_deps(skip_quality: bool = False) -> None:
+    ensure_benchmark_uv_env(skip_quality)
     missing = benchmark_missing_deps(skip_quality)
     if missing:
         packages = " ".join(missing)
-        raise SystemExit(f"missing benchmark dependencies: {', '.join(missing)}; install with: pip install {packages}")
+        raise SystemExit(f"missing benchmark dependencies: {', '.join(missing)}; install with: uv pip install {packages}")
+    if not skip_quality:
+        ensure_benchmark_data()
+
+
+def ensure_benchmark_data() -> None:
+    nltk = importlib.import_module("nltk")
+    try:
+        nltk.data.find("tokenizers/punkt_tab/english/")
+        return
+    except LookupError:
+        pass
+    ssl._create_default_https_context = ssl._create_unverified_context
+    for package in ("punkt", "punkt_tab"):
+        print(f"installing benchmark data: nltk {package}", file=sys.stderr, flush=True)
+        if not nltk.download(package, download_dir=str(Path.home() / "nltk_data"), quiet=True):
+            raise SystemExit(f"failed to install nltk data package: {package}")
 
 
 def load_prompt_corpus(name: str, limit: int, min_chars: int, max_chars: int) -> list[str]:
@@ -969,7 +1026,8 @@ def resolve_benchmark_prompts(args: argparse.Namespace) -> tuple[str, list[str]]
 
 
 def resolve_benchmark_tasks(args: argparse.Namespace) -> tuple[str, list[str]]:
-    tasks = [task.strip() for task in args.tasks.split(",") if task.strip()]
+    task_source = BENCHMARK_TASK_PRESETS.get(args.tasks, args.tasks)
+    tasks = [task.strip() for task in task_source.split(",") if task.strip()]
     if not tasks:
         raise SystemExit("--tasks must include at least one lm_eval task")
     return args.tasks, tasks
@@ -998,14 +1056,52 @@ def benchmark_model_info(record: dict) -> dict:
 
 
 def local_model_ref(value: str) -> str:
-    prefix = "/models/pruned-models/"
-    if value.startswith(prefix):
-        return str(ROOT / "pruned-models" / value.removeprefix(prefix))
     return value
 
 
 def benchmark_tokenizer_ref(record: dict) -> str:
-    return local_model_ref(record.get("tokenizer") or record.get("load_target") or record.get("source_model"))
+    return local_model_ref((record.get("args") or {}).get("tokenizer") or record.get("load_target") or record.get("source_model"))
+
+
+def snapshot_config_paths(record: dict) -> list[Path]:
+    paths: list[Path] = []
+    for rel_path in record.get("cache_paths") or []:
+        paths.extend(sorted((ROOT / "hf-cache" / rel_path).glob("snapshots/*/config.json")))
+    target = local_model_ref(record.get("load_target") or "")
+    if target:
+        paths.append(Path(target) / "config.json")
+    return [path for path in paths if path.exists()]
+
+
+def model_family_ids(record: dict) -> list[str]:
+    ids: list[str] = []
+    for path in snapshot_config_paths(record):
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        candidates = [config]
+        text_config = config.get("text_config")
+        if isinstance(text_config, dict):
+            candidates.append(text_config)
+        for candidate in candidates:
+            model_type = candidate.get("model_type")
+            if isinstance(model_type, str) and model_type not in ids:
+                ids.append(model_type)
+            for architecture in candidate.get("architectures") or []:
+                if isinstance(architecture, str) and architecture not in ids:
+                    ids.append(architecture)
+    return ids
+
+
+def load_model_family(record: dict) -> tuple[str, dict]:
+    for family_id in model_family_ids(record):
+        for name in (family_id, family_id.lower()):
+            path = MODEL_FAMILIES_DIR / f"{name}.yaml"
+            if path.exists():
+                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                return family_id, data if isinstance(data, dict) else {}
+    return "plain", {}
 
 
 def post_completion(model: str, prompt: str, max_tokens: int) -> tuple[dict, float]:
@@ -1028,15 +1124,32 @@ def post_completion(model: str, prompt: str, max_tokens: int) -> tuple[dict, flo
     return payload, elapsed
 
 
-def run_completion_benchmark(model: str, prompts: list[str], repetitions: int, max_tokens: int) -> dict:
+def run_completion_benchmark(
+    model: str,
+    prompts: list[str],
+    repetitions: int,
+    max_tokens: int,
+    concurrent: int = 1,
+) -> dict:
     samples = []
     total_seconds = 0.0
     total_prompt_tokens = 0
     total_completion_tokens = 0
     latencies = []
-    for prompt_index, prompt in enumerate(prompts):
-        for repetition in range(repetitions):
-            payload, elapsed = post_completion(model, prompt, max_tokens)
+    work = [
+        (prompt_index, prompt, repetition)
+        for prompt_index, prompt in enumerate(prompts)
+        for repetition in range(repetitions)
+    ]
+
+    def run_one(item):
+        prompt_index, prompt, repetition = item
+        payload, elapsed = post_completion(model, prompt, max_tokens)
+        return prompt_index, repetition, payload, elapsed
+
+    started = time.perf_counter()
+    with futures.ThreadPoolExecutor(max_workers=concurrent) as executor:
+        for prompt_index, repetition, payload, elapsed in executor.map(run_one, work):
             usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -1053,6 +1166,7 @@ def run_completion_benchmark(model: str, prompts: list[str], repetitions: int, m
             total_prompt_tokens += prompt_tokens
             total_completion_tokens += completion_tokens
             latencies.append(elapsed)
+    wall_seconds = time.perf_counter() - started
     return {
         "status": "ok",
         "samples": samples,
@@ -1061,49 +1175,236 @@ def run_completion_benchmark(model: str, prompts: list[str], repetitions: int, m
             "prompt_tokens": total_prompt_tokens,
             "completion_tokens": total_completion_tokens,
             "seconds": total_seconds,
+            "wall_seconds": wall_seconds,
+        },
+        "prompt_tokens_per_request": {
+            "min": min((sample["prompt_tokens"] for sample in samples), default=0),
+            "mean": total_prompt_tokens / len(samples) if samples else 0.0,
+            "max": max((sample["prompt_tokens"] for sample in samples), default=0),
         },
         "latency_seconds": {
             "mean": total_seconds / len(latencies) if latencies else 0.0,
             "max": max(latencies) if latencies else 0.0,
         },
-        "prompt_tokens_per_second": total_prompt_tokens / total_seconds if total_seconds > 0 else 0.0,
-        "completion_tokens_per_second": total_completion_tokens / total_seconds if total_seconds > 0 else 0.0,
+        "prompt_tokens_per_second": total_prompt_tokens / wall_seconds if wall_seconds > 0 else 0.0,
+        "completion_tokens_per_second": total_completion_tokens / wall_seconds if wall_seconds > 0 else 0.0,
     }
 
 
-def run_lm_eval(model: str, tokenizer: str, tasks: list[str], limit: int | None, max_tokens: int) -> dict:
-    evaluator = importlib.import_module("lm_eval.evaluator")
-    openai_completions = importlib.import_module("lm_eval.models.openai_completions")
-    original_create_payload = openai_completions.LocalCompletionsAPI._create_payload
+def clean_json_numbers(value):
+    if isinstance(value, numbers.Real) and not isinstance(value, bool) and not math.isfinite(float(value)):
+        return 0
+    if isinstance(value, dict):
+        return {key: clean_json_numbers(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean_json_numbers(item) for item in value]
+    return value
 
-    def clean(value):
-        if isinstance(value, float) and math.isnan(value):
-            return 0
-        if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [clean(item) for item in value]
-        return value
 
-    def create_payload_without_nan(self, *args, **kwargs):
-        return clean(original_create_payload(self, *args, **kwargs))
+def clean_lm_eval_payload(payload: dict) -> dict:
+    payload = clean_json_numbers(payload)
+    if payload.get("echo") is True and payload.get("logprobs") == 1:
+        payload["logprobs"] = 0
+    return payload
 
-    openai_completions.LocalCompletionsAPI._create_payload = create_payload_without_nan
-    model_args = (
-        f"model={model},"
-        f"tokenizer={tokenizer},"
-        f"base_url={read_control_url()}/v1/completions,"
-        "tokenized_requests=False,"
-        f"max_gen_toks={max_tokens}"
-    )
-    kwargs = {"model": "local-completions", "model_args": model_args, "tasks": tasks}
+
+def fill_chat_reasoning_content(outputs):
+    if not isinstance(outputs, list):
+        outputs = [outputs]
+    for output in outputs:
+        for choice in output.get("choices", []):
+            message = choice.get("message") or {}
+            if message.get("content") is None:
+                message["content"] = message.get("reasoning") or message.get("reasoning_content") or ""
+    return outputs
+
+
+def report_json(report: dict) -> str:
+    return json.dumps(clean_json_numbers(report), indent=2, default=str) + "\n"
+
+
+def task_token_policy(task: str, ceiling: int | None) -> dict:
+    task_lower = task.lower()
+    policy = {"max_tokens": BENCHMARK_DEFAULT_MAX_TOKENS, "source": "harness default"}
+    for prefix, value in BENCHMARK_TASK_POLICIES.items():
+        if task_lower.startswith(prefix):
+            policy = dict(value)
+            break
+    if ceiling is not None:
+        max_tokens = policy.get("max_tokens")
+        policy["max_tokens"] = min(max_tokens, ceiling) if max_tokens else ceiling
+        policy["ceiling"] = ceiling
+    return policy
+
+
+def task_max_tokens(task: str, ceiling: int | None) -> int | None:
+    return task_token_policy(task, ceiling).get("max_tokens")
+
+
+def merge_lm_eval_results(results: list[dict]) -> dict:
+    merged: dict = {}
+    for result in results:
+        for key, value in result.items():
+            if isinstance(value, dict):
+                merged.setdefault(key, {}).update(value)
+            elif isinstance(value, list):
+                merged.setdefault(key, []).extend(value)
+            else:
+                merged[key] = value
+    return merged
+
+
+def dataset_access_url(message: str) -> str | None:
+    match = re.search(r"https://huggingface\.co/datasets/\S+", message)
+    return match.group(0).rstrip(".,)") if match else None
+
+
+def is_missing_dataset_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}"
+    return "DatasetNotFoundError" in text or "gated dataset" in text
+
+
+def skipped_dataset_task(task: str, exc: BaseException) -> dict:
+    text = f"{type(exc).__name__}: {exc}"
+    result = {"task": task, "error": text}
+    url = dataset_access_url(text)
+    if url:
+        result["access_url"] = url
+        result["access_instruction"] = f"Visit {url}, request access, then authenticate Hugging Face on this machine."
+    return result
+
+
+def simple_lm_eval(
+    evaluator,
+    model_name: str,
+    model_args: str,
+    tasks: list[str],
+    limit: int | None,
+    family: dict,
+    cache_path: Path,
+) -> dict:
+    benchmark = family.get("benchmark") if isinstance(family.get("benchmark"), dict) else {}
+    kwargs = {
+        "model": model_name,
+        "model_args": model_args,
+        "tasks": tasks,
+        "batch_size": 1,
+        "cache_requests": True,
+        "use_cache": str(cache_path),
+    }
+    for key in ("apply_chat_template", "fewshot_as_multiturn", "system_instruction"):
+        if key in benchmark:
+            kwargs[key] = benchmark[key]
+    if isinstance(benchmark.get("gen_kwargs"), dict):
+        kwargs["gen_kwargs"] = benchmark["gen_kwargs"]
     if limit is not None:
         kwargs["limit"] = limit
     return evaluator.simple_evaluate(**kwargs)
 
 
+def run_lm_eval(
+    model: str,
+    tokenizer: str,
+    tasks: list[str],
+    limit: int | None,
+    max_tokens: int | None,
+    concurrent: int,
+    family_id: str,
+    family: dict,
+) -> dict:
+    evaluator = importlib.import_module("lm_eval.evaluator")
+    openai_completions = importlib.import_module("lm_eval.models.openai_completions")
+    benchmark = family.get("benchmark") if isinstance(family.get("benchmark"), dict) else {}
+    use_chat = bool(benchmark.get("apply_chat_template"))
+    api_class = openai_completions.LocalChatCompletion if use_chat else openai_completions.LocalCompletionsAPI
+    original_create_payload = api_class._create_payload
+
+    current_max_tokens = max_tokens
+
+    def create_payload_without_nan(self, *args, **kwargs):
+        payload = clean_lm_eval_payload(original_create_payload(self, *args, **kwargs))
+        for key in ("max_tokens", "max_completion_tokens"):
+            if key in payload and current_max_tokens is not None:
+                payload[key] = current_max_tokens
+        return payload
+
+    api_class._create_payload = create_payload_without_nan
+    if use_chat:
+        original_parse_generations = api_class.parse_generations
+
+        def parse_generations_with_reasoning(outputs, **kwargs):
+            return original_parse_generations(fill_chat_reasoning_content(outputs), **kwargs)
+
+        api_class.parse_generations = staticmethod(parse_generations_with_reasoning)
+    endpoint = "/v1/chat/completions" if use_chat else "/v1/completions"
+    cache_path = BENCHMARK_FILES_DIR / "lm-eval-cache" / f"{model.replace('/', '_')}-{family_id}.sqlite"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    model_name = "local-chat-completions" if use_chat else "local-completions"
+    task_results = []
+    skipped_tasks = []
+    for task in tasks:
+        model_arg_parts = [
+            f"model={model}",
+            f"tokenizer={tokenizer}",
+            f"base_url={read_control_url()}{endpoint}",
+            "tokenized_requests=False",
+        ]
+        if concurrent > 1:
+            model_arg_parts.append(f"num_concurrent={concurrent}")
+        model_args = ",".join(model_arg_parts)
+        try:
+            task_results.append(simple_lm_eval(evaluator, model_name, model_args, [task], limit, family, cache_path))
+        except Exception as exc:  # noqa: BLE001
+            if not is_missing_dataset_error(exc):
+                raise
+            skipped = skipped_dataset_task(task, exc)
+            skipped_tasks.append(skipped)
+            print(f"skipping {task}: {skipped['error']}", file=sys.stderr, flush=True)
+    merged = merge_lm_eval_results(task_results)
+    if skipped_tasks:
+        merged["skipped_tasks"] = skipped_tasks
+    return merged
+
+
 def error_result(exc: BaseException) -> dict:
     return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def benchmark_resume_output(path: Path | None, model: str) -> str:
+    output = benchmark_output_path(path, model)
+    return f"{output.stem}-resume{output.suffix or '.json'}"
+
+
+def benchmark_resume_command(args: argparse.Namespace, model: str, skipped_tasks: list[dict]) -> str:
+    command = [str(ROOT / "vllm-control"), "benchmark", model]
+    if args.skip_speed:
+        command.append("--skip-speed")
+    if args.skip_quality:
+        command.append("--skip-quality")
+    command.extend(["--tasks", ",".join(task["task"] for task in skipped_tasks)])
+    if args.task_limit is not None:
+        command.extend(["--task-limit", str(args.task_limit)])
+    if args.concurrent != 1:
+        command.extend(["--concurrent", str(args.concurrent)])
+    if args.max_new_tokens is not None:
+        command.extend(["--max-new-tokens", str(args.max_new_tokens)])
+    command.extend(["--output", benchmark_resume_output(args.output, model)])
+    command.extend(getattr(args, "load_args", []))
+    return shlex.join(command)
+
+
+def print_skipped_dataset_summary(args: argparse.Namespace, model: str, skipped_tasks: list[dict]) -> None:
+    if not skipped_tasks:
+        return
+    print("skipped benchmark tasks:", file=sys.stderr)
+    for task in skipped_tasks:
+        print(f"  {task['task']}: {task['error']}", file=sys.stderr)
+        if task.get("access_url"):
+            print(f"    request access: {task['access_url']}", file=sys.stderr)
+    print("after access is granted, authenticate Hugging Face if needed:", file=sys.stderr)
+    print("  huggingface-cli login", file=sys.stderr)
+    print("complete skipped tasks with:", file=sys.stderr)
+    print(f"  {benchmark_resume_command(args, model, skipped_tasks)}", file=sys.stderr)
 
 
 def prompt_corpus_help() -> str:
@@ -1111,6 +1412,10 @@ def prompt_corpus_help() -> str:
     for name, spec in sorted(BENCHMARK_PROMPT_CORPORA.items()):
         hf_name = spec["path"] if spec["name"] is None else f"{spec['path']}:{spec['name']}"
         lines.append(f"  {name}: {hf_name} [{spec['split']}] - {spec['summary']}")
+    lines.append("")
+    lines.append("task presets:")
+    for name, tasks in sorted(BENCHMARK_TASK_PRESETS.items()):
+        lines.append(f"  {name}: {tasks}")
     return "\n".join(lines)
 
 
@@ -1133,24 +1438,18 @@ def load_benchmark_model(name: str, interval: float, load_args: list[str]) -> No
         raise RuntimeError(f"load command failed with exit code {completed.returncode}")
 
 
-def cmd_benchmark(args: argparse.Namespace) -> int:
+def run_benchmark_model(
+    args: argparse.Namespace,
+    model: str,
+    load_args: list[str],
+    prompt_source: str,
+    prompts: list[str],
+    task_source: str,
+    tasks: list[str],
+) -> int:
     load_args = getattr(args, "load_args", [])
-    if load_args and not load_args[0].startswith("-"):
-        raise SystemExit("benchmark accepts one model; run it once per model")
-    check_benchmark_deps(args.skip_quality)
-    if args.repetitions < 1:
-        raise SystemExit("--repetitions must be at least 1")
-    if args.max_new_tokens < 1:
-        raise SystemExit("--max-new-tokens must be at least 1")
-    if args.prompt_limit < 1:
-        raise SystemExit("--prompt-limit must be at least 1")
-    if args.prompt_min_chars < 0:
-        raise SystemExit("--prompt-min-chars must be at least 0")
-    if args.prompt_max_chars < 0:
-        raise SystemExit("--prompt-max-chars must be at least 0")
-    prompt_source, prompts = resolve_benchmark_prompts(args)
-    task_source, tasks = ("skipped", []) if args.skip_quality else resolve_benchmark_tasks(args)
-    record = load_benchmark_record(args.model)
+    record = load_benchmark_record(model)
+    family_id, family = load_model_family(record)
     report = {
         "created_at": time.time(),
         "params": {
@@ -1163,7 +1462,11 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             "tasks": tasks,
             "repetitions": args.repetitions,
             "max_new_tokens": args.max_new_tokens,
+            "concurrent": args.concurrent,
+            "task_token_policy": {task: task_token_policy(task, args.max_new_tokens) for task in tasks},
             "task_limit": args.task_limit,
+            "skip_speed": args.skip_speed,
+            "model_family": family_id,
             "load_args": load_args,
         },
         "model": benchmark_model_info(record),
@@ -1175,21 +1478,6 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         print(f"loading model: {name}", file=sys.stderr, flush=True)
         load_benchmark_model(name, args.load_interval, load_args)
         report["model"]["status"] = "ok"
-        print(f"running prompt corpus for model: {name}", file=sys.stderr, flush=True)
-        completion_result = run_completion_benchmark(name, prompts, args.repetitions, 1)
-        report["benchmarks"]["speed"] = {
-            key: completion_result[key]
-            for key in ("status", "totals", "latency_seconds", "prompt_tokens_per_second")
-        }
-        if args.skip_quality:
-            report["benchmarks"]["quality"] = {"status": "skipped"}
-        else:
-            print(f"running lm_eval for model: {name}", file=sys.stderr, flush=True)
-            tokenizer = benchmark_tokenizer_ref(record)
-            report["benchmarks"]["quality"] = {
-                "status": "ok",
-                "results": run_lm_eval(name, tokenizer, tasks, args.task_limit, args.max_new_tokens),
-            }
     except Exception as exc:  # noqa: BLE001
         exit_code = 1
         result = error_result(exc)
@@ -1198,14 +1486,175 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         report["benchmarks"]["speed"] = result
         report["benchmarks"]["quality"] = result
         print(f"benchmark failed: {result['error']}", file=sys.stderr, flush=True)
-    output = json.dumps(report, indent=2) + "\n"
-    output_path = benchmark_output_path(args.output, args.model)
+    else:
+        if args.skip_speed:
+            report["benchmarks"]["speed"] = {"status": "skipped"}
+        else:
+            try:
+                print(f"running prompt corpus for model: {name}", file=sys.stderr, flush=True)
+                completion_result = run_completion_benchmark(name, prompts, args.repetitions, 1, args.concurrent)
+                report["benchmarks"]["speed"] = {
+                    key: completion_result[key]
+                    for key in ("status", "totals", "prompt_tokens_per_request", "latency_seconds", "prompt_tokens_per_second")
+                    if key in completion_result
+                }
+            except Exception as exc:  # noqa: BLE001
+                exit_code = 1
+                result = error_result(exc)
+                report["benchmarks"]["speed"] = result
+                print(f"speed benchmark failed: {result['error']}", file=sys.stderr, flush=True)
+        if report["benchmarks"]["speed"].get("status") == "error" and args.skip_quality:
+            report["benchmarks"]["quality"] = {"status": "skipped"}
+        elif args.skip_quality:
+            report["benchmarks"]["quality"] = {"status": "skipped"}
+        else:
+            try:
+                print(f"running lm_eval for model: {name}", file=sys.stderr, flush=True)
+                tokenizer = benchmark_tokenizer_ref(record)
+                quality_results = run_lm_eval(
+                    name,
+                    tokenizer,
+                    tasks,
+                    args.task_limit,
+                    args.max_new_tokens,
+                    args.concurrent,
+                    family_id,
+                    family,
+                )
+                skipped_tasks = quality_results.get("skipped_tasks", [])
+                report["benchmarks"]["quality"] = {
+                    "status": "partial" if skipped_tasks else "ok",
+                    "results": quality_results,
+                }
+                print_skipped_dataset_summary(args, name, skipped_tasks)
+            except Exception as exc:  # noqa: BLE001
+                exit_code = 1
+                result = error_result(exc)
+                report["benchmarks"]["quality"] = result
+                print(f"quality benchmark failed: {result['error']}", file=sys.stderr, flush=True)
+    output = report_json(report)
+    output_path = benchmark_output_path(args.output, model)
     if output_path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(output, encoding="utf-8")
         print(f"wrote {output_path}", file=sys.stderr)
     else:
         print(output, end="")
+    return exit_code
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    load_args = getattr(args, "load_args", [])
+    models = args.models if hasattr(args, "models") else [args.model]
+    check_benchmark_deps(args.skip_quality)
+    if len(models) > 1 and args.output:
+        raise SystemExit("--output is only supported with one benchmark model")
+    if args.repetitions < 1:
+        raise SystemExit("--repetitions must be at least 1")
+    if args.max_new_tokens is not None and args.max_new_tokens < 1:
+        raise SystemExit("--max-new-tokens must be at least 1")
+    if args.concurrent < 1:
+        raise SystemExit("--concurrent must be at least 1")
+    if args.prompt_limit < 1:
+        raise SystemExit("--prompt-limit must be at least 1")
+    if args.prompt_min_chars < 0:
+        raise SystemExit("--prompt-min-chars must be at least 0")
+    if args.prompt_max_chars < 0:
+        raise SystemExit("--prompt-max-chars must be at least 0")
+    prompt_source, prompts = resolve_benchmark_prompts(args)
+    task_source, tasks = ("skipped", []) if args.skip_quality else resolve_benchmark_tasks(args)
+    exit_code = 0
+    for model in models:
+        exit_code |= run_benchmark_model(args, model, load_args, prompt_source, prompts, task_source, tasks)
+    return exit_code
+
+
+def eval_output_dir(tool: str, model: str) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe_model = model.replace("/", "_").replace(":", "_")
+    return EVAL_OUTPUT_DIR / tool / f"{stamp}-{safe_model}"
+
+
+def eval_env(model: str) -> dict[str, str]:
+    env = os.environ.copy()
+    base = read_control_url() + "/v1"
+    env.setdefault("OPENAI_API_KEY", "dummy")
+    env["OPENAI_API_BASE"] = base
+    env["OPENAI_BASE_URL"] = base
+    env["VLLM_CONTROL_MODEL"] = model
+    return env
+
+
+def livecodebench_command(python: Path, model: str, output_dir: Path, args: argparse.Namespace) -> list[str]:
+    command = [
+        str(python),
+        "-m",
+        "lcb_runner.runner.main",
+        "--model",
+        args.harness_model or model,
+        "--scenario",
+        args.scenario,
+        "--evaluate",
+        "--release_version",
+        args.release_version,
+    ]
+    if output_dir:
+        command.extend(["--output_dir", str(output_dir)])
+    command.extend(args.tool_args)
+    return command
+
+
+def terminal_bench_command(python: Path, model: str, output_dir: Path, args: argparse.Namespace) -> list[str]:
+    tb = python.parent / "tb"
+    command = [
+        str(tb if tb.exists() else python),
+        *([] if tb.exists() else ["-m", "terminal_bench.cli.tb"]),
+        "run",
+        "--agent",
+        args.agent,
+        "--model",
+        args.harness_model or model,
+        "--dataset-name",
+        args.dataset_name,
+        "--dataset-version",
+        args.dataset_version,
+        "--n-concurrent",
+        str(args.n_concurrent),
+    ]
+    if output_dir:
+        command.extend(["--output-path", str(output_dir)])
+    command.extend(args.tool_args)
+    return command
+
+
+def run_eval_model(args: argparse.Namespace, python: Path, model: str) -> int:
+    load_benchmark_model(model, args.load_interval, args.load_args)
+    output_dir = eval_output_dir(args.tool, model)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    if args.tool == "livecodebench":
+        command = livecodebench_command(python, model, output_dir, args)
+    elif args.tool == "terminal-bench":
+        command = terminal_bench_command(python, model, output_dir, args)
+    else:
+        raise SystemExit(f"unknown eval tool: {args.tool}")
+    print("running: " + " ".join(command), file=sys.stderr, flush=True)
+    completed = subprocess.run(command, env=eval_env(model), text=True, check=False)
+    return completed.returncode
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    if args.tool_args and args.tool_args[0] == "--":
+        args.tool_args = args.tool_args[1:]
+    args.load_args = args.load_arg or []
+    spec = EVAL_TOOLS[args.tool]
+    python = ensure_uv_env(spec["venv"], spec["packages"], args.tool)
+    if args.install_only:
+        return 0
+    if not args.models:
+        raise SystemExit(f"eval {args.tool} requires at least one model unless --install-only is set")
+    exit_code = 0
+    for model in args.models:
+        exit_code |= run_eval_model(args, python, model)
     return exit_code
 
 
@@ -1221,6 +1670,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("ls").set_defaults(func=cmd_ls)
     subparsers.add_parser("current").set_defaults(func=cmd_current)
+    completion = subparsers.add_parser("completion", help="Print shell completion setup")
+    completion.add_argument("shell", choices=("bash",))
+    completion.set_defaults(func=cmd_completion)
     unload = subparsers.add_parser("unload")
     unload.add_argument("--json", action="store_true")
     unload.set_defaults(func=cmd_unload)
@@ -1228,74 +1680,16 @@ def build_parser() -> argparse.ArgumentParser:
     add = subparsers.add_parser("add")
     add.add_argument("name")
     add.add_argument("load_target")
+    add.add_argument("--backend", required=True, choices=("vllm", "llama.cpp"))
     add.add_argument("--source-model")
     add.add_argument("--quant-variant")
-    add.add_argument("--tokenizer")
-    add.add_argument("--dtype", default="auto")
-    add.add_argument("--max-model-len", default=2048)
-    add.add_argument("--max-num-seqs", type=int)
-    add.add_argument("--max-num-batched-tokens", type=int)
-    add.add_argument("--gpu-memory-utilization", type=float)
-    add.add_argument("--gpu-memory-budget-gb", type=float)
-    add.add_argument("--kv-cache-memory-gb", type=float)
-    add.add_argument("--quantization")
-    add.add_argument("--kv-cache-dtype")
-    add.add_argument("--kv-cache-layout")
-    add.add_argument("--attention-backend")
-    add.add_argument("--moe-backend")
-    add.add_argument("--enable-prefix-caching", action="store_true")
-    add.add_argument("--enable-chunked-prefill", action="store_true")
-    add.add_argument("--async-scheduling", action="store_true")
-    add.add_argument("--enable-expert-parallel", action="store_true")
-    add.add_argument("--enforce-eager", action="store_true")
-    add.add_argument("--reasoning-parser")
-    add.add_argument("--tool-call-parser")
-    add.add_argument("--speculative-config")
-    add.add_argument("--trust-remote-code", action="store_true")
     add.set_defaults(func=cmd_add)
 
     load = subparsers.add_parser("load")
     load.add_argument("name")
-    load.add_argument("--no-stream", action="store_true", help="Use the old blocking load request")
+    load.add_argument("--no-stream", action="store_true", help="Poll quietly and print the final load job JSON")
     load.add_argument("--interval", type=float, default=5.0, help="Progress polling interval in seconds")
     load.add_argument("--json", action="store_true", help="Print the final load job JSON after the concise status")
-    load.add_argument(
-        "--vram-budget",
-        "--gpu-memory-utilization",
-        dest="vram_budget",
-        type=float,
-        help="Temporary GPU memory utilization fraction for this load",
-    )
-    load.add_argument(
-        "--vram-budget-gb",
-        "--gpu-memory-budget-gb",
-        dest="vram_budget_gb",
-        type=float,
-        help="Temporary GPU memory budget in GiB for this load",
-    )
-    load.add_argument(
-        "--kv-cache-gb",
-        "--kv-cache-memory-gb",
-        dest="kv_cache_gb",
-        type=float,
-        help="Temporary explicit KV cache size in GiB for this load",
-    )
-    load.add_argument("--attention-backend", help="Temporary attention backend for this load")
-    load.add_argument("--max-model-len", type=int, help="Temporary context length for this load")
-    load.add_argument("--enforce-eager", action="store_true", help="Temporarily disable torch.compile/CUDA graphs")
-    load.add_argument("--moe-backend", help="Temporary MoE backend for this load")
-    load.add_argument("--kv-cache-dtype", help="Temporary KV cache dtype for this load")
-    load.add_argument("--kv-cache-layout", help="Temporary KV cache layout for this load")
-    load.add_argument(
-        "--mtp-moe-backend",
-        help="Temporary MoE backend for the MTP drafter only",
-    )
-    load.add_argument("--speculative-config", help="Temporary speculative config JSON for this load")
-    load.add_argument(
-        "--speculative-tokens",
-        type=int,
-        help="Temporary MTP token count for this load; 0 disables speculative decoding",
-    )
     load.set_defaults(func=cmd_load)
 
     pull = subparsers.add_parser("pull")
@@ -1312,6 +1706,33 @@ def build_parser() -> argparse.ArgumentParser:
     overhead.add_argument("--json", action="store_true")
     overhead.set_defaults(func=cmd_overhead)
 
+    eval_parser = subparsers.add_parser("eval", help="Run external eval harnesses with auto-installed uv environments")
+    eval_subparsers = eval_parser.add_subparsers(dest="tool", required=True)
+
+    livecodebench = eval_subparsers.add_parser("livecodebench")
+    livecodebench.add_argument("models", nargs="*")
+    livecodebench.add_argument("--install-only", action="store_true")
+    livecodebench.add_argument("--load-interval", type=float, default=5.0)
+    livecodebench.add_argument("--load-arg", action="append", help="Argument token forwarded to vllm-control load; repeat per token")
+    livecodebench.add_argument("--harness-model", help="Model name passed to LiveCodeBench instead of the vllm-control model name")
+    livecodebench.add_argument("--scenario", default="codegeneration")
+    livecodebench.add_argument("--release-version", default="release_v6")
+    livecodebench.add_argument("tool_args", nargs=argparse.REMAINDER)
+    livecodebench.set_defaults(func=cmd_eval)
+
+    terminal_bench = eval_subparsers.add_parser("terminal-bench")
+    terminal_bench.add_argument("models", nargs="*")
+    terminal_bench.add_argument("--install-only", action="store_true")
+    terminal_bench.add_argument("--load-interval", type=float, default=5.0)
+    terminal_bench.add_argument("--load-arg", action="append", help="Argument token forwarded to vllm-control load; repeat per token")
+    terminal_bench.add_argument("--harness-model", help="Model name passed to Terminal-Bench instead of the vllm-control model name")
+    terminal_bench.add_argument("--agent", default="terminus")
+    terminal_bench.add_argument("--dataset-name", default="terminal-bench-core")
+    terminal_bench.add_argument("--dataset-version", default="0.1.1")
+    terminal_bench.add_argument("--n-concurrent", type=int, default=1)
+    terminal_bench.add_argument("tool_args", nargs=argparse.REMAINDER)
+    terminal_bench.set_defaults(func=cmd_eval)
+
     profile = subparsers.add_parser("profile", add_help=False)
     profile.add_argument("profile_args", nargs=argparse.REMAINDER)
     profile.set_defaults(func=cmd_profile)
@@ -1321,21 +1742,23 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=prompt_corpus_help() + "\n\nUnknown options are forwarded to `vllm-control load`.",
     )
-    benchmark.add_argument("model")
+    benchmark.add_argument("models", nargs="+")
     benchmark.add_argument("--prompt-corpus", default="wikitext2", choices=sorted(BENCHMARK_PROMPT_CORPORA))
     benchmark.add_argument("--prompt-limit", type=int, default=32, help="Number of corpus texts to use")
     benchmark.add_argument("--prompt-min-chars", type=int, default=200, help="Skip corpus texts shorter than this")
     benchmark.add_argument("--prompt-max-chars", type=int, default=12000, help="Truncate corpus texts to this many chars; 0 disables")
     benchmark.add_argument(
         "--tasks",
-        default="hellaswag",
+        default="smoke",
         metavar="TASKS",
-        help=f"Comma-separated lm_eval task names; common: {', '.join(BENCHMARK_TASK_EXAMPLES)}",
+        help=f"Comma-separated lm_eval task names or preset; common: {', '.join(BENCHMARK_TASK_EXAMPLES)}",
     )
     benchmark.add_argument("--repetitions", type=int, default=3)
-    benchmark.add_argument("--max-new-tokens", type=int, default=128)
+    benchmark.add_argument("--max-new-tokens", type=int, help="Optional ceiling for each task's output budget")
     benchmark.add_argument("--task-limit", type=int, help="Limit examples per lm_eval task")
+    benchmark.add_argument("--concurrent", type=int, default=1, help="Concurrent lm_eval API requests")
     benchmark.add_argument("--load-interval", type=float, default=5.0, help="Model-load progress polling interval in seconds")
+    benchmark.add_argument("--skip-speed", action="store_true", help="Run lm_eval quality only")
     benchmark.add_argument("--skip-quality", action="store_true", help="Run prompt corpus benchmark only")
     benchmark.add_argument("--output", type=Path, help=f"Report file name or path; bare names go under {BENCHMARK_OUTPUT_DIR}")
     benchmark.set_defaults(func=cmd_benchmark)
@@ -1345,14 +1768,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["__complete-models"]:
+        return print_model_names()
     if argv and argv[0] == "profile":
         from control.cli import profile
 
         return profile.main(argv[1:], prog="vllm-control profile")
     parser = build_parser()
     args, unknown = parser.parse_known_args(argv)
-    if args.command == "benchmark":
+    if args.command in {"benchmark", "load"}:
         args.load_args = unknown
+    elif args.command == "add":
+        args.backend_args = unknown
     elif unknown:
         parser.error("unrecognized arguments: " + " ".join(unknown))
     try:

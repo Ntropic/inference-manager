@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as futures
 import csv
 import itertools
 import json
@@ -61,8 +62,6 @@ ACTIVE_PROGRESS_MESSAGE = ""
 RESULT_LOAD_OPTIONS = {
     "attention-backend": "attention_backend",
     "moe-backend": "moe_backend",
-    "mtp-moe-backend": "mtp_moe_backend",
-    "speculative-tokens": "mtp_tokens",
     "kv-cache-dtype": "kv_cache_dtype",
     "kv-cache-layout": "kv_cache_layout",
 }
@@ -168,14 +167,13 @@ def configured_model_record(model: str) -> dict[str, Any]:
     if not models_path.exists():
         return {}
     data = yaml.safe_load(models_path.read_text(encoding="utf-8")) or {}
-    defaults = data.get("defaults") if isinstance(data, dict) else {}
+    backend_defaults = data.get("backend_defaults") if isinstance(data, dict) else {}
     models = data.get("models") if isinstance(data, dict) else {}
     model_record = models.get(model) if isinstance(models, dict) else {}
-    record = {}
-    if isinstance(defaults, dict):
-        record.update(defaults)
-    if isinstance(model_record, dict):
-        record.update(model_record)
+    record = dict(model_record) if isinstance(model_record, dict) else {}
+    backend = record.get("backend")
+    defaults = backend_defaults.get(backend, {}) if isinstance(backend_defaults, dict) else {}
+    record["args"] = {**(defaults.get("args") or {}), **(record.get("args") or {})}
     return record if isinstance(record, dict) else {}
 
 
@@ -269,30 +267,8 @@ def backend_status_summary() -> str:
 
 
 def start_compose(base_url: str, timeout: float, verbose: bool = True) -> None:
-    image = read_env(ROOT / ".env").get(
-        "VLLM_IMAGE",
-        "localhost/vllm-openai:local",
-    )
-    if image.startswith("localhost/"):
-        exists = subprocess.run(
-            ["podman", "image", "exists", image],
-            cwd=ROOT,
-            check=False,
-        )
-        if exists.returncode != 0:
-            raise RuntimeError(
-                f"configured local image is missing: {image}; "
-                "build it from the sibling vLLM source repository first"
-            )
     if verbose:
-        log("starting Compose services")
-    subprocess.run(
-        ["podman-compose", "up", "-d"],
-        cwd=ROOT,
-        check=True,
-        stdout=None if verbose else subprocess.DEVNULL,
-        stderr=None if verbose else subprocess.DEVNULL,
-    )
+        log("using existing control service")
     try:
         wait_for_control(base_url, timeout)
     except RuntimeError as exc:
@@ -364,6 +340,21 @@ def metric_delta(
 
 
 def phase_metrics(before: str, after: str, model: str) -> dict[str, float]:
+    if "llamacpp:prompt_tokens_total" in before + after:
+        prefill_tokens = metric_delta(before, after, "llamacpp:prompt_tokens_total", model)
+        prefill_seconds = metric_delta(before, after, "llamacpp:prompt_seconds_total", model)
+        generation_tokens = metric_delta(before, after, "llamacpp:tokens_predicted_total", model)
+        decode_seconds = metric_delta(before, after, "llamacpp:tokens_predicted_seconds_total", model)
+        return {
+            "prefill_tokens": prefill_tokens,
+            "prefill_seconds": prefill_seconds,
+            "pp_tps": prefill_tokens / prefill_seconds if prefill_seconds > 0 else 0.0,
+            "generation_tokens": generation_tokens,
+            "completed_requests": 0.0,
+            "decode_tokens": generation_tokens,
+            "decode_seconds": decode_seconds,
+            "tg_tps": generation_tokens / decode_seconds if decode_seconds > 0 else 0.0,
+        }
     prefill_tokens = metric_delta(
         before,
         after,
@@ -434,17 +425,18 @@ def speculative_metrics(
     model: str,
     mtp_tokens: int = 0,
 ) -> dict[str, float]:
-    drafts = metric_delta(before, after, "vllm:spec_decode_num_drafts_total", model)
+    prefix = "llamacpp" if "llamacpp:spec_decode_num_drafts_total" in before + after else "vllm"
+    drafts = metric_delta(before, after, f"{prefix}:spec_decode_num_drafts_total", model)
     draft_tokens = metric_delta(
         before,
         after,
-        "vllm:spec_decode_num_draft_tokens_total",
+        f"{prefix}:spec_decode_num_draft_tokens_total",
         model,
     )
     accepted = metric_delta(
         before,
         after,
-        "vllm:spec_decode_num_accepted_tokens_total",
+        f"{prefix}:spec_decode_num_accepted_tokens_total",
         model,
     )
 
@@ -452,13 +444,13 @@ def speculative_metrics(
         position_accepted = metric_delta(
             before,
             after,
-            "vllm:spec_decode_num_accepted_tokens_per_pos_total",
+            f"{prefix}:spec_decode_num_accepted_tokens_per_pos_total",
             model,
             position=str(position),
         )
         return position_accepted / drafts if drafts > 0 else 0.0
 
-    metric = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
+    metric = f"{prefix}:spec_decode_num_accepted_tokens_per_pos_total"
     observed_positions: set[int] = set()
     for value in metric_label_values(before + "\n" + after, metric, "position", model):
         try:
@@ -534,6 +526,7 @@ def run_request_mode(
     tg_tokens: int,
     temperature: float,
     mtp_tokens: int = 0,
+    concurrent: int = 1,
 ) -> dict[str, Any]:
     before = get_text(base_url, "/metrics")
     runs_ok = 0
@@ -542,24 +535,25 @@ def run_request_mode(
     generation_tokens = 0
     errors: list[str] = []
     max_tokens = 1 if mode == "pp" else tg_tokens
-    for run in range(1, runs + 1):
+
+    def run_once(run: int) -> tuple[dict[str, Any], float]:
         prompt = make_prompt(mode, case_name, run, pp_tokens)
-        try:
-            payload, elapsed = send_completion(
-                base_url,
-                model,
-                prompt,
-                max_tokens,
-                temperature,
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{type(exc).__name__}: {exc}")
-            break
-        runs_ok += 1
-        wall_seconds += elapsed
-        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-        prompt_tokens += int(usage.get("prompt_tokens") or 0)
-        generation_tokens += int(usage.get("completion_tokens") or 0)
+        return send_completion(base_url, model, prompt, max_tokens, temperature)
+
+    started = time.perf_counter()
+    with futures.ThreadPoolExecutor(max_workers=concurrent) as executor:
+        submitted = [executor.submit(run_once, run) for run in range(1, runs + 1)]
+        for future in submitted:
+            try:
+                payload, _elapsed = future.result()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{type(exc).__name__}: {exc}")
+                continue
+            runs_ok += 1
+            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+            prompt_tokens += int(usage.get("prompt_tokens") or 0)
+            generation_tokens += int(usage.get("completion_tokens") or 0)
+    wall_seconds = time.perf_counter() - started
     after = get_text(base_url, "/metrics")
     return {
         "runs_ok": runs_ok,
@@ -701,6 +695,27 @@ def memory_values(current: dict[str, Any]) -> dict[str, float]:
     def number(value: Any) -> float:
         return float(value) if isinstance(value, (int, float)) else 0.0
 
+    gpu_used_gib = number(gpu.get("used_gib"))
+    if launch.get("backend") == "llama.cpp" and launch.get("pid"):
+        try:
+            output = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid,used_gpu_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+            )
+            pid = str(launch["pid"])
+            gpu_used_gib = sum(
+                float(memory.strip()) / 1024
+                for process, memory in (line.split(",", 1) for line in output.splitlines() if "," in line)
+                if process.strip() == pid
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
     return {
         "weights_gib": number(memory.get("weights_gib")),
         "kv_gib": number(
@@ -708,7 +723,7 @@ def memory_values(current: dict[str, Any]) -> dict[str, float]:
             or memory.get("available_kv_cache_gib")
         ),
         "cuda_graph_gib": number(memory.get("cuda_graph_gib")),
-        "gpu_used_gib": number(gpu.get("used_gib")),
+        "gpu_used_gib": gpu_used_gib,
     }
 
 
@@ -716,8 +731,19 @@ def current_record_value(current: dict[str, Any], key: str) -> str:
     record = current.get("record")
     if not isinstance(record, dict):
         return ""
-    value = record.get(key)
+    value = (record.get("args") or {}).get(key)
     return str(value) if value else ""
+
+
+def speculative_tokens(value: Any) -> int:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return 0
+    if not isinstance(value, dict):
+        return 0
+    return non_negative_int(str(value.get("num_speculative_tokens", 0)))
 
 
 def failed_result(
@@ -814,7 +840,8 @@ def run_case(
 ) -> dict[str, Any]:
     name = case_slug(load_args)
     log(f"profiling {name}: {load_args or 'model defaults'}")
-    mtp_tokens = non_negative_int(load_args.get("speculative-tokens", "0"))
+    configured_spec = (configured_model_record(args.model).get("args") or {}).get("speculative-config")
+    mtp_tokens = speculative_tokens(load_args.get("speculative-config", configured_spec))
     try:
         loaded = load_model(
             args.model,
@@ -832,7 +859,7 @@ def run_case(
             mtp_tokens,
             failure_reason(output),
             exception_excerpt(output),
-            load_args.get("mtp-moe-backend", ""),
+            "",
             load_args.get("kv-cache-dtype", ""),
             load_args.get("kv-cache-layout", ""),
         )
@@ -855,7 +882,7 @@ def run_case(
             mtp_tokens,
             failure_reason(loaded.stdout),
             exception,
-            load_args.get("mtp-moe-backend", ""),
+            "",
             load_args.get("kv-cache-dtype", ""),
             load_args.get("kv-cache-layout", ""),
         )
@@ -868,8 +895,8 @@ def run_case(
         return result
 
     current = get_json(base_url, "/control/models/current")
-    effective_kv_cache_dtype = current_record_value(current, "kv_cache_dtype")
-    effective_kv_cache_layout = current_record_value(current, "kv_cache_layout")
+    effective_kv_cache_dtype = current_record_value(current, "kv-cache-dtype")
+    effective_kv_cache_layout = current_record_value(current, "kv-cache-layout")
     try:
         warmup_prompt = make_prompt("tg", name, 0, args.pp_tokens)
         send_completion(
@@ -891,6 +918,7 @@ def run_case(
         args.tg_tokens,
         args.temperature,
         mtp_tokens,
+        getattr(args, "concurrent", 1),
     )
     tg = run_request_mode(
         base_url,
@@ -902,6 +930,7 @@ def run_case(
         args.tg_tokens,
         args.temperature,
         mtp_tokens,
+        getattr(args, "concurrent", 1),
     )
     memory = memory_values(current)
     spec = tg["speculative"]
@@ -917,7 +946,7 @@ def run_case(
         "attention_backend": load_args.get("attention-backend", ""),
         "moe_backend": load_args.get("moe-backend", ""),
         "mtp_tokens": mtp_tokens,
-        "mtp_moe_backend": load_args.get("mtp-moe-backend", ""),
+        "mtp_moe_backend": "",
         "kv_cache_dtype": effective_kv_cache_dtype or load_args.get("kv-cache-dtype", ""),
         "kv_cache_layout": effective_kv_cache_layout or load_args.get("kv-cache-layout", ""),
         "status": status,
@@ -1191,58 +1220,8 @@ def non_negative_int(value: str) -> int:
     return parsed
 
 
-def explicit_cases(values: list[list[str]] | None) -> list[tuple[str, str, int]]:
-    cases: list[tuple[str, str, int]] = []
-    for attention_backend, moe_backend, mtp_value in values or []:
-        try:
-            mtp_tokens = non_negative_int(mtp_value)
-        except (ValueError, argparse.ArgumentTypeError) as exc:
-            raise argparse.ArgumentTypeError(
-                f"invalid MTP token count in --case {attention_backend} "
-                f"{moe_backend} {mtp_value}: {exc}"
-            ) from exc
-        case = (attention_backend, moe_backend, mtp_tokens)
-        if case not in cases:
-            cases.append(case)
-    return cases
-
-
-def explicit_load_cases(values: list[list[str]] | None) -> list[dict[str, str]]:
-    return [
-        {
-            "attention-backend": attention_backend,
-            "moe-backend": moe_backend,
-            "speculative-tokens": str(mtp_tokens),
-        }
-        for attention_backend, moe_backend, mtp_tokens in explicit_cases(values)
-    ]
-
-
-def expand_explicit_cases(
-    cases: list[tuple[str, str, int]],
-    mtp_moe_backends: list[str | None],
-) -> list[tuple[str, str, str | None, int, str | None, str | None]]:
-    expanded: list[tuple[str, str, str | None, int, str | None, str | None]] = []
-    for attention_backend, moe_backend, mtp_tokens in cases:
-        if mtp_tokens == 0:
-            expanded.append((attention_backend, moe_backend, None, 0, None, None))
-            continue
-        for mtp_moe_backend in mtp_moe_backends:
-            expanded.append(
-                (
-                    attention_backend,
-                    moe_backend,
-                    mtp_moe_backend,
-                    mtp_tokens,
-                    None,
-                    None,
-                )
-            )
-    return expanded
-
-
 def canonical_load_option(raw_option: str) -> str:
-    return raw_option.strip().lstrip("-").replace("_", "-")
+    return raw_option.strip().lstrip("-")
 
 
 def result_key_for_load_option(option: str) -> str:
@@ -1282,6 +1261,15 @@ def parse_profiler_args(
     return args
 
 
+def split_leading_models(argv: list[str]) -> tuple[list[str], list[str]]:
+    models: list[str] = []
+    for token in argv:
+        if token.startswith("-"):
+            break
+        models.append(token)
+    return models, argv[len(models):]
+
+
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -1292,17 +1280,11 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
             "--kv-cache-dtype fp8_e4m3."
         ),
     )
-    parser.add_argument("model", help="Configured model name, for example qwen3.6:35b")
-    parser.add_argument(
-        "--case",
-        nargs=3,
-        action="append",
-        metavar=("ATTENTION", "MOE", "MTP"),
-        help="Run one explicit backend combination; may be repeated",
-    )
+    parser.add_argument("model", metavar="model [model ...]", help="Configured model name, for example qwen3.6:27b")
     parser.add_argument("--pp-tokens", type=positive_int, default=512)
     parser.add_argument("--tg-tokens", type=positive_int, default=128)
     parser.add_argument("--runs", type=positive_int, default=3)
+    parser.add_argument("--concurrent", type=positive_int, default=1)
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--load-timeout", type=float, default=1200)
     parser.add_argument("--startup-timeout", type=float, default=120)
@@ -1326,17 +1308,19 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 
 def mtp_tokens_for_load_args(load_args: dict[str, str]) -> int:
-    return non_negative_int(load_args.get("speculative-tokens", "0"))
+    return speculative_tokens(load_args.get("speculative-config"))
 
 
 def mtp_skip_key(load_args: dict[str, str]) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        sorted(
-            (key, value)
-            for key, value in load_args.items()
-            if key != "speculative-tokens"
-        )
-    )
+    key_args = dict(load_args)
+    try:
+        speculative = json.loads(key_args.get("speculative-config", "{}"))
+    except json.JSONDecodeError:
+        speculative = {}
+    if isinstance(speculative, dict):
+        speculative.pop("num_speculative_tokens", None)
+        key_args["speculative-config"] = json.dumps(speculative, sort_keys=True)
+    return tuple(sorted(key_args.items()))
 
 
 def skipped_load_result(
@@ -1353,7 +1337,7 @@ def skipped_load_result(
         load_args.get("moe-backend"),
         mtp_tokens,
         reason,
-        mtp_moe_backend=load_args.get("mtp-moe-backend", ""),
+        mtp_moe_backend="",
         kv_cache_dtype=load_args.get("kv-cache-dtype", ""),
         kv_cache_layout=load_args.get("kv-cache-layout", ""),
     )
@@ -1367,22 +1351,17 @@ def skipped_load_result(
 
 
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    leading_models, rest = split_leading_models(raw_argv)
+    if len(leading_models) > 1:
+        exit_code = 0
+        for model in leading_models:
+            exit_code |= main([model, *rest], prog=prog)
+        return exit_code
+
     parser = build_parser(prog)
-    args = parse_profiler_args(parser, argv)
-    explicit = explicit_load_cases(args.case)
-    if explicit:
-        conflicts = sorted(set().union(*(case.keys() for case in explicit)) & args.load_matrix.keys())
-        if conflicts:
-            rendered = ", ".join(f"--{option}" for option in conflicts)
-            parser.error(f"--case already defines {rendered}")
-        matrix_cases = build_load_cases(args.load_matrix)
-        selected_cases = [
-            {**case, **matrix_case}
-            for case in explicit
-            for matrix_case in matrix_cases
-        ]
-    else:
-        selected_cases = build_load_cases(args.load_matrix)
+    args = parse_profiler_args(parser, raw_argv)
+    selected_cases = build_load_cases(args.load_matrix)
     output_root = (args.output or default_output_dir(args.model)).resolve()
     save_artifacts = not args.no_save
     if args.no_save and args.output:
@@ -1480,7 +1459,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                         load_args.get("moe-backend"),
                         mtp_tokens,
                         reason,
-                        mtp_moe_backend=load_args.get("mtp-moe-backend", ""),
+                        mtp_moe_backend="",
                         kv_cache_dtype=load_args.get("kv-cache-dtype", ""),
                         kv_cache_layout=load_args.get("kv-cache-layout", ""),
                     )

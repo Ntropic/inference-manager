@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import time
 
 from .start_vllm import (
+    backend_kind,
     build_args,
     child_env_for_vllm,
+    cleanup_stale_offload_files,
     cleanup_stale_vllm_processes,
+    config_signature,
     error_excerpt_from_lines,
     fatal_error_from_log,
     merge_status,
@@ -18,32 +24,13 @@ from .start_vllm import (
 def runtime_config(**overrides: str) -> dict[str, str]:
     config = {
         "unloaded": "",
+        "backend": "vllm",
         "load_target": "org/model",
-        "dtype": "auto",
-        "max_model_len": "32768",
-        "max_num_seqs": "",
-        "max_num_batched_tokens": "",
-        "gpu_memory_utilization": "0.8",
-        "gpu_memory_budget_gb": "",
-        "kv_cache_memory_bytes": "",
+        "launch_id": "",
+        "args": "{}",
         "port": "8001",
-        "tokenizer": "",
         "served_names": "",
-        "quantization": "",
-        "kv_cache_dtype": "",
-        "kv_cache_layout": "",
-        "attention_backend": "",
-        "moe_backend": "",
-        "enable_prefix_caching": "",
-        "enable_chunked_prefill": "",
-        "async_scheduling": "",
-        "enable_expert_parallel": "",
-        "enforce_eager": "",
-        "reasoning_parser": "",
-        "tool_call_parser": "",
-        "speculative_config": "",
-        "vllm_args": "",
-        "trust_remote_code": "",
+        "launch_env": "",
     }
     config.update(overrides)
     return config
@@ -76,6 +63,10 @@ def test_child_env_strips_supervisor_vllm_names(monkeypatch) -> None:
     assert "VLLM_SRC_DIR" not in env
     assert "VLLM_ATTENTION_BACKEND" not in env
     assert env["VLLM_USE_V1"] == "1"
+
+
+def test_launch_id_changes_config_signature() -> None:
+    assert config_signature(runtime_config(launch_id="old")) != config_signature(runtime_config(launch_id="new"))
 
 
 def test_parse_cuda_graph_line() -> None:
@@ -131,14 +122,15 @@ def test_cleanup_stale_vllm_processes_kills_orphan_engine_core(monkeypatch) -> N
     cmdlines = {
         101: "python\x00-m\x00vllm\x00serve\x00org/model",
         102: "VLLM::EngineCore",
-        103: "pgrep\x00-f\x00vllm serve|VLLM::EngineCore",
+        103: "/opt/llama-server\x00--model\x00model.gguf",
+        104: "pgrep\x00-f\x00vllm serve|VLLM::EngineCore|llama-server",
     }
     signals: list[tuple[int, int]] = []
     terminated: set[int] = set()
 
     monkeypatch.setattr(
         "control.start_vllm.subprocess.check_output",
-        lambda *args, **kwargs: "101\n102\n103\n",
+        lambda *args, **kwargs: "101\n102\n103\n104\n",
     )
     monkeypatch.setattr(
         "control.start_vllm.Path.read_text",
@@ -156,8 +148,24 @@ def test_cleanup_stale_vllm_processes_kills_orphan_engine_core(monkeypatch) -> N
     monkeypatch.setattr("control.start_vllm.os.kill", fake_kill)
     monkeypatch.setattr("control.start_vllm.time.sleep", lambda _: None)
 
-    assert cleanup_stale_vllm_processes() == [101, 102]
-    assert signals == [(101, 15), (102, 15)]
+    assert cleanup_stale_vllm_processes() == [101, 102, 103]
+    assert signals == [(101, 15), (102, 15), (103, 15)]
+
+
+def test_cleanup_stale_offload_files_removes_only_files_older_than_launch(tmp_path) -> None:
+    old = tmp_path / "vllm_offload_old.mmap"
+    current = tmp_path / "vllm_offload_current.mmap"
+    unrelated = tmp_path / "other.mmap"
+    for path in (old, current, unrelated):
+        path.touch()
+    backend_started_at = time.time()
+    os.utime(old, (backend_started_at - 10, backend_started_at - 10))
+    os.utime(current, (backend_started_at + 10, backend_started_at + 10))
+
+    assert cleanup_stale_offload_files(backend_started_at, tmp_path) == [str(old)]
+    assert not old.exists()
+    assert current.exists()
+    assert unrelated.exists()
 
 
 def test_stage_reports_current_activity_after_completion_logs() -> None:
@@ -250,45 +258,56 @@ def test_error_excerpt_keeps_keyboard_interrupt() -> None:
     assert "KeyboardInterrupt: terminated" in excerpt
 
 
-def test_build_args_uses_explicit_kv_cache_memory_instead_of_gpu_utilization() -> None:
-    args = build_args(runtime_config(kv_cache_memory_bytes="1610612736"))
+def test_build_args_serializes_native_values_exactly() -> None:
+    args = build_args(runtime_config(args=json.dumps({
+        "max-model-len": "auto", "enabled": True, "disabled": False, "missing": None,
+        "repeat": ["one", "two"], "speculative-config": {"method": "mtp", "num_speculative_tokens": 2},
+    })))
 
-    assert "--kv-cache-memory-bytes" in args
-    assert args[args.index("--kv-cache-memory-bytes") + 1] == "1610612736"
-    assert "--gpu-memory-utilization" not in args
-
-
-def test_build_args_uses_gpu_utilization_when_configured_without_explicit_kv_cache_memory() -> None:
-    args = build_args(runtime_config(gpu_memory_utilization="0.84"))
-
-    assert "--gpu-memory-utilization" in args
-    assert args[args.index("--gpu-memory-utilization") + 1] == "0.84"
-    assert "--kv-cache-memory-bytes" not in args
+    assert args[args.index("--max-model-len") + 1] == "auto"
+    assert "--enabled" in args
+    assert "--disabled" not in args and "--missing" not in args
+    assert args.count("--repeat") == 2
+    assert json.loads(args[args.index("--speculative-config") + 1]) == {"method": "mtp", "num_speculative_tokens": 2}
+    assert args[:4] == [sys.executable, "-m", "control.vllm_entrypoint", "serve"]
 
 
-def test_build_args_skips_auto_max_model_len() -> None:
-    args = build_args(runtime_config(max_model_len="auto"))
+def test_gguf_uses_llama_cpp_with_concurrency_and_q8_kv() -> None:
+    config = runtime_config(
+        backend="llama.cpp",
+        load_target="/models/model.gguf",
+        served_names='["example"]',
+        args='{"ctx-size":8192,"parallel":4,"batch-size":2048,"cache-type-k":"q8_0",'
+        '"cache-type-v":"q8_0","spec-type":"draft-mtp","spec-draft-n-max":3,'
+        '"kv-unified":true,"no-kv-offload":true}',
+    )
 
-    assert "--max-model-len" not in args
+    args = build_args(config)
 
-
-def test_build_args_does_not_invent_gpu_utilization_default() -> None:
-    args = build_args(runtime_config(gpu_memory_utilization=""))
-
-    assert "--gpu-memory-utilization" not in args
-    assert "--kv-cache-memory-bytes" not in args
+    assert backend_kind(config) == "llama.cpp"
+    assert args[0].endswith("/llama-server")
+    assert args[args.index("--ctx-size") + 1] == "8192"
+    assert args[args.index("--parallel") + 1] == "4"
+    assert args[args.index("--batch-size") + 1] == "2048"
+    assert args[args.index("--cache-type-k") + 1] == "q8_0"
+    assert args[args.index("--cache-type-v") + 1] == "q8_0"
+    assert args[args.index("--alias") + 1] == "example"
+    assert args[args.index("--spec-type") + 1] == "draft-mtp"
+    assert args[args.index("--spec-draft-n-max") + 1] == "3"
+    assert "--kv-unified" in args
+    assert "--no-kv-offload" in args
 
 
 def test_pruned_container_path_maps_to_host_path(monkeypatch) -> None:
-    monkeypatch.setenv("PRUNED_MODELS_DIR", "/home/vllm/vllm/pruned-models")
+    monkeypatch.setenv("PRUNED_MODELS_DIR", "/models/pruned")
 
-    assert resolve_load_target("/models/pruned-models/example") == "/home/vllm/vllm/pruned-models/example"
+    assert resolve_load_target("/models/pruned/example") == "/models/pruned/example"
     assert resolve_load_target("org/model") == "org/model"
 
 
 def test_runtime_config_unloaded_does_not_fall_back_to_default_model(tmp_path, monkeypatch) -> None:
     runtime_file = tmp_path / ".env.vllm-runtime"
-    runtime_file.write_text("VLLM_UNLOADED=true\nVLLM_LOAD_TARGET=\n", encoding="utf-8")
+    runtime_file.write_text("MODEL_UNLOADED=true\nMODEL_LOAD_TARGET=\n", encoding="utf-8")
     monkeypatch.setenv("VLLM_MODEL", "org/default")
 
     config = __import__("control.start_vllm", fromlist=["runtime_config"]).runtime_config(runtime_file)
@@ -300,27 +319,26 @@ def test_runtime_config_unloaded_does_not_fall_back_to_default_model(tmp_path, m
 def test_build_args_includes_profiled_backends_and_mtp() -> None:
     args = build_args(
         runtime_config(
-            attention_backend="TRITON_ATTN",
-            moe_backend="marlin",
-            speculative_config='{"method":"mtp","num_speculative_tokens":2}',
+            args='{"attention-backend":"TRITON_ATTN","moe-backend":"marlin",'
+            '"speculative-config":{"method":"mtp","num_speculative_tokens":2}}',
         )
     )
 
     assert args[args.index("--attention-backend") + 1] == "TRITON_ATTN"
     assert args[args.index("--moe-backend") + 1] == "marlin"
-    assert args[args.index("--speculative-config") + 1] == (
-        '{"method":"mtp","num_speculative_tokens":2}'
-    )
+    assert json.loads(args[args.index("--speculative-config") + 1]) == {
+        "method": "mtp", "num_speculative_tokens": 2,
+    }
 
 
-def test_build_args_includes_vllm_args() -> None:
+def test_build_args_includes_native_vllm_args() -> None:
     args = build_args(
         runtime_config(
-            vllm_args='{"hf-overrides":"{\\\"a\\\":1}","diffusion-config":"{\\\"canvas_length\\\":256}",'
+            args='{"hf-overrides":{"a":1},"diffusion-config":{"canvas_length":256},'
             '"bool-flag":true,"maybe-num":128}'
         )
     )
 
-    assert args[args.index("--hf-overrides") + 1] == '{"a":1}'
-    assert args[args.index("--diffusion-config") + 1] == '{"canvas_length":256}'
+    assert json.loads(args[args.index("--hf-overrides") + 1]) == {"a": 1}
+    assert json.loads(args[args.index("--diffusion-config") + 1]) == {"canvas_length": 256}
     assert "--bool-flag" in args

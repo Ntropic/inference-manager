@@ -6,6 +6,8 @@ services:
       dockerfile: control/Dockerfile
     container_name: vllm-proxy
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
       CONTROL_ROOT: /workspace
       CONTROL_BIND_HOST: 127.0.0.1
@@ -20,5 +22,5 @@ services:
       - "./.env.vllm-runtime:/workspace/.env.vllm-runtime"
       - "./models.yaml:/workspace/models.yaml"
       - "./run:/workspace/run"
-      - "${HF_CACHE_DIR:-./hf-cache}:/workspace/hf-cache"
-      - "${PRUNED_MODELS_DIR:-./pruned-models}:/workspace/pruned-models:ro"
+      - "${HF_CACHE_DIR:-/models/models}:/workspace/hf-cache"
+      - "/models:/models:ro"

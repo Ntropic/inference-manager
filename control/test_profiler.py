@@ -81,7 +81,7 @@ def test_load_matrix_builds_cartesian_product_in_argument_order() -> None:
         {
             "attention-backend": ["FLASHINFER", "TRITON_ATTN"],
             "moe-backend": ["flashinfer_b12x", "marlin"],
-            "speculative-tokens": ["0", "1"],
+            "speculative-config": ['{"method":"mtp","num_speculative_tokens":0}', '{"method":"mtp","num_speculative_tokens":1}'],
         }
     )
 
@@ -89,42 +89,42 @@ def test_load_matrix_builds_cartesian_product_in_argument_order() -> None:
         {
             "attention-backend": "FLASHINFER",
             "moe-backend": "flashinfer_b12x",
-            "speculative-tokens": "0",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
         },
         {
             "attention-backend": "FLASHINFER",
             "moe-backend": "flashinfer_b12x",
-            "speculative-tokens": "1",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":1}',
         },
         {
             "attention-backend": "FLASHINFER",
             "moe-backend": "marlin",
-            "speculative-tokens": "0",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
         },
         {
             "attention-backend": "FLASHINFER",
             "moe-backend": "marlin",
-            "speculative-tokens": "1",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":1}',
         },
         {
             "attention-backend": "TRITON_ATTN",
             "moe-backend": "flashinfer_b12x",
-            "speculative-tokens": "0",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
         },
         {
             "attention-backend": "TRITON_ATTN",
             "moe-backend": "flashinfer_b12x",
-            "speculative-tokens": "1",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":1}',
         },
         {
             "attention-backend": "TRITON_ATTN",
             "moe-backend": "marlin",
-            "speculative-tokens": "0",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
         },
         {
             "attention-backend": "TRITON_ATTN",
             "moe-backend": "marlin",
-            "speculative-tokens": "1",
+            "speculative-config": '{"method":"mtp","num_speculative_tokens":1}',
         },
     ]
 
@@ -137,11 +137,10 @@ def test_mtp_skip_key_ignores_only_speculative_token_count() -> None:
     first = {
         "attention-backend": "FLASHINFER",
         "moe-backend": "flashinfer_b12x",
-        "speculative-tokens": "0",
-        "mtp-moe-backend": "triton",
+        "speculative-config": '{"method":"mtp","num_speculative_tokens":0,"moe_backend":"triton"}',
     }
-    second = dict(first, **{"speculative-tokens": "2"})
-    different_drafter = dict(second, **{"mtp-moe-backend": "flashinfer_cutlass"})
+    second = dict(first, **{"speculative-config": '{"method":"mtp","num_speculative_tokens":2,"moe_backend":"triton"}'})
+    different_drafter = dict(second, **{"speculative-config": '{"method":"mtp","num_speculative_tokens":2,"moe_backend":"flashinfer_cutlass"}'})
 
     assert PROFILER["mtp_skip_key"](first) == PROFILER["mtp_skip_key"](second)
     assert PROFILER["mtp_skip_key"](second) != PROFILER["mtp_skip_key"](different_drafter)
@@ -175,9 +174,9 @@ def test_free_load_matrix_parses_all_loader_options() -> None:
             "--attention-backend",
             "FLASHINFER",
             "TRITON_ATTN",
-            "--speculative-tokens",
-            "0",
-            "2",
+            "--speculative-config",
+            '{"method":"mtp","num_speculative_tokens":0}',
+            '{"method":"mtp","num_speculative_tokens":2}',
             "--gpu-memory-utilization",
             "0.80",
             "0.90",
@@ -186,40 +185,9 @@ def test_free_load_matrix_parses_all_loader_options() -> None:
 
     assert args.load_matrix == {
         "attention-backend": ["FLASHINFER", "TRITON_ATTN"],
-        "speculative-tokens": ["0", "2"],
+        "speculative-config": ['{"method":"mtp","num_speculative_tokens":0}', '{"method":"mtp","num_speculative_tokens":2}'],
         "gpu-memory-utilization": ["0.80", "0.90"],
     }
-
-
-def test_explicit_cases_preserve_order_and_remove_duplicates() -> None:
-    cases = PROFILER["explicit_cases"](
-        [
-            ["FLASHINFER", "flashinfer_b12x", "0"],
-            ["FLASHINFER", "flashinfer_b12x", "1"],
-            ["FLASHINFER", "flashinfer_b12x", "0"],
-        ]
-    )
-
-    assert cases == [
-        ("FLASHINFER", "flashinfer_b12x", 0),
-        ("FLASHINFER", "flashinfer_b12x", 1),
-    ]
-
-
-def test_explicit_cases_expand_across_mtp_moe_backends() -> None:
-    cases = PROFILER["expand_explicit_cases"](
-        [
-            ("FLASHINFER", "flashinfer_b12x", 0),
-            ("FLASHINFER", "flashinfer_b12x", 1),
-        ],
-        ["flashinfer_cutlass", "triton"],
-    )
-
-    assert cases == [
-        ("FLASHINFER", "flashinfer_b12x", None, 0, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "flashinfer_cutlass", 1, None, None),
-        ("FLASHINFER", "flashinfer_b12x", "triton", 1, None, None),
-    ]
 
 
 def test_wait_for_control_includes_http_error_body() -> None:
@@ -281,6 +249,39 @@ def test_phase_metrics_use_prefill_and_decode_histogram_deltas() -> None:
     assert metrics["pp_tps"] == 300
     assert metrics["decode_tokens"] == 27
     assert metrics["tg_tps"] == 9
+
+
+def test_phase_metrics_support_llamacpp_counters() -> None:
+    before = "\n".join([
+        "llamacpp:prompt_tokens_total 100",
+        "llamacpp:prompt_seconds_total 2",
+        "llamacpp:tokens_predicted_total 20",
+        "llamacpp:tokens_predicted_seconds_total 1",
+    ])
+    after = "\n".join([
+        "llamacpp:prompt_tokens_total 700",
+        "llamacpp:prompt_seconds_total 4",
+        "llamacpp:tokens_predicted_total 50",
+        "llamacpp:tokens_predicted_seconds_total 4",
+    ])
+
+    metrics = PROFILER["phase_metrics"](before, after, "model")
+
+    assert metrics["pp_tps"] == 300
+    assert metrics["decode_tokens"] == 30
+    assert metrics["tg_tps"] == 10
+
+
+def test_speculative_metrics_support_llamacpp_counters() -> None:
+    before = "llamacpp:spec_decode_num_drafts_total 2\nllamacpp:spec_decode_num_draft_tokens_total 4\nllamacpp:spec_decode_num_accepted_tokens_total 2\n"
+    after = "llamacpp:spec_decode_num_drafts_total 5\nllamacpp:spec_decode_num_draft_tokens_total 10\nllamacpp:spec_decode_num_accepted_tokens_total 5\n"
+
+    metrics = PROFILER["speculative_metrics"](before, after, "model", 3)
+
+    assert metrics["drafts"] == 3
+    assert metrics["draft_tokens"] == 6
+    assert metrics["accepted"] == 3
+    assert metrics["accept_rate"] == 0.5
 
 
 def test_failed_result_preserves_backend_and_reason() -> None:
@@ -699,7 +700,7 @@ def test_load_model_omits_moe_backend_when_unset() -> None:
             "qwen3.6:27b",
             {
                 "attention-backend": "FLASHINFER",
-                "speculative-tokens": "1",
+                "speculative-config": '{"method":"mtp","num_speculative_tokens":1}',
             },
         )
     finally:
@@ -707,7 +708,7 @@ def test_load_model_omits_moe_backend_when_unset() -> None:
 
     command = captured["command"]
     assert "--attention-backend" in command
-    assert "--speculative-tokens" in command
+    assert "--speculative-config" in command
     assert "--moe-backend" not in command
 
 
@@ -736,7 +737,7 @@ def test_run_case_skips_failed_load_logs_when_requested(tmp_path: Path) -> None:
             {
                 "attention-backend": "FLASHINFER",
                 "moe-backend": "flashinfer_b12x",
-                "speculative-tokens": "0",
+                "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
             },
             tmp_path,
         )
@@ -745,7 +746,7 @@ def test_run_case_skips_failed_load_logs_when_requested(tmp_path: Path) -> None:
 
     case_dir = (
         tmp_path
-        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-tokens-0"
+        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-config-_method_mtp_num_speculative_tokens_0_"
     )
     assert result["status"] == "load_failed"
     assert result["failure_reason"] == "ValueError: secret backend failure"
@@ -771,9 +772,8 @@ def test_run_case_skips_successful_load_log_when_requested(tmp_path: Path) -> No
     }
     globals_["load_model"] = lambda *args, **kwargs: completed
     globals_["get_json"] = lambda *args, **kwargs: {
-        "record": {
-            "kv_cache_dtype": "fp8_e4m3",
-            "kv_cache_layout": "HND",
+            "record": {
+                "args": {"kv-cache-dtype": "fp8_e4m3", "kv-cache-layout": "HND"},
         },
         "backend_launch_status": {},
     }
@@ -797,7 +797,7 @@ def test_run_case_skips_successful_load_log_when_requested(tmp_path: Path) -> No
             {
                 "attention-backend": "FLASHINFER",
                 "moe-backend": "flashinfer_b12x",
-                "speculative-tokens": "0",
+                    "speculative-config": '{"method":"mtp","num_speculative_tokens":0}',
             },
             tmp_path,
         )
@@ -806,7 +806,7 @@ def test_run_case_skips_successful_load_log_when_requested(tmp_path: Path) -> No
 
     case_dir = (
         tmp_path
-        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-tokens-0"
+        / "defaults__attention-backend-FLASHINFER__moe-backend-flashinfer_b12x__speculative-config-_method_mtp_num_speculative_tokens_0_"
     )
     assert result["status"] == "ok"
     assert result["kv_cache_dtype"] == "fp8_e4m3"
@@ -848,3 +848,9 @@ def test_no_save_does_not_write_result_artifacts(tmp_path: Path) -> None:
     assert not artifacts["table"].exists()
     assert not artifacts["exceptions"].exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_split_leading_models_stops_at_first_option() -> None:
+    assert PROFILER["split_leading_models"](
+        ["qwen3.6:27b", "qwen3.6:27b-pruned", "--runs", "1"]
+    ) == (["qwen3.6:27b", "qwen3.6:27b-pruned"], ["--runs", "1"])

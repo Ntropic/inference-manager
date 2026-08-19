@@ -14,5 +14,6 @@ profiles/
 run/
 control/run/
 install_log
+*.log
 screenlog.*
 cufile.log

@@ -12,11 +12,20 @@ from pathlib import Path
 from typing import Any
 
 
-SUPERVISOR_VLLM_ENV = {
+SUPERVISOR_ENV = {
+    "MODEL_ARGS",
+    "MODEL_BACKEND",
+    "MODEL_LAUNCH_ENV",
+    "MODEL_LAUNCH_ID",
+    "MODEL_LOAD_TARGET",
+    "MODEL_SERVED_NAMES",
+    "MODEL_UNLOADED",
+    "LLAMA_EXTRA_ARGS",
     "VLLM_ASYNC_SCHEDULING",
     "VLLM_ATTENTION_BACKEND",
     "VLLM_BACKEND_PORT",
     "VLLM_CMAKE_CUDA_FLAGS",
+    "VLLM_CONTROL_PATCHES",
     "VLLM_DTYPE",
     "VLLM_ENABLE_CHUNKED_PREFILL",
     "VLLM_ENABLE_EXPERT_PARALLEL",
@@ -30,6 +39,7 @@ SUPERVISOR_VLLM_ENV = {
     "VLLM_KV_CACHE_LAYOUT",
     "VLLM_KV_CACHE_MEMORY_BYTES",
     "VLLM_LAUNCH_ENV",
+    "VLLM_LAUNCH_ID",
     "VLLM_LOAD_TARGET",
     "VLLM_MAX_MODEL_LEN",
     "VLLM_MAX_NUM_BATCHED_TOKENS",
@@ -68,80 +78,31 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 def runtime_config(runtime_file: Path) -> dict[str, str]:
     runtime = parse_env_file(runtime_file)
-    unloaded = runtime.get("VLLM_UNLOADED") or os.environ.get("VLLM_UNLOADED", "")
+    unloaded = runtime.get("MODEL_UNLOADED") or os.environ.get("MODEL_UNLOADED", "")
     load_target = ""
     if unloaded.lower() not in {"1", "true", "yes", "on"}:
-        load_target = runtime.get("VLLM_LOAD_TARGET") or os.environ.get("VLLM_LOAD_TARGET") or os.environ["VLLM_MODEL"]
+        load_target = runtime.get("MODEL_LOAD_TARGET") or os.environ.get("MODEL_LOAD_TARGET", "")
     return {
         "unloaded": unloaded,
+        "backend": runtime.get("MODEL_BACKEND") or os.environ.get("MODEL_BACKEND", ""),
         "load_target": load_target,
-        "dtype": runtime.get("VLLM_DTYPE") or os.environ.get("VLLM_DTYPE", "auto"),
-        "max_model_len": runtime.get("VLLM_MAX_MODEL_LEN") or os.environ.get("VLLM_MAX_MODEL_LEN", "auto"),
-        "max_num_seqs": runtime.get("VLLM_MAX_NUM_SEQS") or os.environ.get("VLLM_MAX_NUM_SEQS", ""),
-        "max_num_batched_tokens": runtime.get("VLLM_MAX_NUM_BATCHED_TOKENS")
-        or os.environ.get("VLLM_MAX_NUM_BATCHED_TOKENS", ""),
-        "gpu_memory_utilization": runtime.get("VLLM_GPU_MEMORY_UTILIZATION")
-        or os.environ.get("VLLM_GPU_MEMORY_UTILIZATION", ""),
-        "gpu_memory_budget_gb": runtime.get("VLLM_GPU_MEMORY_BUDGET_GB")
-        or os.environ.get("VLLM_GPU_MEMORY_BUDGET_GB", ""),
-        "kv_cache_memory_bytes": runtime.get("VLLM_KV_CACHE_MEMORY_BYTES")
-        or os.environ.get("VLLM_KV_CACHE_MEMORY_BYTES", ""),
+        "launch_id": runtime.get("MODEL_LAUNCH_ID") or os.environ.get("MODEL_LAUNCH_ID", ""),
+        "args": runtime.get("MODEL_ARGS") or os.environ.get("MODEL_ARGS", ""),
+        "launch_env": runtime.get("MODEL_LAUNCH_ENV") or os.environ.get("MODEL_LAUNCH_ENV", ""),
+        "served_names": runtime.get("MODEL_SERVED_NAMES") or os.environ.get("MODEL_SERVED_NAMES", ""),
         "port": os.environ.get("VLLM_BACKEND_PORT", "8001"),
-        "tokenizer": runtime.get("VLLM_TOKENIZER") or os.environ.get("VLLM_TOKENIZER", ""),
-        "served_names": runtime.get("VLLM_SERVED_MODEL_NAMES") or os.environ.get("VLLM_SERVED_MODEL_NAMES", ""),
-        "quantization": runtime.get("VLLM_QUANTIZATION") or os.environ.get("VLLM_QUANTIZATION", ""),
-        "kv_cache_dtype": runtime.get("VLLM_KV_CACHE_DTYPE") or os.environ.get("VLLM_KV_CACHE_DTYPE", ""),
-        "kv_cache_layout": runtime.get("VLLM_KV_CACHE_LAYOUT") or os.environ.get("VLLM_KV_CACHE_LAYOUT", ""),
-        "attention_backend": runtime.get("VLLM_ATTENTION_BACKEND") or os.environ.get("VLLM_ATTENTION_BACKEND", ""),
-        "moe_backend": runtime.get("VLLM_MOE_BACKEND") or os.environ.get("VLLM_MOE_BACKEND", ""),
-        "launch_env": runtime.get("VLLM_LAUNCH_ENV") or os.environ.get("VLLM_LAUNCH_ENV", ""),
-        "enable_prefix_caching": runtime.get("VLLM_ENABLE_PREFIX_CACHING")
-        or os.environ.get("VLLM_ENABLE_PREFIX_CACHING", ""),
-        "enable_chunked_prefill": runtime.get("VLLM_ENABLE_CHUNKED_PREFILL")
-        or os.environ.get("VLLM_ENABLE_CHUNKED_PREFILL", ""),
-        "async_scheduling": runtime.get("VLLM_ASYNC_SCHEDULING") or os.environ.get("VLLM_ASYNC_SCHEDULING", ""),
-        "enable_expert_parallel": runtime.get("VLLM_ENABLE_EXPERT_PARALLEL")
-        or os.environ.get("VLLM_ENABLE_EXPERT_PARALLEL", ""),
-        "enforce_eager": runtime.get("VLLM_ENFORCE_EAGER") or os.environ.get("VLLM_ENFORCE_EAGER", ""),
-        "reasoning_parser": runtime.get("VLLM_REASONING_PARSER") or os.environ.get("VLLM_REASONING_PARSER", ""),
-        "tool_call_parser": runtime.get("VLLM_TOOL_CALL_PARSER") or os.environ.get("VLLM_TOOL_CALL_PARSER", ""),
-        "speculative_config": runtime.get("VLLM_SPECULATIVE_CONFIG")
-        or os.environ.get("VLLM_SPECULATIVE_CONFIG", ""),
-        "vllm_args": runtime.get("VLLM_EXTRA_ARGS") or os.environ.get("VLLM_EXTRA_ARGS", ""),
-        "trust_remote_code": runtime.get("VLLM_TRUST_REMOTE_CODE")
-        or os.environ.get("VLLM_TRUST_REMOTE_CODE", ""),
     }
 
 
 def config_signature(config: dict[str, str]) -> tuple[str, ...]:
     return (
         config["unloaded"],
+        config["backend"],
         config["load_target"],
-        config["dtype"],
-        config["max_model_len"],
-        config["max_num_seqs"],
-        config["max_num_batched_tokens"],
-        config["gpu_memory_utilization"],
-        config["gpu_memory_budget_gb"],
-        config["kv_cache_memory_bytes"],
-        config["tokenizer"],
+        config["launch_id"],
+        config["args"],
         config["served_names"],
-        config["quantization"],
-        config["kv_cache_dtype"],
-        config["kv_cache_layout"],
-        config["attention_backend"],
-        config["moe_backend"],
-        config["enable_prefix_caching"],
-        config["enable_chunked_prefill"],
-        config["async_scheduling"],
-        config["enable_expert_parallel"],
-        config["enforce_eager"],
-        config["reasoning_parser"],
-        config["tool_call_parser"],
-        config["speculative_config"],
-        config["vllm_args"],
         config["launch_env"],
-        config["trust_remote_code"],
     )
 
 
@@ -149,23 +110,19 @@ def is_unloaded(config: dict[str, str]) -> bool:
     return config["unloaded"].lower() in {"1", "true", "yes", "on"}
 
 
-def _append_vllm_args(config: dict[str, str], args: list[str]) -> None:
-    raw_args = config.get("vllm_args", "")
+def _append_args(raw_args: str, args: list[str]) -> None:
     if not raw_args:
         return
     try:
         parsed_args = json.loads(raw_args)
     except json.JSONDecodeError as exc:
-        raise RuntimeError("VLLM_EXTRA_ARGS must be a JSON object") from exc
+        raise RuntimeError("MODEL_ARGS must be a JSON object") from exc
     if not isinstance(parsed_args, dict):
-        raise RuntimeError("VLLM_EXTRA_ARGS must be a JSON object")
+        raise RuntimeError("MODEL_ARGS must be a JSON object")
     for key, value in parsed_args.items():
-        flag = str(key).strip()
-        if not flag:
-            continue
-        flag = flag.replace("_", "-")
-        if not flag.startswith("--"):
-            flag = f"--{flag}"
+        if not isinstance(key, str) or not key or key.startswith("--") or "_" in key:
+            raise RuntimeError("MODEL_ARGS keys must be exact hyphenated option names without leading --")
+        flag = f"--{key}"
         if isinstance(value, bool):
             if value:
                 args.append(flag)
@@ -198,16 +155,16 @@ def _append_launch_env(config: dict[str, str], env: dict[str, str]) -> None:
     try:
         launch_env = json.loads(raw_launch_env)
     except json.JSONDecodeError as exc:
-        raise RuntimeError("VLLM_LAUNCH_ENV must be a JSON object") from exc
+        raise RuntimeError("MODEL_LAUNCH_ENV must be a JSON object") from exc
     if not isinstance(launch_env, dict):
-        raise RuntimeError("VLLM_LAUNCH_ENV must be a JSON object")
+        raise RuntimeError("MODEL_LAUNCH_ENV must be a JSON object")
     for key, value in launch_env.items():
         env[str(key)] = str(value)
 
 
 def child_env_for_vllm() -> dict[str, str]:
     env = os.environ.copy()
-    for key in SUPERVISOR_VLLM_ENV:
+    for key in SUPERVISOR_ENV:
         env.pop(key, None)
     return env
 
@@ -225,114 +182,52 @@ def triton_libcuda_path() -> str:
 
 
 def resolve_load_target(load_target: str) -> str:
-    prefix = "/models/pruned-models/"
-    if not load_target.startswith(prefix):
-        return load_target
-    pruned_dir = os.environ.get("PRUNED_MODELS_DIR")
-    if not pruned_dir:
-        return load_target
-    return str(Path(pruned_dir) / load_target.removeprefix(prefix))
+    return load_target
+
+
+def backend_kind(config: dict[str, str]) -> str:
+    return config["backend"]
+
+
+def build_llama_args(config: dict[str, str]) -> list[str]:
+    args = [
+        os.environ.get("LLAMA_SERVER_BIN", "/home/vllm/llama.cpp/build/bin/llama-server"),
+        "--model",
+        resolve_load_target(config["load_target"]),
+        "--host",
+        "0.0.0.0",
+        "--port",
+        config["port"],
+    ]
+    _append_args(config.get("args", ""), args)
+    if config["served_names"]:
+        names = json.loads(config["served_names"])
+        if isinstance(names, list) and names:
+            args.extend(["--alias", names[0]])
+    return args
 
 
 def build_args(config: dict[str, str]) -> list[str]:
+    if backend_kind(config) == "llama.cpp":
+        return build_llama_args(config)
     args = [
-        "vllm",
+        sys.executable,
+        "-m",
+        "control.vllm_entrypoint",
         "serve",
         resolve_load_target(config["load_target"]),
         "--host",
         "0.0.0.0",
         "--port",
         config["port"],
-        "--dtype",
-        config["dtype"],
     ]
-    max_model_len = config["max_model_len"]
-    if max_model_len and max_model_len.lower() != "auto":
-        args.extend(["--max-model-len", max_model_len])
-    max_num_seqs = config["max_num_seqs"]
-    if max_num_seqs:
-        args.extend(["--max-num-seqs", max_num_seqs])
-    max_num_batched_tokens = config["max_num_batched_tokens"]
-    if max_num_batched_tokens:
-        args.extend(["--max-num-batched-tokens", max_num_batched_tokens])
-    kv_cache_memory_bytes = config["kv_cache_memory_bytes"]
-    if kv_cache_memory_bytes:
-        args.extend(["--kv-cache-memory-bytes", kv_cache_memory_bytes])
-    else:
-        gpu_memory_utilization = config["gpu_memory_utilization"] or gpu_budget_fraction(config["gpu_memory_budget_gb"])
-        if gpu_memory_utilization:
-            args.extend(["--gpu-memory-utilization", gpu_memory_utilization])
-    tokenizer = config["tokenizer"]
-    if tokenizer:
-        args.extend(["--tokenizer", tokenizer])
-    quantization = config["quantization"]
-    if quantization:
-        args.extend(["--quantization", quantization])
-    kv_cache_dtype = config["kv_cache_dtype"]
-    if kv_cache_dtype:
-        args.extend(["--kv-cache-dtype", kv_cache_dtype])
-    attention_backend = config["attention_backend"]
-    if attention_backend:
-        args.extend(["--attention-backend", attention_backend])
-    moe_backend = config["moe_backend"]
-    if moe_backend:
-        args.extend(["--moe-backend", moe_backend])
-    if config["enable_prefix_caching"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--enable-prefix-caching")
-    if config["enable_chunked_prefill"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--enable-chunked-prefill")
-    if config["async_scheduling"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--async-scheduling")
-    if config["enable_expert_parallel"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--enable-expert-parallel")
-    if config["enforce_eager"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--enforce-eager")
-    reasoning_parser = config["reasoning_parser"]
-    if reasoning_parser:
-        args.extend(["--reasoning-parser", reasoning_parser])
-    tool_call_parser = config["tool_call_parser"]
-    if tool_call_parser:
-        args.extend(["--tool-call-parser", tool_call_parser])
-    speculative_config = config["speculative_config"]
-    if speculative_config:
-        args.extend(["--speculative-config", speculative_config])
-    _append_vllm_args(config, args)
-    if config["trust_remote_code"].lower() in {"1", "true", "yes", "on"}:
-        args.append("--trust-remote-code")
+    _append_args(config.get("args", ""), args)
     served_names = config["served_names"]
     if served_names:
         names = json.loads(served_names)
         if isinstance(names, list) and names:
             args.extend(["--served-model-name", *names])
     return args
-
-
-def gpu_budget_fraction(budget_gb: str) -> str:
-    if not budget_gb:
-        return ""
-    try:
-        budget = float(budget_gb)
-        total = gpu_total_gib()
-    except (TypeError, ValueError, subprocess.SubprocessError, OSError):
-        return ""
-    if total <= 0:
-        return ""
-    fraction = max(0.01, min(1.0, budget / total))
-    return f"{fraction:.4f}"
-
-
-def gpu_total_gib() -> float:
-    output = subprocess.check_output(
-        [
-            "nvidia-smi",
-            "--query-gpu=memory.total",
-            "--format=csv,noheader,nounits",
-        ],
-        text=True,
-        timeout=5,
-    )
-    first = output.splitlines()[0].strip()
-    return float(first) / 1024
 
 
 def gpu_memory_snapshot() -> dict[str, Any]:
@@ -625,7 +520,7 @@ def stop_child(child: subprocess.Popen[str] | None, timeout: int = 30) -> None:
 def cleanup_stale_vllm_processes(active_pid: int | None = None) -> list[int]:
     try:
         output = subprocess.check_output(
-            ["pgrep", "-f", "vllm serve|VLLM::EngineCore"],
+            ["pgrep", "-f", "vllm serve|control.vllm_entrypoint|VLLM::EngineCore|llama-server"],
             text=True,
             timeout=5,
         )
@@ -648,7 +543,12 @@ def cleanup_stale_vllm_processes(active_pid: int | None = None) -> list[int]:
             continue
         if "pgrep" in cmdline:
             continue
-        if "vllm\x00serve" not in cmdline and "VLLM::EngineCore" not in cmdline:
+        if (
+            "vllm\x00serve" not in cmdline
+            and "control.vllm_entrypoint" not in cmdline
+            and "VLLM::EngineCore" not in cmdline
+            and "llama-server" not in cmdline
+        ):
             continue
         try:
             os.kill(pid, signal.SIGTERM)
@@ -669,6 +569,29 @@ def cleanup_stale_vllm_processes(active_pid: int | None = None) -> list[int]:
             except OSError:
                 pass
     return killed
+
+
+def cleanup_stale_offload_files(
+    backend_started_at: float, shm_dir: Path = Path("/dev/shm")
+) -> list[str]:
+    removed: list[str] = []
+    for path in shm_dir.glob("vllm_offload_*.mmap"):
+        try:
+            if path.stat().st_mtime < backend_started_at:
+                path.unlink()
+                removed.append(str(path))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {"event": "stale_offload_cleanup_failed", "path": str(path), "error": str(exc)}
+                ),
+                flush=True,
+            )
+    if removed:
+        print(json.dumps({"event": "stale_offload_cleanup", "removed": removed}), flush=True)
+    return removed
 
 
 def prepare_gpu_for_launch(
@@ -707,7 +630,22 @@ def launch_child(config: dict[str, str]) -> subprocess.Popen[str]:
         libcuda_path = triton_libcuda_path()
         if libcuda_path:
             child_env["TRITON_LIBCUDA_PATH"] = libcuda_path
-    return subprocess.Popen(args, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    backend_started_at = time.time()
+    child = subprocess.Popen(
+        args,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    if backend_kind(config) == "vllm":
+        threading.Thread(
+            target=cleanup_stale_offload_files,
+            args=(backend_started_at,),
+            daemon=True,
+        ).start()
+    return child
 
 
 def main() -> int:
@@ -739,6 +677,7 @@ def main() -> int:
             "state": "unloaded",
             "stage": "backend unloaded",
             "load_target": "",
+            "launch_id": "",
             "pid": None,
             "started_at": time.time(),
             "restart_count": restart_count,
@@ -755,7 +694,9 @@ def main() -> int:
         status_base = {
             "state": "running",
             "stage": "launched backend process",
+            "backend": backend_kind(config),
             "load_target": config["load_target"],
+            "launch_id": config["launch_id"],
             "pid": None,
             "started_at": time.time(),
             "restart_count": restart_count,
@@ -806,7 +747,9 @@ def main() -> int:
             status_base = {
                 "state": "running",
                 "stage": "reloaded backend process",
+                "backend": backend_kind(config),
                 "load_target": config["load_target"],
+                "launch_id": config["launch_id"],
                 "pid": child.pid,
                 "started_at": time.time(),
                 "restart_count": restart_count,

@@ -6,7 +6,7 @@ from typing import Any
 import yaml
 
 from .cache import cache_summary, resolve_cache_path
-from .schemas import normalize_model_defaults, normalize_model_payload, served_names
+from .schemas import normalize_backend_defaults, normalize_model_payload, served_names
 
 
 class RegistryError(RuntimeError):
@@ -22,9 +22,9 @@ class Registry:
 
     def _load_config(self) -> dict[str, Any]:
         if not self.path.exists():
-            return {"defaults": {}, "models": {}}
+            return {"backend_defaults": {}, "models": {}}
         data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-        data.setdefault("defaults", {})
+        data.setdefault("backend_defaults", {})
         data.setdefault("models", {})
         return data
 
@@ -49,7 +49,7 @@ class Registry:
         active_model = state.get("active_model")
         if active_model is None:
             active_model = data.get("active_model")
-        return {"defaults": data["defaults"], "models": data["models"], "active_model": active_model}
+        return {"backend_defaults": data["backend_defaults"], "models": data["models"], "active_model": active_model}
 
     def save(self, data: dict[str, Any]) -> None:
         models = {}
@@ -57,15 +57,18 @@ class Registry:
             models[name] = {
                 key: value for key, value in record.items() if key not in {"name", "alias"}
             }
-        output = {"defaults": data.get("defaults", {}), "models": models}
+        output = {"backend_defaults": data.get("backend_defaults", {}), "models": models}
         self.path.write_text(yaml.safe_dump(output, sort_keys=False), encoding="utf-8")
 
-    def defaults(self) -> dict[str, Any]:
-        return normalize_model_defaults(self._load_config().get("defaults") or {})
+    def backend_defaults(self) -> dict[str, dict[str, Any]]:
+        return normalize_backend_defaults(self._load_config().get("backend_defaults") or {})
 
     def _merged_record(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
-        defaults = self.defaults()
-        return normalize_model_payload({**defaults, **record, "name": name})
+        backend = record.get("backend")
+        defaults = self.backend_defaults().get(backend, {})
+        return normalize_model_payload(
+            {**record, "name": name, "args": {**defaults.get("args", {}), **(record.get("args") or {})}}
+        )
 
     def validate_unique(self, data: dict[str, Any], record: dict[str, Any], ignore_name: str | None = None) -> None:
         for name, existing in data["models"].items():
@@ -91,6 +94,20 @@ class Registry:
             return self._merged_record(name, data["models"][name])
         except KeyError as exc:
             raise RegistryError(f"unknown model '{name}'") from exc
+
+    def resolve_request_profile(self, served_name: str) -> tuple[str, dict[str, Any]] | None:
+        data = self.load()
+        for model_name, record in data["models"].items():
+            profiles = record.get("request_profiles") or {}
+            for profile_name, profile in profiles.items():
+                if served_name == f"{model_name}:{profile_name}":
+                    return model_name, profile
+        return None
+
+    def request_profile(self, served_name: str) -> dict[str, Any]:
+        data = self.load()
+        record = data["models"].get(served_name)
+        return record.get("request_profile") or {} if isinstance(record, dict) else {}
 
     def set_active(self, name: str | None) -> None:
         with self.lock:
@@ -153,4 +170,8 @@ class Registry:
             payload["cache"] = dict(cache_summary(self.cache_root, record), recorded=bool(cache_paths))
             payload["cached"] = payload["cache"]["complete"]
             models.append(payload)
-        return {"active_model": data.get("active_model"), "defaults": self.defaults(), "models": models}
+        return {
+            "active_model": data.get("active_model"),
+            "backend_defaults": self.backend_defaults(),
+            "models": models,
+        }

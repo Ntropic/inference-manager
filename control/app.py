@@ -18,7 +18,7 @@ from .cache import cache_summary, resolve_cache_path, snapshot_cache_path
 from .downloader import DownloadError, Downloader
 from .proxy import ProxyHandler
 from .registry import Registry, RegistryError
-from .schemas import normalize_model_payload, served_names
+from .schemas import normalize_args, normalize_model_payload, served_names
 
 
 class HttpError(RuntimeError):
@@ -35,70 +35,20 @@ def resolve_huggingface_token(env: dict[str, str]) -> str:
     return os.environ.get("HF_TOKEN", "")
 
 
+def huggingface_token_source(env: dict[str, str]) -> str:
+    if env.get("HUGGING_FACE_HUB_TOKEN"):
+        return "HUGGING_FACE_HUB_TOKEN"
+    if os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        return "HUGGING_FACE_HUB_TOKEN"
+    if os.environ.get("HF_TOKEN"):
+        return "HF_TOKEN"
+    return "none"
+
+
 def apply_load_overrides(record: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    if payload.get("max_model_len") is not None:
-        record["max_model_len"] = payload["max_model_len"]
-    if payload.get("enforce_eager") is not None:
-        record["enforce_eager"] = payload["enforce_eager"]
-    if payload.get("gpu_memory_utilization") is not None:
-        record["gpu_memory_utilization"] = payload["gpu_memory_utilization"]
-        record["gpu_memory_budget_gb"] = None
-        record["kv_cache_memory_gb"] = None
-    if payload.get("gpu_memory_budget_gb") is not None:
-        record["gpu_memory_budget_gb"] = payload["gpu_memory_budget_gb"]
-        record["gpu_memory_utilization"] = None
-        record["kv_cache_memory_gb"] = None
-    if payload.get("kv_cache_memory_gb") is not None:
-        record["kv_cache_memory_gb"] = payload["kv_cache_memory_gb"]
-        record["gpu_memory_utilization"] = None
-        record["gpu_memory_budget_gb"] = None
-    if payload.get("attention_backend") is not None:
-        record["attention_backend"] = payload["attention_backend"]
-    if payload.get("moe_backend") is not None:
-        record["moe_backend"] = payload["moe_backend"]
-    if payload.get("kv_cache_dtype") is not None:
-        record["kv_cache_dtype"] = payload["kv_cache_dtype"]
-    if payload.get("kv_cache_layout") is not None:
-        record["kv_cache_layout"] = payload["kv_cache_layout"]
-    if payload.get("speculative_config") is not None:
-        record["speculative_config"] = payload["speculative_config"]
-    if payload.get("num_speculative_tokens") is not None:
-        try:
-            num_speculative_tokens = int(payload["num_speculative_tokens"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("num_speculative_tokens must be an integer") from exc
-        if num_speculative_tokens < 0:
-            raise ValueError("num_speculative_tokens must be at least 0")
-        if num_speculative_tokens == 0:
-            record["speculative_config"] = None
-            return record
-        speculative_config = record.get("speculative_config") or {}
-        if isinstance(speculative_config, str):
-            try:
-                speculative_config = json.loads(speculative_config)
-            except json.JSONDecodeError as exc:
-                raise ValueError("existing speculative_config is not valid JSON") from exc
-        if not isinstance(speculative_config, dict):
-            raise ValueError("num_speculative_tokens override requires an object speculative_config")
-        speculative_config = dict(speculative_config)
-        speculative_config.setdefault("method", "mtp")
-        speculative_config["num_speculative_tokens"] = num_speculative_tokens
-        record["speculative_config"] = speculative_config
-    if payload.get("mtp_moe_backend") is not None:
-        speculative_config = record.get("speculative_config") or {}
-        if isinstance(speculative_config, str):
-            try:
-                speculative_config = json.loads(speculative_config)
-            except json.JSONDecodeError as exc:
-                raise ValueError("existing speculative_config is not valid JSON") from exc
-        if not isinstance(speculative_config, dict):
-            raise ValueError("MTP MoE backend override requires an object speculative_config")
-        speculative_config = dict(speculative_config)
-        speculative_config.setdefault("method", "mtp")
-        speculative_config["moe_backend"] = payload["mtp_moe_backend"]
-        record["speculative_config"] = speculative_config
-    if payload.get("vllm_args") is not None:
-        record["vllm_args"] = payload["vllm_args"]
+    if payload.get("extra_args") is not None:
+        extra_args = normalize_args(payload["extra_args"], record["backend"], "extra_args")
+        record["args"] = {**(record.get("args") or {}), **extra_args}
     return record
 
 
@@ -125,6 +75,7 @@ class ControlService:
             os.environ.get("BACKEND_BASE_URL", f"http://127.0.0.1:{env.get('VLLM_BACKEND_PORT', '8001')}"),
         )
         self.downloader = Downloader(root, self.cache_root, resolve_huggingface_token(env))
+        self.huggingface_token_source = huggingface_token_source(env)
         self.mutation_lock = threading.Lock()
         self.jobs_lock = threading.Lock()
         self.jobs: dict[str, dict[str, Any]] = {}
@@ -244,9 +195,10 @@ class ControlService:
             previous_launch_status = self.backend.launch_status()
             try:
                 previous_runtime = self.backend.write_runtime(record)
+                next_runtime = parse_env(self.runtime_env_path)
             except ValueError as exc:
                 raise HttpError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
-            runtime_changed = previous_runtime != parse_env(self.runtime_env_path)
+            runtime_changed = previous_runtime != next_runtime
             previous_active, _ = self.registry.current()
             try:
                 self.backend.restart()
@@ -254,6 +206,7 @@ class ControlService:
                     served_names(record),
                     previous_launch_status=previous_launch_status if runtime_changed else None,
                     expected_load_target=record["load_target"],
+                    expected_launch_id=next_runtime.get("MODEL_LAUNCH_ID"),
                 )
             except BackendError as exc:
                 self.backend.restore_runtime(previous_runtime)
@@ -337,6 +290,7 @@ class ControlService:
                 "load_target": record["load_target"],
                 "status": "complete",
                 "message": "already downloaded",
+                "hf_token": self.huggingface_token_source,
                 "created_at": time.time(),
                 "updated_at": time.time(),
                 "cache": dict(cache, total_bytes=total_bytes),
@@ -353,6 +307,7 @@ class ControlService:
             "load_target": record["load_target"],
             "status": "starting",
             "message": "queued",
+            "hf_token": self.huggingface_token_source,
             "created_at": time.time(),
             "updated_at": time.time(),
         }
@@ -405,9 +360,11 @@ class ControlService:
                 try:
                     previous_launch_status = self.backend.launch_status()
                     previous_runtime = self.backend.write_runtime(record)
+                    next_runtime = parse_env(self.runtime_env_path)
                 except ValueError as exc:
                     raise BackendError(str(exc)) from exc
-                runtime_changed = previous_runtime != parse_env(self.runtime_env_path)
+                runtime_changed = previous_runtime != next_runtime
+                expected_launch_id = next_runtime.get("MODEL_LAUNCH_ID")
                 previous_identity = launch_identity(previous_launch_status)
                 backend_replaced = not runtime_changed or previous_identity is None
                 self._update_job(job_id, status="loading", message="waiting for backend readiness")
@@ -425,7 +382,10 @@ class ControlService:
                         and launch_identity(launch_status) != previous_identity
                     ):
                         backend_replaced = True
-                    launch_matches = launch_status.get("load_target") == record["load_target"]
+                    launch_matches = (
+                        launch_status.get("load_target") == record["load_target"]
+                        and (not expected_launch_id or launch_status.get("launch_id") == expected_launch_id)
+                    )
                     if backend_replaced and launch_matches:
                         if launch_status.get("state") == "failed":
                             self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
@@ -552,6 +512,7 @@ class ControlService:
                     job_id,
                     status="pulling",
                     message="downloading",
+                    hf_token=self.huggingface_token_source,
                     cache=dict(cache_summary(self.cache_root, record), total_bytes=total_bytes),
                 )
                 time.sleep(2)
@@ -562,6 +523,7 @@ class ControlService:
                 job_id,
                 status="complete",
                 message="downloaded",
+                hf_token=self.huggingface_token_source,
                 cache=dict(cache_summary(self.cache_root, record), total_bytes=total_bytes),
                 record=dict(record, served_names=served_names(record)),
             )

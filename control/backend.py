@@ -4,12 +4,13 @@ import json
 import os
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from .schemas import apply_kv_cache_constraints, served_names
+from .schemas import served_names
 
 
 class BackendError(RuntimeError):
@@ -43,12 +44,6 @@ def write_env(path: Path, values: dict[str, str]) -> None:
     path.write_text(output, encoding="utf-8")
 
 
-def gib_to_bytes(value: Any) -> str:
-    if value in (None, ""):
-        return ""
-    return str(int(float(value) * 1024**3))
-
-
 class BackendManager:
     def __init__(
         self,
@@ -73,40 +68,13 @@ class BackendManager:
 
     def write_runtime(self, record: dict[str, Any]) -> dict[str, str]:
         current = parse_env(self.runtime_env_path)
-        defaults = parse_env(self.env_path)
-        record = apply_kv_cache_constraints(dict(record))
-        kv_cache_memory_bytes = gib_to_bytes(record.get("kv_cache_memory_gb"))
-        gpu_memory_utilization = "" if kv_cache_memory_bytes else str(record.get("gpu_memory_utilization") or "")
-        gpu_memory_budget_gb = "" if kv_cache_memory_bytes else str(record.get("gpu_memory_budget_gb") or "")
         next_values = {
-            "VLLM_LOAD_TARGET": record["load_target"],
-            "VLLM_DTYPE": str(record.get("dtype", "auto")),
-            "VLLM_MAX_MODEL_LEN": str(record.get("max_model_len") or "auto"),
-            "VLLM_MAX_NUM_SEQS": str(record.get("max_num_seqs") or ""),
-            "VLLM_MAX_NUM_BATCHED_TOKENS": str(record.get("max_num_batched_tokens") or ""),
-            "VLLM_GPU_MEMORY_UTILIZATION": gpu_memory_utilization,
-            "VLLM_GPU_MEMORY_BUDGET_GB": gpu_memory_budget_gb,
-            "VLLM_KV_CACHE_MEMORY_BYTES": kv_cache_memory_bytes,
-            "VLLM_SERVED_MODEL_NAMES": json.dumps(served_names(record)),
-            "VLLM_TOKENIZER": str(record.get("tokenizer") or ""),
-            "VLLM_QUANTIZATION": str(record.get("quantization") or ""),
-            "VLLM_KV_CACHE_DTYPE": str(record.get("kv_cache_dtype") or defaults.get("VLLM_KV_CACHE_DTYPE") or ""),
-            "VLLM_ATTENTION_BACKEND": str(record.get("attention_backend") or defaults.get("VLLM_ATTENTION_BACKEND") or ""),
-            "VLLM_KV_CACHE_LAYOUT": str(record.get("kv_cache_layout") or defaults.get("VLLM_KV_CACHE_LAYOUT") or ""),
-            "VLLM_MOE_BACKEND": str(record.get("moe_backend") or ""),
-            "VLLM_LAUNCH_ENV": json.dumps(record.get("launch_env") or {}),
-            "VLLM_ENABLE_PREFIX_CACHING": "true" if record.get("enable_prefix_caching") else "",
-            "VLLM_ENABLE_CHUNKED_PREFILL": "true" if record.get("enable_chunked_prefill") else "",
-            "VLLM_ASYNC_SCHEDULING": "true" if record.get("async_scheduling") else "",
-            "VLLM_ENABLE_EXPERT_PARALLEL": "true" if record.get("enable_expert_parallel") else "",
-            "VLLM_ENFORCE_EAGER": "true" if record.get("enforce_eager") else "",
-            "VLLM_REASONING_PARSER": str(record.get("reasoning_parser") or ""),
-            "VLLM_TOOL_CALL_PARSER": str(record.get("tool_call_parser") or ""),
-            "VLLM_SPECULATIVE_CONFIG": json.dumps(record["speculative_config"])
-            if isinstance(record.get("speculative_config"), (dict, list))
-            else str(record.get("speculative_config") or ""),
-            "VLLM_EXTRA_ARGS": json.dumps(record.get("vllm_args") or {}),
-            "VLLM_TRUST_REMOTE_CODE": "true" if record.get("trust_remote_code") else "",
+            "MODEL_BACKEND": record["backend"],
+            "MODEL_LOAD_TARGET": record["load_target"],
+            "MODEL_LAUNCH_ID": uuid.uuid4().hex,
+            "MODEL_ARGS": json.dumps(record.get("args") or {}),
+            "MODEL_LAUNCH_ENV": json.dumps(record.get("launch_env") or {}),
+            "MODEL_SERVED_NAMES": json.dumps(served_names(record)),
         }
         write_env(self.runtime_env_path, next_values)
         return current
@@ -119,28 +87,49 @@ class BackendManager:
         write_env(
             self.runtime_env_path,
             {
-                "VLLM_UNLOADED": "true",
-                "VLLM_LOAD_TARGET": "",
+                "MODEL_UNLOADED": "true",
+                "MODEL_LOAD_TARGET": "",
             },
+        )
+        self.write_launch_status(
+            {
+                "state": "unloaded",
+                "stage": "backend unloaded",
+                "load_target": "",
+                "launch_id": "",
+                "pid": None,
+                "gpu_memory": self.gpu_memory_snapshot(),
+            }
         )
         return current
 
     def restart(self) -> None:
-        return
+        subprocess.run(
+            ["systemctl", "--user", "restart", "vllm-runtime.service"],
+            check=True,
+            timeout=30,
+        )
 
     def logs(self) -> str:
         return ""
 
     def launch_status(self) -> dict[str, Any]:
-        status_file = os.environ.get("VLLM_STATUS_FILE") or os.environ.get("CONTROL_STATUS_FILE")
-        if not status_file:
-            status_file = str(self.root / "run" / "backend-status.json")
-        path = Path(status_file)
+        path = self.status_path()
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
         return payload if isinstance(payload, dict) else {}
+
+    def status_path(self) -> Path:
+        status_file = os.environ.get("VLLM_STATUS_FILE") or os.environ.get("CONTROL_STATUS_FILE")
+        return Path(status_file) if status_file else self.root / "run" / "backend-status.json"
+
+    def write_launch_status(self, payload: dict[str, Any]) -> None:
+        path = self.status_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(payload, updated_at=time.time())
+        path.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
 
     def gpu_memory_snapshot(self) -> dict[str, Any]:
         try:
@@ -184,6 +173,7 @@ class BackendManager:
         timeout: int = 300,
         previous_launch_status: dict[str, Any] | None = None,
         expected_load_target: str | None = None,
+        expected_launch_id: str | None = None,
     ) -> None:
         deadline = time.time() + timeout
         url = self.backend_url() + "/v1/models"
@@ -196,6 +186,10 @@ class BackendManager:
                 time.sleep(2)
                 continue
             if expected_load_target and launch_status.get("load_target") != expected_load_target:
+                last_error = "waiting for requested backend process to start"
+                time.sleep(2)
+                continue
+            if expected_launch_id and launch_status.get("launch_id") != expected_launch_id:
                 last_error = "waiting for requested backend process to start"
                 time.sleep(2)
                 continue
