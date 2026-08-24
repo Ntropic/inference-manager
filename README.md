@@ -4,9 +4,9 @@ This repository manages a native vLLM installation and its local model
 registry.
 
 - vLLM `0.27.1` is installed in `.venv-pr45005`.
-- `vllm-runtime.service` supervises `vllm serve` on `127.0.0.1:8001`.
-- `vllm-control-proxy.service` exposes the public API on `0.0.0.0:8000`.
-- Both components run as systemd user services.
+- `vllm-control.service` exposes the public API on `0.0.0.0:8000` and
+  supervises `vllm serve` on `127.0.0.1:8001`.
+- The configured default model is loaded when the service starts.
 - Podman and the sibling vLLM source checkout are not used by the running
   backend.
 
@@ -18,20 +18,25 @@ http://127.0.0.1:8000/v1
 
 ## Runtime Layout
 
-The control proxy handles `/control/*` and forwards `/v1/*` to the backend.
-Model changes are written to `.env.vllm-runtime`. The runtime supervisor
-detects that change and restarts only its `vllm serve` child process.
+The control service handles `/control/*`, forwards `/v1/*` to the backend,
+and owns the backend child process. Every launch resolves the selected model
+directly from `models.yaml`; there is no generated launch manifest.
 
 | Component | Location |
 | --- | --- |
 | Packaged vLLM runtime | `.venv-pr45005` |
-| Model registry | `models.yaml` |
-| Generated launch configuration | `.env.vllm-runtime` |
-| Runtime supervisor | `control/start_vllm.py` |
-| Control proxy | `control/app.py` |
+| Model configuration | `.config/` |
+| Control service | `control/app.py` |
+| Backend launch helpers | `control/start_vllm.py` |
 | Runtime status | `run/backend-status.json` |
 | Hugging Face models | `/models/models` |
 | Pruned models | `/models/pruned` |
+
+Configuration is resolved by the first directory containing `models.yaml`:
+`~/.config`, the `control` package's sibling `.config`, then
+`VLLM_CONTROL_CONFIG_DIR`. On install, an empty `~/.config` layout is created
+only when none of those locations is valid. Benchmarks and monkey patches live
+under the selected directory's `benchmarks/` and `monkey-patches/` subfolders.
 
 The old `install-vllm` and Compose files describe a legacy bootstrap path.
 They are not part of the currently running service and should not be used to
@@ -43,32 +48,23 @@ Install and enable the native user units:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-ln -sf /home/vllm/vllm/systemd/vllm-runtime.service \
-  ~/.config/systemd/user/vllm-runtime.service
-ln -sf /home/vllm/vllm/systemd/vllm-control-proxy.service \
-  ~/.config/systemd/user/vllm-control-proxy.service
+ln -sf /home/vllm/vllm/systemd/vllm-control.service \
+  ~/.config/systemd/user/vllm-control.service
 systemctl --user daemon-reload
-systemctl --user enable --now vllm-runtime vllm-control-proxy
+systemctl --user enable --now vllm-control
 ```
 
 Inspect them with:
 
 ```bash
-systemctl --user status vllm-runtime vllm-control-proxy --no-pager
-journalctl --user -u vllm-runtime -f
-journalctl --user -u vllm-control-proxy -f
+systemctl --user status vllm-control --no-pager
+journalctl --user -u vllm-control -f
 ```
 
-Restarting the proxy does not reload the model:
+Restarting the service reloads the configured default model:
 
 ```bash
-systemctl --user restart vllm-control-proxy
-```
-
-Restarting `vllm-runtime` restarts the loaded backend model:
-
-```bash
-systemctl --user restart vllm-runtime
+systemctl --user restart vllm-control
 ```
 
 ## Model Control
@@ -90,7 +86,7 @@ source <(./vllm-control completion bash)
 `load` streams launch progress. Add `--json` for the complete result or
 `--no-stream` for the blocking control request.
 
-Temporary launch overrides do not modify `models.yaml`:
+Temporary launch overrides do not modify `.config/models.yaml`:
 
 ```bash
 ./vllm-control load qwen3.8:27b \
@@ -102,6 +98,8 @@ Models use backend-native option names. Keys are written without `--`; no
 flag names or values are translated:
 
 ```yaml
+default_model: example
+
 backend_defaults:
   vllm:
     args:
@@ -124,11 +122,15 @@ models:
         num_speculative_tokens: 2
 ```
 
-`vllm_patches` is an allow-listed set of in-memory patches; it never edits the
-installed vLLM package. `qwen_mtp_shared_weights` skips duplicate MTP embedding
-and LM-head allocations when the checkpoint marks them shared. `vision_device:
-cpu` runs Qwen3.5 image encoding in the proxy and uses vLLM's native zero-limit
-multimodal mode to avoid loading the GPU vision tower.
+`vllm_patches` selects exact file stems from `.config/monkey-patches/`. Each
+selected file defines `apply()` and is loaded in memory without editing the
+installed vLLM package. Patch files are trusted Python executed at backend
+startup. `qwen_mtp_shared_weights` skips duplicate MTP embedding
+and LM-head allocations when the checkpoint marks them shared.
+`native_kv_offload_safe_copy` validates every native KV transfer, leaves its
+mmap unpinned, and uses serialized copies instead of batched asynchronous DMA.
+`vision_device: cpu` runs Qwen3.5 image encoding in the proxy and uses vLLM's
+native zero-limit multimodal mode to avoid loading the GPU vision tower.
 
 Backend defaults are merged with model `args`, then temporary CLI flags.
 Manager-owned `host`, `port`, model target, and served-name flags are rejected
@@ -196,11 +198,8 @@ VLLM_ATTENTION_BACKEND=FLASHINFER
 VLLM_KV_CACHE_LAYOUT=HND
 ```
 
-`.env.vllm-runtime` is generated state. Do not edit it while using
-`vllm-control`; model loads rewrite it.
-
 CUDA 13 runtime libraries, FlashInfer, PyTorch, and vLLM are resolved from
-`.venv-pr45005`. The systemd runtime unit supplies their `PATH`,
+`.venv-pr45005`. The systemd control unit supplies their `PATH`,
 `LD_LIBRARY_PATH`, and CUDA toolchain locations.
 
 Verify installed package versions with:
@@ -257,4 +256,4 @@ The profiler reports:
 - Configured Qwen weights use NVFP4.
 - KV cache currently uses FP8 because optimized SM120 NVFP4 KV-attention
   kernels are not available in this runtime.
-- MTP speculative decoding is configured per model in `models.yaml`.
+- MTP speculative decoding is configured per model in `.config/models.yaml`.

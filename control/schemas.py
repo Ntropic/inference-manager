@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
 from typing import Any
+
+from .patches import validate_patch_names
 
 
 SUPPORTED_BACKENDS = {"vllm", "llama.cpp"}
@@ -9,7 +10,6 @@ MANAGER_ARGS = {
     "vllm": {"model", "host", "port", "served-model-name"},
     "llama.cpp": {"model", "host", "port", "alias"},
 }
-VLLM_PATCHES = {"qwen_mtp_shared_weights"}
 
 
 def optional_object(payload: dict[str, Any], key: str) -> dict[str, Any] | None:
@@ -121,23 +121,20 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     patches = payload.get("vllm_patches") or []
     if not isinstance(patches, list) or any(not isinstance(name, str) for name in patches):
         raise ValueError("vllm_patches must be a list of names")
-    unknown_patches = set(patches) - VLLM_PATCHES
-    if unknown_patches:
-        raise ValueError(f"unknown vllm patch: {sorted(unknown_patches)[0]}")
     if backend != "vllm" and patches:
         raise ValueError("vllm_patches require the vllm backend")
+    validate_patch_names(patches)
 
     args = normalize_args(payload.get("args"), backend)
     launch_env = optional_env_object(payload, "launch_env") or {}
+    if "VLLM_CONTROL_PATCHES" in launch_env:
+        raise ValueError("launch_env cannot override manager-owned VLLM_CONTROL_PATCHES")
     if vision_device == "cpu":
         args.update({
             "language-model-only": False,
             "enable-mm-embeds": True,
             "limit-mm-per-prompt": {"image": 0, "video": 0},
         })
-    if patches:
-        launch_env["VLLM_CONTROL_PATCHES"] = json.dumps(patches)
-
     record = {
         "name": name.strip(),
         "backend": backend,
@@ -166,8 +163,19 @@ def normalize_backend_defaults(payload: Any) -> dict[str, dict[str, Any]]:
             raise ValueError(f"unknown backend default '{backend}'")
         if not isinstance(config, dict):
             raise ValueError(f"backend_defaults.{backend} must be a mapping")
-        normalized[backend] = {"args": normalize_args(config.get("args"), backend, f"backend_defaults.{backend}.args")}
+        normalized[backend] = {
+            **config,
+            "args": normalize_args(config.get("args"), backend, f"backend_defaults.{backend}.args"),
+        }
     return normalized
+
+
+def merge_backend_defaults(defaults: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **defaults,
+        **record,
+        "args": {**(defaults.get("args") or {}), **(record.get("args") or {})},
+    }
 
 
 def served_names(record: dict[str, Any]) -> list[str]:

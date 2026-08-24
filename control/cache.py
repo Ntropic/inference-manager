@@ -33,9 +33,14 @@ def repo_dir_for_record(cache_root: Path, record: dict[str, Any]) -> Path:
 
 def cache_summary(cache_root: Path, record: dict[str, Any]) -> dict[str, Any]:
     cache_paths = record.get("cache_paths") or []
-    paths = [resolve_cache_path(cache_root, rel) for rel in cache_paths] if cache_paths else []
+    local_target = Path(record["load_target"])
+    is_local = not cache_paths and local_target.is_absolute()
+    paths = (
+        [resolve_cache_path(cache_root, rel) for rel in cache_paths]
+        if cache_paths
+        else [local_target if is_local else repo_dir_for_record(cache_root, record)]
+    )
     repo_dir = paths[0] if len(paths) == 1 else repo_dir_for_record(cache_root, record)
-    paths = paths or [repo_dir]
     incomplete = 0
     incomplete_bytes = 0
     for path_root in paths:
@@ -53,7 +58,12 @@ def cache_summary(cache_root: Path, record: dict[str, Any]) -> dict[str, Any]:
         "paths": [str(path) for path in paths],
         "exists": exists,
         "complete": exists and incomplete == 0,
-        "bytes": sum(snapshot_size(path) if path.exists() else 0 for path in paths),
+        "bytes": sum(
+            (unique_file_size(path) if is_local else snapshot_size(path))
+            if path.exists()
+            else 0
+            for path in paths
+        ),
         "incomplete_files": incomplete,
         "incomplete_bytes": incomplete_bytes,
     }

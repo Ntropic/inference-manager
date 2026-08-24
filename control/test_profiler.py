@@ -31,6 +31,23 @@ class TtyCapture:
         return True
 
 
+def test_configured_model_record_uses_shared_config_dir(tmp_path, monkeypatch) -> None:
+    config_dir = tmp_path / ".config"
+    config_dir.mkdir()
+    (config_dir / "models.yaml").write_text(
+        "backend_defaults:\n  vllm:\n    args:\n      max-num-seqs: 4\n"
+        "models:\n  example:\n    backend: vllm\n    load_target: org/example\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(
+        PROFILER["configured_model_record"].__globals__, "CONFIG_DIR", config_dir
+    )
+
+    assert PROFILER["configured_model_record"]("example")["args"] == {
+        "max-num-seqs": 4
+    }
+
+
 def test_live_progress_is_rewritten_in_place() -> None:
     globals_ = PROFILER["print_progress"].__globals__
     original_stderr = sys.stderr

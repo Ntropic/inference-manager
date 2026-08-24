@@ -1,0 +1,2 @@
+
+can you check in the code anything that could write outside of bounds? any assertions or checks that are missing in the code?  you know which lines were close to the error. so lets first try finding an error amongst them. we can then 

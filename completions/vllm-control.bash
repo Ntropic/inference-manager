@@ -1,3 +1,5 @@
+_VLLM_CONTROL_MODELS=$(vllm-control __complete-models 2>/dev/null)
+
 _vllm_control()
 {
     local cur command start i
@@ -6,7 +8,7 @@ _vllm_control()
     command=${COMP_WORDS[1]}
 
     if (( COMP_CWORD == 1 )); then
-        COMPREPLY=($(compgen -W 'ls current completion unload add load pull rm overhead eval profile benchmark' -- "$cur"))
+        COMPREPLY=($(compgen -W 'ls current monitor crash-watch crash-logs completion unload add load pull rm overhead eval profile benchmark' -- "$cur"))
         return
     fi
 
@@ -21,7 +23,7 @@ _vllm_control()
 
     case $command in
         load|rm)
-            (( COMP_CWORD == 2 )) || return
+            (( COMP_CWORD == 2 )) || [[ $cur == *:* ]] || return
             start=2
             ;;
         pull|benchmark|profile)
@@ -39,7 +41,12 @@ _vllm_control()
     for ((i = start; i < COMP_CWORD; i++)); do
         [[ ${COMP_WORDS[i]} == -* ]] && return
     done
-    COMPREPLY=($(compgen -W "$("${COMP_WORDS[0]}" __complete-models 2>/dev/null)" -- "$cur"))
+    COMPREPLY=($(compgen -W "$_VLLM_CONTROL_MODELS" -- "$cur"))
+    if [[ $cur == *:* ]]; then
+        local prefix=${cur%:*}:
+        COMPREPLY=("${COMPREPLY[@]#"$prefix"}")
+    fi
+    (( ${#COMPREPLY[@]} > 1 )) && compopt -o nospace 2>/dev/null
 }
 
 complete -F _vllm_control vllm-control

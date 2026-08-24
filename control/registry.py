@@ -6,7 +6,7 @@ from typing import Any
 import yaml
 
 from .cache import cache_summary, resolve_cache_path
-from .schemas import normalize_backend_defaults, normalize_model_payload, served_names
+from .schemas import merge_backend_defaults, normalize_backend_defaults, normalize_model_payload, served_names
 
 
 class RegistryError(RuntimeError):
@@ -22,8 +22,9 @@ class Registry:
 
     def _load_config(self) -> dict[str, Any]:
         if not self.path.exists():
-            return {"backend_defaults": {}, "models": {}}
+            return {"default_model": None, "backend_defaults": {}, "models": {}}
         data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+        data.setdefault("default_model", None)
         data.setdefault("backend_defaults", {})
         data.setdefault("models", {})
         return data
@@ -49,7 +50,12 @@ class Registry:
         active_model = state.get("active_model")
         if active_model is None:
             active_model = data.get("active_model")
-        return {"backend_defaults": data["backend_defaults"], "models": data["models"], "active_model": active_model}
+        return {
+            "default_model": data["default_model"],
+            "backend_defaults": data["backend_defaults"],
+            "models": data["models"],
+            "active_model": active_model,
+        }
 
     def save(self, data: dict[str, Any]) -> None:
         models = {}
@@ -57,7 +63,11 @@ class Registry:
             models[name] = {
                 key: value for key, value in record.items() if key not in {"name", "alias"}
             }
-        output = {"backend_defaults": data.get("backend_defaults", {}), "models": models}
+        output = {
+            "default_model": data.get("default_model"),
+            "backend_defaults": data.get("backend_defaults", {}),
+            "models": models,
+        }
         self.path.write_text(yaml.safe_dump(output, sort_keys=False), encoding="utf-8")
 
     def backend_defaults(self) -> dict[str, dict[str, Any]]:
@@ -66,9 +76,7 @@ class Registry:
     def _merged_record(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
         backend = record.get("backend")
         defaults = self.backend_defaults().get(backend, {})
-        return normalize_model_payload(
-            {**record, "name": name, "args": {**defaults.get("args", {}), **(record.get("args") or {})}}
-        )
+        return normalize_model_payload(merge_backend_defaults(defaults, {**record, "name": name}))
 
     def validate_unique(self, data: dict[str, Any], record: dict[str, Any], ignore_name: str | None = None) -> None:
         for name, existing in data["models"].items():
@@ -113,6 +121,15 @@ class Registry:
         with self.lock:
             self._save_state({"active_model": name})
 
+    def default(self) -> tuple[str | None, dict[str, Any] | None]:
+        data = self.load()
+        name = data.get("default_model")
+        if name is None:
+            return None, None
+        if not isinstance(name, str) or name not in data["models"]:
+            raise RegistryError(f"unknown default model '{name}'")
+        return name, self._merged_record(name, data["models"][name])
+
     def update_model(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             data = self.load()
@@ -127,6 +144,8 @@ class Registry:
             data = self.load()
             if data.get("active_model") == name:
                 raise RegistryError("cannot remove the active model")
+            if data.get("default_model") == name:
+                raise RegistryError("cannot remove the default model")
             try:
                 record = data["models"].pop(name)
             except KeyError as exc:
@@ -171,6 +190,7 @@ class Registry:
             payload["cached"] = payload["cache"]["complete"]
             models.append(payload)
         return {
+            "default_model": data.get("default_model"),
             "active_model": data.get("active_model"),
             "backend_defaults": self.backend_defaults(),
             "models": models,

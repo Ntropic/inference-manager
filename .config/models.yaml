@@ -1,11 +1,35 @@
+default_model: qwen3.8:27b-pruned
+
 backend_defaults:
   vllm:
+    vision_device: cpu
+    vllm_patches:
+      - qwen_mtp_shared_weights
+      - qwen_gdn_mtp_bounds
+      - nvfp4_a4q_sm120
+      - nvfp4_xqa_decode_sm120
+      - nvfp4_xqa_mtp_sm120
+      - qwen_gdn_prefill_sm120
+      - native_kv_offload_lifecycle
+      - native_kv_offload_ordered_copy
+      - native_kv_offload_hybrid_recovery
+      # vLLM #39617 fixes native CPU-block sizing; keep this blocking fallback
+      # available only if ordered async copies still reproduce a driver crash.
+      # - native_kv_offload_safe_copy
     args:
       max-num-seqs: 4
-      gpu-memory-utilization: 0.9
+      max-num-batched-tokens: 4096
+      gpu-memory-utilization: 0.92
       enable-chunked-prefill: true
       no-async-scheduling: true
-      kv-cache-dtype: fp8
+      kv-cache-dtype: nvfp4
+      kv-offloading-size: 16
+      kv-offloading-backend: native
+      kv-transfer-config:
+        kv_load_failure_policy: recompute
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 2
       reasoning-parser: qwen3
       quantization: modelopt
       language-model-only: true
@@ -20,16 +44,11 @@ models:
     load_target: unsloth/Qwen3.8-27B-NVFP4
     args:
       max-model-len: 128000
-      max-num-batched-tokens: 4096
-      gpu-memory-utilization: 0.92
       quantization: compressed-tensors
       tool-call-parser: qwen3_coder
       language-model-only: false
       linear-backend: cutlass
       enable-auto-tool-choice: true
-      speculative-config:
-        method: mtp
-        num_speculative_tokens: 2
     request_profile: &qwen38_request_profile
       parameters:
         temperature: 1.0
@@ -53,24 +72,14 @@ models:
   qwen3.8:27b-pruned:
     backend: vllm
     load_target: /models/pruned/unsloth-qwen3-8-27b-nvfp4__scripts-common-inherited-latin__symbols-all__langs-en__no-wordfreq
-    vision_device: cpu
-    vllm_patches:
-      - qwen_mtp_shared_weights
     args:
-      max-model-len: 192000
-      max-num-batched-tokens: 4096
-      gpu-memory-utilization: 0.92
+      max-model-len: 262144
       quantization: compressed-tensors
       enable-prefix-caching: true
       tool-call-parser: qwen3_coder
       language-model-only: false
       linear-backend: cutlass
       enable-auto-tool-choice: true
-      kv-offloading-size: 16
-      kv-offloading-backend: native
-      speculative-config:
-        method: mtp
-        num_speculative_tokens: 2
     request_profile: *qwen38_request_profile
     request_profiles:
       fim:

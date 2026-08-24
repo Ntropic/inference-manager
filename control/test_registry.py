@@ -2,9 +2,44 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import yaml
 
-from .registry import Registry
+from .registry import Registry, RegistryError
+
+
+def test_default_model_is_resolved_from_models_yaml(tmp_path) -> None:
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(
+        yaml.safe_dump(
+            {
+                "default_model": "example",
+                "backend_defaults": {"vllm": {"args": {"max-num-seqs": 4}}},
+                "models": {
+                    "example": {
+                        "backend": "vllm",
+                        "load_target": "org/example",
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    name, record = Registry(models_path, tmp_path / "cache").default()
+
+    assert name == "example"
+    assert record is not None
+    assert record["args"]["max-num-seqs"] == 4
+
+
+def test_unknown_default_model_fails_closed(tmp_path) -> None:
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text("default_model: missing\nmodels: {}\n", encoding="utf-8")
+
+    with pytest.raises(RegistryError, match="unknown default model"):
+        Registry(models_path, tmp_path / "cache").default()
 
 
 def test_active_model_is_stored_outside_models_yaml(tmp_path) -> None:
@@ -41,11 +76,15 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
     models_path.write_text(
         yaml.safe_dump(
             {
-                "backend_defaults": {"vllm": {"args": {
-                    "kv-cache-dtype": "fp8_e4m3", "max-num-seqs": 32,
-                    "max-num-batched-tokens": 8192, "gpu-memory-utilization": 0.8,
-                    "enable-prefix-caching": True, "enable-chunked-prefill": True,
-                }}},
+                "backend_defaults": {"vllm": {
+                    "vision_device": "cpu",
+                    "vllm_patches": ["qwen_mtp_shared_weights"],
+                    "args": {
+                        "kv-cache-dtype": "fp8_e4m3", "max-num-seqs": 32,
+                        "max-num-batched-tokens": 8192, "gpu-memory-utilization": 0.8,
+                        "enable-prefix-caching": True, "enable-chunked-prefill": True,
+                    },
+                }},
                 "models": {
                     "base": {
                         "backend": "vllm",
@@ -55,6 +94,8 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
                     "large": {
                         "backend": "vllm",
                         "load_target": "org/large",
+                        "vision_device": None,
+                        "vllm_patches": [],
                         "args": {"max-model-len": 32768, "max-num-seqs": 2, "enable-chunked-prefill": False},
                     },
                 },
@@ -73,9 +114,15 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
         "max-num-batched-tokens": 8192, "gpu-memory-utilization": 0.8,
         "enable-prefix-caching": True, "enable-chunked-prefill": True,
         "max-model-len": 32768,
+        "language-model-only": False, "enable-mm-embeds": True,
+        "limit-mm-per-prompt": {"image": 0, "video": 0},
     }
     assert large["args"]["max-num-seqs"] == 2
     assert large["args"]["enable-chunked-prefill"] is False
+    assert base["vision_device"] == "cpu"
+    assert base["vllm_patches"] == ["qwen_mtp_shared_weights"]
+    assert large["vision_device"] is None
+    assert large["vllm_patches"] == []
 
 
 def test_model_max_len_keeps_inherited_and_model_gpu_budgets(tmp_path) -> None:
@@ -171,6 +218,26 @@ def test_response_payload_adds_served_names_from_model_name(tmp_path) -> None:
 
     assert payload["models"][0]["name"] == "example"
     assert payload["models"][0]["served_names"] == ["example"]
+
+
+def test_response_payload_recognizes_absolute_local_model(tmp_path) -> None:
+    model_path = tmp_path / "pruned"
+    model_path.mkdir()
+    (model_path / "weights.bin").write_bytes(b"weights")
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(
+        yaml.safe_dump({"models": {"pruned": {
+            "backend": "vllm", "load_target": str(model_path),
+        }}}),
+        encoding="utf-8",
+    )
+
+    record = Registry(models_path, tmp_path / "hf-cache").response_payload()["models"][0]
+
+    assert record["cache"]["exists"] is True
+    assert record["cache"]["complete"] is True
+    assert record["cache"]["path"] == str(model_path)
+    assert record["cache"]["bytes"] == len(b"weights")
 
 
 def test_resolve_request_profile_maps_virtual_name(tmp_path) -> None:

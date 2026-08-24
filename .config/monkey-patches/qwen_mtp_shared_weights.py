@@ -1,10 +1,11 @@
+# PR: https://github.com/vllm-project/vllm/pull/44644; deviation: v0.27.1 single-pipeline-stage runtime adaptation using temporary module-global constructor swaps.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from functools import wraps
 
 
-def qwen_mtp_shared_weights() -> None:
+def apply() -> None:
     import vllm.model_executor.models.qwen3_5_mtp as module
 
     cls = module.Qwen3_5MTP
@@ -21,7 +22,10 @@ def qwen_mtp_shared_weights() -> None:
     @wraps(original_init)
     def init(self, *args, **kwargs):
         config = kwargs["vllm_config"].model_config.hf_text_config
-        shared = not getattr(config, "mtp_use_dedicated_embeddings", True) and module.get_pp_group().world_size == 1
+        shared = (
+            not getattr(config, "mtp_use_dedicated_embeddings", True)
+            and module.get_pp_group().world_size == 1
+        )
         if shared:
             # ponytail: module-global swap assumes single-threaded model init; add a lock for concurrent loads.
             module.VocabParallelEmbedding = module.ParallelLMHead = missing_layer
@@ -34,14 +38,13 @@ def qwen_mtp_shared_weights() -> None:
 
     def load_weights(self, weights: Iterable):
         if getattr(self.model, "_control_shared_weights", False):
-            weights = ((name, weight) for name, weight in weights if "embed_tokens" not in name and "lm_head" not in name)
+            weights = (
+                (name, weight)
+                for name, weight in weights
+                if "embed_tokens" not in name and "lm_head" not in name
+            )
         return original_load_weights(self, weights)
 
     cls.__init__ = init
     cls.load_weights = load_weights
     cls._control_shared_weights = True
-
-
-PATCHES: dict[str, Callable[[], None]] = {
-    "qwen_mtp_shared_weights": qwen_mtp_shared_weights,
-}

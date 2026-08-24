@@ -1,0 +1,100 @@
+{
+  "module_name": "nvfp4_native_attention_sm120",
+  "sources": [
+    "nvfp4_native_attention_sm120.cu"
+  ],
+  "selectable": true,
+  "native_fp4_mma": true,
+  "hot_kernels": {
+    "prefill": "detail14prefill_kernel",
+    "decode": "detail13decode_kernel"
+  },
+  "native_exports": [
+    "prefill",
+    "decode",
+    "get_launch_counters",
+    "reset_launch_counters"
+  ],
+  "abi": {
+    "prefill": [
+      "q",
+      "k_data",
+      "v_data",
+      "k_sf",
+      "v_sf",
+      "q_indptr",
+      "kv_indptr",
+      "kv_indices",
+      "kv_last_page_len",
+      "out",
+      "lse",
+      "sm_scale",
+      "k_scale",
+      "v_scale"
+    ],
+    "decode": [
+      "q",
+      "k_data",
+      "v_data",
+      "k_sf",
+      "v_sf",
+      "kv_indptr",
+      "kv_indices",
+      "kv_last_page_len",
+      "split_counts",
+      "partial_out",
+      "partial_lse",
+      "out",
+      "lse",
+      "sm_scale",
+      "k_scale",
+      "v_scale"
+    ],
+    "get_launch_counters": "int64[2]",
+    "reset_launch_counters": "void"
+  },
+  "reference_exports": [
+    "reference_prefill",
+    "reference_decode"
+  ],
+  "counter_order": [
+    "native_prefill",
+    "native_decode"
+  ],
+  "specialization": {
+    "compute_capability": [
+      "12.0"
+    ],
+    "q_dtype": "bfloat16",
+    "o_dtype": "bfloat16",
+    "lse_dtype": "float32",
+    "kv_data_dtype": "uint8_packed_e2m1",
+    "kv_scale_dtype": "float8_e4m3fn",
+    "head_dim": 256,
+    "num_q_heads": 24,
+    "num_kv_heads": 4,
+    "gqa_ratio": 6,
+    "page_size": 32,
+    "decode_splits": 64,
+    "layout": "HND",
+    "mask": "causal"
+  },
+  "cache_scale_layout": {
+    "k": "linear_token_by_dim16",
+    "v": "trtllm_xqa_b2_four_token_swizzle",
+    "global_scales_required": true
+  },
+  "decode_scratch": {
+    "owner": "caller",
+    "dtype": "float32",
+    "splits": 64,
+    "partial_out": "[batch,24,64,256]",
+    "partial_lse": "[batch,24,64]"
+  },
+  "limitations": [
+    "This is only the BF16 Q/O, D256, H24/KV4, GQA6, page32, HND, causal SM120 specialization.",
+    "Prefill packs eight query tokens per KV head and folds each paged V scale into register-quantized softmax operands for native PV MMA.",
+    "Decode uses an occupancy-targeted 1-to-64-way split plan with fixed-capacity scratch owned and reused by the caller.",
+    "Native numerical accuracy and throughput still require on-device comparison against the reference exports before configuration promotion."
+  ]
+}

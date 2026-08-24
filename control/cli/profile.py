@@ -16,8 +16,12 @@ from typing import Any
 import requests
 import yaml
 
+from control.config import find_config_dir
+from control.schemas import merge_backend_defaults
+
 
 ROOT = Path(__file__).resolve().parents[2]
+CONFIG_DIR = find_config_dir()
 LABEL_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:\\.|[^"])*)"')
 RESULT_FIELDS = [
     "case",
@@ -163,7 +167,7 @@ def hf_cache_root() -> Path:
 
 
 def configured_model_record(model: str) -> dict[str, Any]:
-    models_path = ROOT / "models.yaml"
+    models_path = CONFIG_DIR / "models.yaml"
     if not models_path.exists():
         return {}
     data = yaml.safe_load(models_path.read_text(encoding="utf-8")) or {}
@@ -173,8 +177,7 @@ def configured_model_record(model: str) -> dict[str, Any]:
     record = dict(model_record) if isinstance(model_record, dict) else {}
     backend = record.get("backend")
     defaults = backend_defaults.get(backend, {}) if isinstance(backend_defaults, dict) else {}
-    record["args"] = {**(defaults.get("args") or {}), **(record.get("args") or {})}
-    return record if isinstance(record, dict) else {}
+    return merge_backend_defaults(defaults, record)
 
 
 def config_paths_for_record(record: dict[str, Any]) -> list[Path]:

@@ -5,6 +5,7 @@ import json
 import math
 import runpy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -14,15 +15,169 @@ CONTROL = runpy.run_path(str(Path(__file__).resolve().parent.parent / "vllm-cont
 
 
 def test_completion_lists_local_model_names(tmp_path, monkeypatch, capsys) -> None:
-    (tmp_path / "models.yaml").write_text("models:\n  model:a: {}\n  model:b: {}\n", encoding="utf-8")
-    monkeypatch.setitem(CONTROL["print_model_names"].__globals__, "ROOT", tmp_path)
+    config_dir = tmp_path / ".config"
+    config_dir.mkdir()
+    (config_dir / "models.yaml").write_text("models:\n  model:a: {}\n  model:b: {}\n", encoding="utf-8")
+    monkeypatch.setitem(CONTROL["print_model_names"].__globals__, "CONFIG_DIR", config_dir)
 
     assert CONTROL["main"](["__complete-models"]) == 0
     assert capsys.readouterr().out == "model:a\nmodel:b\n"
 
 
+def test_ls_distinguishes_selected_from_loaded(capsys, monkeypatch) -> None:
+    monkeypatch.setitem(
+        CONTROL["cmd_ls"].__globals__,
+        "request",
+        lambda *_: {
+            "selected_model": "pruned",
+            "loaded_model": None,
+            "models": [{
+                "name": "pruned", "backend": "vllm",
+                "args": {"max-model-len": 262144},
+                "cache": {"exists": True, "complete": True, "bytes": 1024},
+            }],
+        },
+    )
+
+    assert CONTROL["cmd_ls"](argparse.Namespace()) == 0
+    output = capsys.readouterr().out
+    assert "SELECTED  LOADED" in output
+    assert "yes               pruned" in output
+
+
+def test_monitor_line_is_compact() -> None:
+    line = (
+        "INFO 08-21 12:21:31 [loggers.py:310] Engine 000: "
+        "Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 93.0 tokens/s, "
+        "Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 27.7%, "
+        "Prefix cache hit rate: 0.0%"
+    )
+    assert CONTROL["format_monitor_line"](line) == (
+        "12:21:31 │           0.0 │             93.0 │      1 │ "
+        "     0 │  27.7 │      0.0"
+    )
+
+
+def test_kernel_events_compact_repeated_numeric_variants() -> None:
+    events = [
+        (1.0, "NVRM: GPU0 rpc failed for sequence 3951 @ file.c:273"),
+        (1.1, "NVRM: GPU0 rpc failed for sequence 3952 @ file.c:273"),
+        (1.2, "NVRM: GPU0 rpc failed for sequence 3953 @ file.c:844"),
+    ]
+
+    lines = CONTROL["compact_kernel_events"](events)
+
+    assert len(lines) == 1
+    assert "x3" in lines[0]
+    assert "sequence {3951..3953}" in lines[0]
+    assert "file.c:{273,844}" in lines[0]
+
+
+def test_crash_journal_reader_keeps_bounded_window_and_detects_failure() -> None:
+    from collections import deque
+    from threading import Event
+
+    stream = [
+        json.dumps({"__REALTIME_TIMESTAMP": str(timestamp), "MESSAGE": message}) + "\n"
+        for timestamp, message in [
+            (1_000_000, "old"),
+            (7_000_000, "still running"),
+            (8_000_000, "EngineCore encountered a fatal error"),
+        ]
+    ]
+    events = deque(maxlen=50_000)
+    failure, crash_time = Event(), []
+
+    CONTROL["_read_crash_journal"](stream, events, failure, crash_time, 5)
+
+    assert list(events) == [(7.0, "still running"), (8.0, "EngineCore encountered a fatal error")]
+    assert failure.is_set()
+    assert crash_time == [8.0]
+
+
+def test_privileged_kernel_window_retries_root_authentication_and_filters_noise(monkeypatch) -> None:
+    calls = []
+    output = "\n".join([
+        json.dumps({"__REALTIME_TIMESTAMP": "7000000", "MESSAGE": "unrelated kernel line"}),
+        json.dumps({"__REALTIME_TIMESTAMP": "8000000", "MESSAGE": "NVRM: GPU0 Xid 79"}),
+    ])
+
+    def fake_run(command, **_):
+        calls.append(command)
+        return SimpleNamespace(returncode=0 if len(calls) == 2 else 127, stdout=output)
+
+    monkeypatch.setattr(CONTROL["os"], "geteuid", lambda: 1000)
+    monkeypatch.setattr(CONTROL["subprocess"], "run", fake_run)
+
+    assert CONTROL["_privileged_kernel_window"](5, 10) == [(8.0, "NVRM: GPU0 Xid 79")]
+    assert len(calls) == 2
+    assert calls[0][0:4] == ["su", "--shell", "/bin/sh", "--command"]
+    assert calls[0][-1] == "root"
+    assert "/usr/bin/journalctl -k" in calls[0][4]
+    assert "--since" in calls[0][4] and "--until" in calls[0][4]
+
+
+def test_crash_watch_keeps_service_log_when_authentication_fails(tmp_path, monkeypatch) -> None:
+    class Process:
+        stdout = [json.dumps({
+            "__REALTIME_TIMESTAMP": "8000000",
+            "MESSAGE": "EngineCore encountered a fatal error",
+        }) + "\n"]
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    class Thread:
+        def __init__(self, target, args, **_):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+        def join(self, **_):
+            pass
+
+    output = tmp_path / "crash.log"
+    monkeypatch.setattr(CONTROL["subprocess"], "Popen", lambda *_args, **_kwargs: Process())
+    monkeypatch.setattr(CONTROL["threading"], "Thread", Thread)
+    monkeypatch.setitem(
+        CONTROL["cmd_crash_watch"].__globals__,
+        "_privileged_kernel_window",
+        lambda *_: (_ for _ in ()).throw(SystemExit("authentication failed")),
+    )
+
+    with pytest.raises(SystemExit, match="authentication failed"):
+        CONTROL["cmd_crash_watch"](argparse.Namespace(
+            before=5, after=0, output=output,
+        ))
+
+    saved = output.read_text(encoding="utf-8")
+    assert "EngineCore encountered a fatal error" in saved
+    assert "[kernel]\nauthentication failed" in saved
+
+
 def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> None:
     requests = []
+    watcher_commands = []
+
+    class Watcher:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self):
+            self.returncode = 0
+            return 0
+
+        def terminate(self):
+            self.returncode = -15
 
     def fake_request(method, path, payload=None):
         requests.append((method, path, payload))
@@ -30,11 +185,24 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
             return {"id": "job1", "status": "complete"}
         return {"id": "job1", "status": "starting"}
 
+    def fake_watcher(command):
+        assert requests[-1] == ("GET", "/control/jobs/job1", None)
+        watcher_commands.append(command)
+        return Watcher()
+
     monkeypatch.setitem(CONTROL["cmd_load"].__globals__, "request", fake_request)
-    monkeypatch.setitem(CONTROL["cmd_load"].__globals__, "ensure_runtime_service", lambda: None)
+    monkeypatch.setattr(
+        CONTROL["subprocess"],
+        "Popen",
+        fake_watcher,
+    )
+    monkeypatch.setattr(CONTROL["time"], "sleep", lambda _: None)
     assert CONTROL["main"](
         [
             "load", "qwen3.6:35b", "--no-stream", "--interval", "1",
+            "--sanitize-cuda",
+            "--sanitize-kernel", "triton_red_fused",
+            "--sanitize-kernel", "cutlass",
             "--max-model-len", "32768", "--max-num-seqs", "1", "--enforce-eager",
             "--attention-backend", "TRITON_ATTN", "--moe-backend", "marlin",
             "--kv-cache-dtype", "turboquant_k8v4", "--kv-cache-layout", "HND",
@@ -48,6 +216,8 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
             "/control/models/load-async",
             {
                 "name": "qwen3.6:35b",
+                "sanitize_cuda": True,
+                "sanitize_kernels": ["triton_red_fused", "cutlass"],
                 "extra_args": {
                     "max-model-len": "32768", "max-num-seqs": "1", "enforce-eager": True,
                     "attention-backend": "TRITON_ATTN", "moe-backend": "marlin",
@@ -60,6 +230,22 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
         ("GET", "/control/jobs/job1", None),
     ]
     assert '"status": "complete"' in capsys.readouterr().out
+    assert watcher_commands == [[
+        CONTROL["sys"].executable,
+        str(CONTROL["ROOT"] / "vllm-control"),
+        "crash-watch",
+    ]]
+
+
+def test_sanitize_kernel_requires_sanitize_cuda(monkeypatch) -> None:
+    monkeypatch.setitem(
+        CONTROL["cmd_load"].__globals__,
+        "request",
+        lambda *_args, **_kwargs: pytest.fail("request should not be sent"),
+    )
+
+    with pytest.raises(SystemExit, match="--sanitize-kernel requires --sanitize-cuda"):
+        CONTROL["main"](["load", "qwen3.6:35b", "--sanitize-kernel", "triton_red"])
 
 
 def test_unload_command_calls_control_route(capsys) -> None:
@@ -98,8 +284,10 @@ def test_load_failure_message_includes_backend_error(monkeypatch) -> None:
 
 
 def test_benchmark_config_loads_merged_models(tmp_path, monkeypatch) -> None:
-    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "ROOT", tmp_path)
-    (tmp_path / "models.yaml").write_text(
+    config_dir = tmp_path / ".config"
+    config_dir.mkdir()
+    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "CONFIG_DIR", config_dir)
+    (config_dir / "models.yaml").write_text(
         yaml.safe_dump(
             {
                 "backend_defaults": {"vllm": {"args": {"kv-cache-dtype": "fp8_e4m3", "max-num-seqs": 8}}},
@@ -133,7 +321,7 @@ def test_benchmark_tokenizer_uses_pruned_load_target(tmp_path, monkeypatch) -> N
 
 
 def test_benchmark_missing_config_fails_cleanly(tmp_path, monkeypatch) -> None:
-    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "ROOT", tmp_path)
+    monkeypatch.setitem(CONTROL["load_benchmark_record"].__globals__, "CONFIG_DIR", tmp_path)
 
     with pytest.raises(SystemExit, match="config file not found"):
         CONTROL["load_benchmark_record"]("a")
@@ -476,16 +664,20 @@ def test_lm_eval_skips_gated_dataset_task(tmp_path, monkeypatch) -> None:
 
 def test_model_family_detected_from_cached_config(tmp_path, monkeypatch) -> None:
     snapshot = tmp_path / "hf-cache" / "models--org--model" / "snapshots" / "abc"
-    family_dir = tmp_path / "model-families"
+    benchmark_config_dir = tmp_path / ".config" / "benchmarks"
     snapshot.mkdir(parents=True)
-    family_dir.mkdir()
+    benchmark_config_dir.mkdir(parents=True)
     (snapshot / "config.json").write_text(
         '{"model_type":"qwen3_5","architectures":["Qwen3_5ForConditionalGeneration"]}',
         encoding="utf-8",
     )
-    (family_dir / "qwen3_5.yaml").write_text("benchmark:\n  apply_chat_template: true\n", encoding="utf-8")
+    (benchmark_config_dir / "qwen3_5.yaml").write_text("benchmark:\n  apply_chat_template: true\n", encoding="utf-8")
     monkeypatch.setitem(CONTROL["load_model_family"].__globals__, "ROOT", tmp_path)
-    monkeypatch.setitem(CONTROL["load_model_family"].__globals__, "MODEL_FAMILIES_DIR", family_dir)
+    monkeypatch.setitem(
+        CONTROL["load_model_family"].__globals__,
+        "BENCHMARK_CONFIG_DIR",
+        benchmark_config_dir,
+    )
 
     family_id, family = CONTROL["load_model_family"]({"cache_paths": ["models--org--model"]})
 

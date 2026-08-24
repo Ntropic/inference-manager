@@ -15,10 +15,23 @@ from huggingface_hub import HfApi
 
 from .backend import BackendError, BackendManager, launch_identity, parse_env
 from .cache import cache_summary, resolve_cache_path, snapshot_cache_path
+from .config import find_config_dir
 from .downloader import DownloadError, Downloader
 from .proxy import ProxyHandler
 from .registry import Registry, RegistryError
 from .schemas import normalize_args, normalize_model_payload, served_names
+
+
+CUDA_DEBUG_ENV = {
+    "VLLM_LOGGING_LEVEL": "DEBUG",
+    "TORCH_SHOW_CPP_STACKTRACES": "1",
+    "CUDA_LAUNCH_BLOCKING": "1",
+}
+CUDA_SANITIZER_ENV = {
+    "VLLM_LOGGING_LEVEL": "DEBUG",
+    "TORCH_SHOW_CPP_STACKTRACES": "1",
+    "VLLM_CONTROL_COMPUTE_SANITIZER": "1",
+}
 
 
 class HttpError(RuntimeError):
@@ -49,19 +62,57 @@ def apply_load_overrides(record: dict[str, Any], payload: dict[str, Any]) -> dic
     if payload.get("extra_args") is not None:
         extra_args = normalize_args(payload["extra_args"], record["backend"], "extra_args")
         record["args"] = {**(record.get("args") or {}), **extra_args}
+    if payload.get("debug_cuda"):
+        if record["backend"] != "vllm":
+            raise ValueError("CUDA debugging requires the vllm backend")
+        record["launch_env"] = {**(record.get("launch_env") or {}), **CUDA_DEBUG_ENV}
+        record["args"] = {
+            **(record.get("args") or {}),
+            "enable-logging-iteration-details": True,
+        }
+    sanitize_kernels = payload.get("sanitize_kernels")
+    if sanitize_kernels is not None and not payload.get("sanitize_cuda"):
+        raise ValueError("sanitize_kernels require sanitize_cuda")
+    if payload.get("sanitize_cuda"):
+        if record["backend"] != "vllm":
+            raise ValueError("CUDA sanitizing requires the vllm backend")
+        if sanitize_kernels is not None and (
+            not isinstance(sanitize_kernels, list)
+            or not sanitize_kernels
+            or any(
+                not isinstance(name, str)
+                or not name.strip()
+                or "," in name
+                or "\0" in name
+                for name in sanitize_kernels
+            )
+        ):
+            raise ValueError("sanitize_kernels must be a non-empty list of kernel-name substrings")
+        record["launch_env"] = {
+            **(record.get("launch_env") or {}),
+            **CUDA_SANITIZER_ENV,
+        }
+        if sanitize_kernels:
+            record["launch_env"]["VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS"] = json.dumps(
+                [name.strip() for name in sanitize_kernels]
+            )
+        record["args"] = {
+            **(record.get("args") or {}),
+            "enable-logging-iteration-details": True,
+        }
     return record
 
 
 class ControlService:
     def __init__(self) -> None:
         root = Path(os.environ.get("CONTROL_ROOT", Path(__file__).resolve().parent.parent))
+        config_dir = find_config_dir()
         env_path = root / ".env"
-        runtime_env_path = root / ".env.vllm-runtime"
-        registry_path = root / "models.yaml"
+        registry_path = config_dir / "models.yaml"
         state_path = root / "run" / "control-state.json"
         self.root = root
+        self.config_dir = config_dir
         self.env_path = env_path
-        self.runtime_env_path = runtime_env_path
         self.registry_path = registry_path
 
         env = parse_env(env_path)
@@ -70,8 +121,6 @@ class ControlService:
         self.registry = Registry(registry_path, self.cache_root, state_path)
         self.backend = BackendManager(
             root,
-            env_path,
-            runtime_env_path,
             os.environ.get("BACKEND_BASE_URL", f"http://127.0.0.1:{env.get('VLLM_BACKEND_PORT', '8001')}"),
         )
         self.downloader = Downloader(root, self.cache_root, resolve_huggingface_token(env))
@@ -81,20 +130,58 @@ class ControlService:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.startup_removed: list[str] = []
 
+    def start(self) -> None:
+        name, _record = self.registry.default()
+        if name is None:
+            self.backend.unload()
+            return
+        self.registry.set_active(name)
+        job = self.start_load_model({"name": name})
+        print(json.dumps({"event": "default_model_load", "model": name, "job_id": job["id"]}), flush=True)
+
+    def close(self) -> None:
+        self.backend.close()
+
     def backend_url(self) -> str:
         return self.backend.backend_url()
 
+    def _loaded_model(self, selected_name: str | None, record: dict | None) -> str | None:
+        if not selected_name or not record:
+            return None
+        launch = self.backend.launch_status()
+        if launch.get("state") != "running" or launch.get("load_target") != record["load_target"]:
+            return None
+        try:
+            names = set(self.backend.model_names())
+        except (requests.RequestException, ValueError):
+            return None
+        return selected_name if names.intersection(served_names(record)) else None
+
     def list_models(self) -> dict[str, Any]:
         payload = self.registry.response_payload()
+        selected_name = payload.get("active_model")
+        selected_record = next(
+            (record for record in payload["models"] if record["name"] == selected_name),
+            None,
+        )
+        loaded_name = self._loaded_model(selected_name, selected_record)
+        payload.update(
+            selected_model=selected_name,
+            loaded_model=loaded_name,
+            active_model=loaded_name,
+        )
         if self.startup_removed:
             payload["startup_removed"] = self.startup_removed
         return payload
 
     def current_model(self) -> dict[str, Any]:
-        active_name, active_record = self.registry.current()
+        selected_name, selected_record = self.registry.current()
+        loaded_name = self._loaded_model(selected_name, selected_record)
         return {
-            "active_model": active_name,
-            "record": dict(active_record, served_names=served_names(active_record)) if active_record else None,
+            "selected_model": selected_name,
+            "loaded_model": loaded_name,
+            "active_model": loaded_name,
+            "record": dict(selected_record, served_names=served_names(selected_record)) if selected_record else None,
             "backend_status": self.backend.status(),
             "backend_launch_status": self.backend.launch_status(),
             "backend_url": self.backend.backend_url(),
@@ -103,8 +190,7 @@ class ControlService:
     def unload_model(self) -> dict[str, Any]:
         with self.mutation_lock:
             previous_launch_status = self.backend.launch_status()
-            self.backend.write_unload_runtime()
-            self.backend.restart()
+            self.backend.unload()
             self.registry.set_active(None)
         return {
             "active_model": None,
@@ -193,30 +279,24 @@ class ControlService:
             if missing:
                 raise HttpError(HTTPStatus.CONFLICT, f"model '{name}' is missing cache content")
             previous_launch_status = self.backend.launch_status()
-            try:
-                previous_runtime = self.backend.write_runtime(record)
-                next_runtime = parse_env(self.runtime_env_path)
-            except ValueError as exc:
-                raise HttpError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
-            runtime_changed = previous_runtime != next_runtime
             previous_active, _ = self.registry.current()
             try:
-                self.backend.restart()
+                launch_id = self.backend.launch(record)
                 self.backend.wait_ready(
                     served_names(record),
-                    previous_launch_status=previous_launch_status if runtime_changed else None,
+                    previous_launch_status=previous_launch_status,
                     expected_load_target=record["load_target"],
-                    expected_launch_id=next_runtime.get("MODEL_LAUNCH_ID"),
+                    expected_launch_id=launch_id,
                 )
             except BackendError as exc:
-                self.backend.restore_runtime(previous_runtime)
                 if previous_active:
                     try:
                         previous_record = self.registry.get_model(previous_active)
-                        self.backend.write_runtime(previous_record)
-                        self.backend.restart()
+                        self.backend.launch(previous_record)
                     except Exception:
                         pass
+                else:
+                    self.backend.unload()
                 logs = self.backend.logs()
                 detail = str(exc)
                 if logs:
@@ -353,20 +433,14 @@ class ControlService:
                 self._update_job(
                     job_id,
                     status="starting",
-                    message="writing runtime config",
+                    message="launching backend",
                     cache=cache_summary(self.cache_root, record),
                     pre_load=self.jobs[job_id].get("pre_load"),
                 )
-                try:
-                    previous_launch_status = self.backend.launch_status()
-                    previous_runtime = self.backend.write_runtime(record)
-                    next_runtime = parse_env(self.runtime_env_path)
-                except ValueError as exc:
-                    raise BackendError(str(exc)) from exc
-                runtime_changed = previous_runtime != next_runtime
-                expected_launch_id = next_runtime.get("MODEL_LAUNCH_ID")
+                previous_launch_status = self.backend.launch_status()
+                expected_launch_id = self.backend.launch(record)
                 previous_identity = launch_identity(previous_launch_status)
-                backend_replaced = not runtime_changed or previous_identity is None
+                backend_replaced = previous_identity is None
                 self._update_job(job_id, status="loading", message="waiting for backend readiness")
                 deadline = time.time() + 3600
                 expected = served_names(record)
@@ -401,9 +475,7 @@ class ControlService:
                         error_excerpt = launch_status.get("error_excerpt") or launch_status.get(
                             "previous_error_excerpt"
                         )
-                        updated_at = launch_status.get("updated_at")
-                        error_is_stale = isinstance(updated_at, (int, float)) and time.time() - updated_at > 10
-                        if stage == "backend emitted an error" and (error_excerpt or error_is_stale):
+                        if stage == "backend emitted an error" and error_excerpt:
                             self._update_job(job_id, backend_launch_status=launch_status, cache=cache)
                             raise BackendError(self._format_backend_failure(stage, launch_status))
                         restart_count = int(launch_status.get("restart_count", 0) or 0)
@@ -450,6 +522,7 @@ class ControlService:
                         backend_launch_status=launch_status,
                     )
                     time.sleep(2)
+                self.backend.unload()
                 raise BackendError(last_message)
         except Exception as exc:  # noqa: BLE001
             updates: dict[str, Any] = {"status": "failed", "message": str(exc)}
@@ -489,7 +562,8 @@ class ControlService:
             total = gpu.get("total_gib")
             if used is not None and total is not None:
                 lines.append(f"GPU memory: {used:.2f} GiB used / {total:.2f} GiB total")
-        lines.append("Try a lower --vram-budget, --vram-budget-gb, or a smaller context/profile.")
+        if any(term in summary.lower() for term in ("memory", "kv cache", "allocation")):
+            lines.append("Try a lower --vram-budget, --vram-budget-gb, or a smaller context/profile.")
         return "\n".join(lines)
 
     def _run_pull_job(self, job_id: str, name: str) -> None:
@@ -556,6 +630,7 @@ def main() -> int:
     port = int(os.environ.get("CONTROL_PORT", service.env.get("CONTROL_PORT", "8000")))
     server = ThreadingHTTPServer((host, port), ProxyHandler)
     server.service = service  # type: ignore[attr-defined]
+    service.start()
     print(json.dumps({"host": host, "port": port, "backend_url": service.backend_url()}))
     try:
         server.serve_forever()
@@ -563,6 +638,7 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        service.close()
     return 0
 
 

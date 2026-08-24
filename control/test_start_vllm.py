@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import sys
 import time
+
+import pytest
 
 from .start_vllm import (
     backend_kind,
@@ -11,13 +14,13 @@ from .start_vllm import (
     child_env_for_vllm,
     cleanup_stale_offload_files,
     cleanup_stale_vllm_processes,
-    config_signature,
     error_excerpt_from_lines,
     fatal_error_from_log,
     merge_status,
     parse_memory_line,
     resolve_load_target,
     stage_from_log,
+    wrap_compute_sanitizer,
 )
 
 
@@ -51,7 +54,6 @@ def test_parse_memory_profile_line() -> None:
 
 def test_child_env_strips_supervisor_vllm_names(monkeypatch) -> None:
     monkeypatch.setenv("VLLM_STATUS_FILE", "/tmp/status.json")
-    monkeypatch.setenv("VLLM_RUNTIME_ENV_FILE", "/tmp/runtime.env")
     monkeypatch.setenv("VLLM_SRC_DIR", "/src")
     monkeypatch.setenv("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
     monkeypatch.setenv("VLLM_USE_V1", "1")
@@ -59,14 +61,52 @@ def test_child_env_strips_supervisor_vllm_names(monkeypatch) -> None:
     env = child_env_for_vllm()
 
     assert "VLLM_STATUS_FILE" not in env
-    assert "VLLM_RUNTIME_ENV_FILE" not in env
     assert "VLLM_SRC_DIR" not in env
     assert "VLLM_ATTENTION_BACKEND" not in env
     assert env["VLLM_USE_V1"] == "1"
 
 
-def test_launch_id_changes_config_signature() -> None:
-    assert config_signature(runtime_config(launch_id="old")) != config_signature(runtime_config(launch_id="new"))
+def test_compute_sanitizer_log_is_bounded_and_replaced(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("control.start_vllm.ROOT", tmp_path)
+    monkeypatch.setattr("control.start_vllm.COMPUTE_SANITIZER", Path("/bin/true"))
+    log = tmp_path / "run" / "compute-sanitizer.log"
+    log.parent.mkdir()
+    log.write_text("old", encoding="utf-8")
+    env = {
+        "VLLM_CONTROL_COMPUTE_SANITIZER": "1",
+        "VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS": json.dumps(["triton_red_fused", "cutlass"]),
+    }
+
+    command = wrap_compute_sanitizer(["python", "-m", "control.vllm_entrypoint"], env)
+
+    assert not log.exists()
+    assert "VLLM_CONTROL_COMPUTE_SANITIZER" not in env
+    assert "VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS" not in env
+    assert command[:3] == ["/bin/true", "--tool", "memcheck"]
+    assert "--padding" not in command
+    assert command[command.index("--print-limit") + 1] == "100"
+    assert command[command.index("--log-file") + 1] == str(log)
+    assert [
+        command[index + 1]
+        for index, item in enumerate(command)
+        if item == "--kernel-name"
+    ] == ["kernel_substring=triton_red_fused", "kernel_substring=cutlass"]
+
+
+def test_invalid_compute_sanitizer_filter_keeps_previous_log(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("control.start_vllm.ROOT", tmp_path)
+    monkeypatch.setattr("control.start_vllm.COMPUTE_SANITIZER", Path("/bin/true"))
+    log = tmp_path / "run" / "compute-sanitizer.log"
+    log.parent.mkdir()
+    log.write_text("previous evidence", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="must be a JSON list"):
+        wrap_compute_sanitizer(["python"], {
+            "VLLM_CONTROL_COMPUTE_SANITIZER": "1",
+            "VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS": "not-json",
+        })
+
+    assert log.read_text(encoding="utf-8") == "previous evidence"
 
 
 def test_parse_cuda_graph_line() -> None:
@@ -197,6 +237,13 @@ def test_stage_ignores_warning_tracebacks_from_compile_cache_fallback() -> None:
     assert stage_from_log("WARNING 06-18 13:30:44 [decorators.py:321] Original traceback:") is None
 
 
+def test_stage_ignores_transformers_docstring_validation_error() -> None:
+    assert stage_from_log(
+        "[ERROR] `max_frames` is part of Qwen3VLVideoProcessorInitKwargs, "
+        "but not documented. Make sure to add it to the docstring"
+    ) is None
+
+
 def test_stage_reports_real_backend_errors() -> None:
     assert stage_from_log("ERROR 06-18 13:30:44 [core.py:1202] RuntimeError: bad") == (
         "backend emitted an error"
@@ -303,17 +350,6 @@ def test_pruned_container_path_maps_to_host_path(monkeypatch) -> None:
 
     assert resolve_load_target("/models/pruned/example") == "/models/pruned/example"
     assert resolve_load_target("org/model") == "org/model"
-
-
-def test_runtime_config_unloaded_does_not_fall_back_to_default_model(tmp_path, monkeypatch) -> None:
-    runtime_file = tmp_path / ".env.vllm-runtime"
-    runtime_file.write_text("MODEL_UNLOADED=true\nMODEL_LOAD_TARGET=\n", encoding="utf-8")
-    monkeypatch.setenv("VLLM_MODEL", "org/default")
-
-    config = __import__("control.start_vllm", fromlist=["runtime_config"]).runtime_config(runtime_file)
-
-    assert config["unloaded"] == "true"
-    assert config["load_target"] == ""
 
 
 def test_build_args_includes_profiled_backends_and_mtp() -> None:

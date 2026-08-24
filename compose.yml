@@ -15,12 +15,12 @@ services:
       BACKEND_BASE_URL: "http://127.0.0.1:8001"
       CONTROL_STATUS_FILE: /workspace/run/backend-status.json
       HF_HUB_CACHE: /workspace/hf-cache
+      VLLM_CONTROL_CONFIG_DIR: /workspace/.config
     network_mode: host
     volumes:
       - "./control:/app/control:ro"
       - "./.env:/workspace/.env:ro"
-      - "./.env.vllm-runtime:/workspace/.env.vllm-runtime"
-      - "./models.yaml:/workspace/models.yaml"
+      - "${VLLM_CONTROL_CONFIG_DIR:-./.config}:/workspace/.config"
       - "./run:/workspace/run"
       - "${HF_CACHE_DIR:-/models/models}:/workspace/hf-cache"
       - "/models:/models:ro"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as futures
+from collections import deque
 import importlib
 import importlib.util
 import json
@@ -15,28 +16,34 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import requests
 import yaml
 
+from control.config import find_config_dir
+
 
 ROOT = Path(__file__).resolve().parent
+CONFIG_DIR = find_config_dir()
+RUNTIME_VENV = ROOT / ".venv-pr45005"
 BENCHMARK_ROOT = Path(os.environ.get("VLLM_BENCHMARK_ROOT", "/models/benchmarks"))
 BENCHMARK_FILES_DIR = BENCHMARK_ROOT / "benchmark-files"
 BENCHMARK_OUTPUT_DIR = BENCHMARK_ROOT / "benchmark-results"
-MODEL_FAMILIES_DIR = ROOT / "model-families"
-BENCHMARK_VENV = BENCHMARK_FILES_DIR / "venv-benchmark"
+BENCHMARK_CONFIG_DIR = CONFIG_DIR / "benchmarks"
+BENCHMARK_VENV = RUNTIME_VENV
 BENCHMARK_VENV_ENV = "VLLM_CONTROL_BENCHMARK_VENV"
 EVAL_OUTPUT_DIR = BENCHMARK_FILES_DIR / "eval-results"
 EVAL_TOOLS = {
     "livecodebench": {
-        "venv": BENCHMARK_FILES_DIR / "venv-livecodebench",
+        "venv": RUNTIME_VENV,
         "packages": ["git+https://github.com/LiveCodeBench/LiveCodeBench.git"],
     },
     "terminal-bench": {
-        "venv": BENCHMARK_FILES_DIR / "venv-terminal-bench",
+        "venv": RUNTIME_VENV,
         "packages": ["terminal-bench"],
     },
 }
@@ -55,7 +62,6 @@ BENCHMARK_CONFIG_FIELDS = [
     "source_model",
     "load_target",
     "args",
-    "model_family",
 ]
 BENCHMARK_PROMPT_CORPORA = {
     "wikitext2": {
@@ -183,7 +189,9 @@ def print_table(rows: list[list[str]]) -> None:
 
 def cmd_ls(_: argparse.Namespace) -> int:
     payload = request("GET", "/control/models")
-    rows = [["ACTIVE", "NAME", "BACKEND", "MAX LEN", "CACHE"]]
+    rows = [["SELECTED", "LOADED", "NAME", "BACKEND", "MAX LEN", "CACHE"]]
+    selected_model = payload.get("selected_model")
+    loaded_model = payload.get("loaded_model")
     for record in payload.get("models", []):
         cache = record.get("cache") or {}
         cache_gib = cache.get("bytes", 0) / (1024**3)
@@ -195,7 +203,11 @@ def cmd_ls(_: argparse.Namespace) -> int:
             cache_text = f"partial {cache_gib:.1f}G/{cache.get('incomplete_files', 0)}"
         args = record.get("args") or {}
         max_len = args.get("max-model-len") or args.get("ctx-size") or ""
-        rows.append(["*" if payload.get("active_model") == record["name"] else "", record["name"], record["backend"], str(max_len), cache_text])
+        rows.append([
+            "yes" if selected_model == record["name"] else "",
+            "yes" if loaded_model == record["name"] else "",
+            record["name"], record["backend"], str(max_len), cache_text,
+        ])
     print_table(rows)
     if payload.get("startup_removed"):
         print(f"startup_removed={json.dumps(payload['startup_removed'])}")
@@ -207,13 +219,303 @@ def cmd_current(_: argparse.Namespace) -> int:
     return 0
 
 
+MONITOR_RE = re.compile(
+    r"INFO \S+ (?P<time>\d\d:\d\d:\d\d).*"
+    r"Avg prompt throughput: (?P<prefill>[\d.]+) tokens/s, "
+    r"Avg generation throughput: (?P<generation>[\d.]+) tokens/s, "
+    r"Running: (?P<active>\d+) reqs, Waiting: (?P<queued>\d+) reqs, "
+    r"GPU KV cache usage: (?P<kv>[\d.]+)%, "
+    r"Prefix cache hit rate: (?P<prefix>[\d.]+)%"
+)
+
+KERNEL_RELEVANT_RE = re.compile(
+    r"NVRM:|\bXid\b|\bAER:|\bpcieport\b|fallen off|GPU fault", re.IGNORECASE
+)
+KERNEL_FAILURE_RE = re.compile(
+    r"\bXid\b|fallen off|GPU fault|heartbeat timed out|GPU_IS_LOST", re.IGNORECASE
+)
+SERVICE_FAILURE_RE = re.compile(
+    r"EngineCore encountered a fatal error|EngineDeadError|backend exited with code|"
+    r"Ninja build failed|GPU has fallen off",
+    re.IGNORECASE,
+)
+KERNEL_NUMBER_RE = re.compile(r"(?<![A-Za-z_])(?:0x[0-9a-fA-F]+|-?\d+)(?![A-Za-z_])")
+
+
+def format_monitor_line(line: str) -> str | None:
+    match = MONITOR_RE.search(line)
+    if not match:
+        return None
+    values = match.groupdict()
+    return (
+        f"{values['time']:<8} │ {float(values['prefill']):13.1f} │ "
+        f"{float(values['generation']):16.1f} │ {values['active']:>6} │ "
+        f"{values['queued']:>6} │ {float(values['kv']):5.1f} │ "
+        f"{float(values['prefix']):8.1f}"
+    )
+
+
+def cmd_monitor(_: argparse.Namespace) -> int:
+    print(
+        f"{'TIME':<8} │ {'PREFILL tok/s':>13} │ {'GENERATION tok/s':>16} │ "
+        f"{'ACTIVE':>6} │ {'QUEUED':>6} │ {'KV %':>5} │ {'PREFIX %':>8}",
+        flush=True,
+    )
+    process = subprocess.Popen(
+        ["journalctl", "--user", "-u", "vllm-control.service", "-f", "-n", "0", "-o", "cat"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            if formatted := format_monitor_line(line):
+                print(formatted, flush=True)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        process.terminate()
+        process.wait()
+    return process.returncode
+
+
+def _event_time(value: str | None = None) -> float:
+    if value:
+        parsed = datetime.fromisoformat(value)
+        return (parsed if parsed.tzinfo else parsed.astimezone()).timestamp()
+    try:
+        status = json.loads((ROOT / "run" / "backend-status.json").read_text(encoding="utf-8"))
+        return float(status["updated_at"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return time.time()
+
+
+def _kernel_events(output: str) -> list[tuple[float, str]]:
+    events = []
+    for line in output.splitlines():
+        try:
+            record = json.loads(line)
+            message = str(record["MESSAGE"])
+            timestamp = int(record["__REALTIME_TIMESTAMP"]) / 1_000_000
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            continue
+        if KERNEL_RELEVANT_RE.search(message):
+            events.append((timestamp, message))
+    failures = [timestamp for timestamp, message in events if KERNEL_FAILURE_RE.search(message)]
+    if failures:
+        start, end = min(failures) - 2, max(failures) + 2
+        events = [event for event in events if start <= event[0] <= end]
+    return events
+
+
+def _journal_event(line: str) -> tuple[float, str] | None:
+    try:
+        record = json.loads(line)
+        return int(record["__REALTIME_TIMESTAMP"]) / 1_000_000, str(record["MESSAGE"])
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _compact_numbers(values: list[str]) -> str:
+    unique = list(dict.fromkeys(values))
+    if len(unique) == 1:
+        return unique[0]
+    if all(re.fullmatch(r"-?\d+", value) for value in unique):
+        numbers = sorted({int(value) for value in unique})
+        if numbers == list(range(numbers[0], numbers[-1] + 1)):
+            return f"{{{numbers[0]}..{numbers[-1]}}}"
+    if len(unique) <= 8:
+        return "{" + ",".join(unique) + "}"
+    return "{" + ",".join(unique[:3]) + f",...,{unique[-1]}; {len(unique)} values}}"
+
+
+def compact_kernel_events(events: list[tuple[float, str]]) -> list[str]:
+    groups: dict[str, dict[str, object]] = {}
+    marker = "\0"
+    for timestamp, message in events:
+        numbers = KERNEL_NUMBER_RE.findall(message)
+        template = KERNEL_NUMBER_RE.sub(marker, message)
+        group = groups.setdefault(
+            template,
+            {"start": timestamp, "end": timestamp, "count": 0, "numbers": []},
+        )
+        group["end"] = timestamp
+        group["count"] = int(group["count"]) + 1
+        columns = group["numbers"]
+        assert isinstance(columns, list)
+        while len(columns) < len(numbers):
+            columns.append([])
+        for column, value in zip(columns, numbers):
+            column.append(value)
+
+    lines = []
+    for template, group in groups.items():
+        columns = group["numbers"]
+        assert isinstance(columns, list)
+        replacements = iter(_compact_numbers(column) for column in columns)
+        message = template
+        for replacement in replacements:
+            message = message.replace(marker, replacement, 1)
+        start = datetime.fromtimestamp(float(group["start"])).astimezone().isoformat(timespec="microseconds")
+        end = datetime.fromtimestamp(float(group["end"])).astimezone().isoformat(timespec="microseconds")
+        span = start if start == end else f"{start} .. {end}"
+        lines.append(f"{span}  x{group['count']}  {message}")
+    return lines
+
+
+def _run_privileged_journal(arguments: list[str]) -> str:
+    command = ["/usr/bin/journalctl", *arguments]
+    attempts = 1
+    if os.geteuid() != 0:
+        command = ["su", "--shell", "/bin/sh", "--command", shlex.join(command), "root"]
+        attempts = 3
+    for attempt in range(attempts):
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if completed.returncode == 0:
+            return completed.stdout
+        if attempt + 1 < attempts:
+            print(f"authentication failed; retrying ({attempt + 2}/{attempts})", flush=True)
+    raise SystemExit(
+        "kernel log collection failed; administrator authentication was not completed"
+    )
+
+
+def cmd_crash_logs(args: argparse.Namespace) -> int:
+    center = _event_time(args.at)
+    since = datetime.fromtimestamp(center - args.before).astimezone().isoformat(timespec="seconds")
+    until = datetime.fromtimestamp(center + args.after).astimezone().isoformat(timespec="seconds")
+    raw = _run_privileged_journal([
+        "-k", "-b", str(args.boot), "--since", since, "--until", until,
+        "-o", "json", "--no-pager",
+    ])
+    events = _kernel_events(raw)
+    if not events:
+        raise SystemExit("no relevant NVIDIA/PCIe kernel events found in the selected window")
+    output = args.output or ROOT / "run" / "crash-logs" / f"kernel-{int(center)}.log"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    lines = compact_kernel_events(events)
+    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(output)
+    return 0
+
+
+def _read_crash_journal(
+    stream: object,
+    events: deque[tuple[float, str]],
+    failure: threading.Event,
+    crash_time: list[float],
+    keep_seconds: float,
+) -> None:
+    for line in stream:
+        event = _journal_event(line)
+        if not event:
+            continue
+        events.append(event)
+        cutoff = event[0] - keep_seconds
+        while events and events[0][0] < cutoff:
+            events.popleft()
+        if not failure.is_set() and SERVICE_FAILURE_RE.search(event[1]):
+            crash_time.append(event[0])
+            failure.set()
+
+
+def _privileged_kernel_window(start: float, end: float) -> list[tuple[float, str]]:
+    since = datetime.fromtimestamp(start).astimezone().isoformat(timespec="microseconds")
+    until = datetime.fromtimestamp(end).astimezone().isoformat(timespec="microseconds")
+    raw = _run_privileged_journal([
+        "-k", "--since", since, "--until", until,
+        "-o", "json", "--no-pager",
+    ])
+    return [
+        event for line in raw.splitlines()
+        if (event := _journal_event(line)) and KERNEL_RELEVANT_RE.search(event[1])
+    ]
+
+
+def cmd_crash_watch(args: argparse.Namespace) -> int:
+    if args.before < 0 or args.after < 0:
+        raise SystemExit("--before and --after must be non-negative")
+    process = subprocess.Popen(
+        [
+            "journalctl", "--user", "-u", "vllm-control.service", "-f",
+            "-n", "0", "-o", "json",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert process.stdout is not None
+    events: deque[tuple[float, str]] = deque(maxlen=50_000)
+    failure = threading.Event()
+    crash_time: list[float] = []
+    reader = threading.Thread(
+        target=_read_crash_journal,
+        args=(process.stdout, events, failure, crash_time, args.before + args.after + 5),
+        daemon=True,
+    )
+    reader.start()
+    print(
+        f"watching vllm-control; retaining {args.before:g}s before and "
+        f"{args.after:g}s after a crash (Ctrl-C to stop)",
+        flush=True,
+    )
+    try:
+        while not failure.wait(0.25):
+            if process.poll() is not None:
+                raise SystemExit("vllm-control journal follower stopped unexpectedly")
+        center = crash_time[0]
+        remaining = center + args.after - time.time()
+        if remaining > 0:
+            time.sleep(remaining)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        process.terminate()
+        process.wait()
+        reader.join(timeout=1)
+
+    start, end = center - args.before, center + args.after
+    service_events = [event for event in events if start <= event[0] <= end]
+    output = args.output or ROOT / "run" / "crash-logs" / f"crash-{int(center)}.log"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    sections = [
+        f"crash_time={datetime.fromtimestamp(center).astimezone().isoformat(timespec='microseconds')}",
+        f"window_seconds=-{args.before:g},+{args.after:g}",
+        "",
+        "[vllm-control.service]",
+        *compact_kernel_events(service_events),
+        "",
+        "[kernel]",
+        "pending administrator authentication",
+    ]
+    output.write_text("\n".join(sections) + "\n", encoding="utf-8")
+
+    print("crash detected; authenticate an administrator to add kernel logs", flush=True)
+    try:
+        kernel_events = _privileged_kernel_window(start, end)
+    except SystemExit as error:
+        sections[-1] = str(error)
+        output.write_text("\n".join(sections) + "\n", encoding="utf-8")
+        print(f"partial crash log saved: {output}", flush=True)
+        raise
+    sections[-1:] = compact_kernel_events(kernel_events) or ["no relevant NVIDIA/PCIe events"]
+    output.write_text("\n".join(sections) + "\n", encoding="utf-8")
+    print(output)
+    return 0
+
+
 def cmd_completion(args: argparse.Namespace) -> int:
     print((ROOT / "completions" / f"vllm-control.{args.shell}").read_text(encoding="utf-8"), end="")
     return 0
 
 
 def print_model_names() -> int:
-    data = yaml.safe_load((ROOT / "models.yaml").read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load((CONFIG_DIR / "models.yaml").read_text(encoding="utf-8")) or {}
     print("\n".join((data.get("models") or {}).keys()))
     return 0
 
@@ -245,14 +547,37 @@ def cmd_load(args: argparse.Namespace) -> int:
     payload = {"name": args.name}
     if getattr(args, "load_args", None):
         payload["extra_args"] = parse_forwarded_args(args.load_args)
-    if args.no_stream:
+    if args.sanitize_kernel and not args.sanitize_cuda:
+        raise SystemExit("--sanitize-kernel requires --sanitize-cuda")
+    watcher = None
+    diagnostics = args.debug_cuda or args.sanitize_cuda
+    if args.debug_cuda:
+        payload["debug_cuda"] = True
+    if args.sanitize_cuda:
+        payload["sanitize_cuda"] = True
+        if args.sanitize_kernel:
+            payload["sanitize_kernels"] = args.sanitize_kernel
+    try:
         job = request("POST", "/control/models/load-async", payload)
-        ensure_runtime_service()
-        return wait_load_job(job, args.interval)
-
-    job = request("POST", "/control/models/load-async", payload)
-    ensure_runtime_service()
-    return print_load_progress(job, args.interval, args.json)
+        result = (
+            wait_load_job(job, args.interval)
+            if args.no_stream or diagnostics
+            else print_load_progress(job, args.interval, args.json)
+        )
+        if diagnostics and result == 0:
+            watcher_command = [sys.executable, str(ROOT / "vllm-control"), "crash-watch"]
+            watcher = subprocess.Popen(watcher_command)
+            time.sleep(0.25)
+            print("diagnostic load active; waiting for a crash (Ctrl-C to stop)", flush=True)
+            watcher_result = watcher.wait()
+            return result or watcher_result
+        return result
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if watcher and watcher.poll() is None:
+            watcher.terminate()
+            watcher.wait()
 
 
 def parse_forwarded_args(tokens: list[str]) -> dict[str, object]:
@@ -323,7 +648,7 @@ def latest_runtime_oom(since: float | None = None) -> str:
         "journalctl",
         "--user",
         "-u",
-        "vllm-runtime.service",
+        "vllm-control.service",
         "-n",
         "80",
         "--no-pager",
@@ -354,40 +679,6 @@ def latest_runtime_oom(since: float | None = None) -> str:
     return "\n".join(lines[-2:])
 
 
-def ensure_runtime_service() -> None:
-    try:
-        active = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", "vllm-runtime"],
-            check=False,
-            timeout=2,
-        )
-        if active.returncode == 0:
-            return
-        subprocess.run(
-            ["systemctl", "--user", "daemon-reload"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-        subprocess.run(
-            ["systemctl", "--user", "reset-failed", "vllm-runtime"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        subprocess.run(
-            ["systemctl", "--user", "start", "vllm-runtime"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
 def wait_load_job(job: dict, interval: float) -> int:
     while True:
         current = request("GET", f"/control/jobs/{job['id']}")
@@ -404,7 +695,7 @@ def runtime_service_failure() -> str:
                 "systemctl",
                 "--user",
                 "show",
-                "vllm-runtime",
+                "vllm-control",
                 "-p",
                 "ActiveState",
                 "-p",
@@ -424,7 +715,7 @@ def runtime_service_failure() -> str:
     if props.get("ActiveState") != "failed":
         return ""
     result = props.get("Result") or "failed"
-    lines = [f"vllm-runtime.service failed with result '{result}'"]
+    lines = [f"vllm-control.service failed with result '{result}'"]
     for key, label in (("MemoryPeak", "memory peak"), ("MemorySwapPeak", "swap peak")):
         try:
             value = int(props.get(key) or "0")
@@ -1034,7 +1325,7 @@ def resolve_benchmark_tasks(args: argparse.Namespace) -> tuple[str, list[str]]:
 
 
 def load_benchmark_record(model: str) -> dict:
-    models_path = ROOT / "models.yaml"
+    models_path = CONFIG_DIR / "models.yaml"
     if not models_path.exists():
         raise SystemExit(f"config file not found: {models_path}")
     from control.registry import Registry, RegistryError
@@ -1097,7 +1388,7 @@ def model_family_ids(record: dict) -> list[str]:
 def load_model_family(record: dict) -> tuple[str, dict]:
     for family_id in model_family_ids(record):
         for name in (family_id, family_id.lower()):
-            path = MODEL_FAMILIES_DIR / f"{name}.yaml"
+            path = BENCHMARK_CONFIG_DIR / f"{name}.yaml"
             if path.exists():
                 data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
                 return family_id, data if isinstance(data, dict) else {}
@@ -1670,6 +1961,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("ls").set_defaults(func=cmd_ls)
     subparsers.add_parser("current").set_defaults(func=cmd_current)
+    subparsers.add_parser("monitor", help="Stream vLLM throughput and cache usage").set_defaults(func=cmd_monitor)
+    crash_logs = subparsers.add_parser(
+        "crash-logs", help="Collect and compact privileged NVIDIA kernel logs"
+    )
+    crash_logs.add_argument("--at", help="Failure time in ISO-8601 format; defaults to backend status time")
+    crash_logs.add_argument("--before", type=float, default=180, help="Seconds before the failure time")
+    crash_logs.add_argument("--after", type=float, default=30, help="Seconds after the failure time")
+    crash_logs.add_argument("--boot", type=int, default=0, help="journal boot number; use -1 after reboot")
+    crash_logs.add_argument("--output", type=Path)
+    crash_logs.set_defaults(func=cmd_crash_logs)
+    crash_watch = subparsers.add_parser(
+        "crash-watch", help="Keep a bounded crash window and add privileged kernel logs"
+    )
+    crash_watch.add_argument("--before", type=float, default=5, help="Seconds retained before the crash")
+    crash_watch.add_argument("--after", type=float, default=3, help="Seconds retained after the crash")
+    crash_watch.add_argument("--output", type=Path)
+    crash_watch.set_defaults(func=cmd_crash_watch)
     completion = subparsers.add_parser("completion", help="Print shell completion setup")
     completion.add_argument("shell", choices=("bash",))
     completion.set_defaults(func=cmd_completion)
@@ -1690,6 +1998,24 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("--no-stream", action="store_true", help="Poll quietly and print the final load job JSON")
     load.add_argument("--interval", type=float, default=5.0, help="Progress polling interval in seconds")
     load.add_argument("--json", action="store_true", help="Print the final load job JSON after the concise status")
+    cuda_diagnostics = load.add_mutually_exclusive_group()
+    cuda_diagnostics.add_argument(
+        "--debug-cuda",
+        action="store_true",
+        help="Enable temporary CUDA diagnostics and capture the next crash",
+    )
+    cuda_diagnostics.add_argument(
+        "--sanitize-cuda",
+        action="store_true",
+        help="Run under Compute Sanitizer memcheck and capture the next crash",
+    )
+    load.add_argument(
+        "--sanitize-kernel",
+        action="append",
+        default=[],
+        metavar="SUBSTRING",
+        help="Check kernels containing SUBSTRING; use narrow names and repeat as needed",
+    )
     load.set_defaults(func=cmd_load)
 
     pull = subparsers.add_parser("pull")

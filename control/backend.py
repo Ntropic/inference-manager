@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -11,6 +12,14 @@ from typing import Any
 import requests
 
 from .schemas import served_names
+from .start_vllm import (
+    cleanup_stale_vllm_processes,
+    launch_child,
+    prepare_gpu_for_launch,
+    stop_child,
+    stream_child_logs,
+    write_status,
+)
 
 
 class BackendError(RuntimeError):
@@ -39,76 +48,127 @@ def parse_env(path: Path) -> dict[str, str]:
     return env
 
 
-def write_env(path: Path, values: dict[str, str]) -> None:
-    output = "".join(f"{key}={value}\n" for key, value in values.items())
-    path.write_text(output, encoding="utf-8")
-
-
 class BackendManager:
     def __init__(
         self,
         root: Path,
-        env_path: Path,
-        runtime_env_path: Path,
         backend_base_url: str,
     ) -> None:
         self.root = root
-        self.env_path = env_path
-        self.runtime_env_path = runtime_env_path
         self._backend_base_url = backend_base_url
-
-    def config(self) -> dict[str, str]:
-        config = parse_env(self.env_path)
-        runtime = parse_env(self.runtime_env_path)
-        config.update(runtime)
-        return config
+        self._child: subprocess.Popen[str] | None = None
+        self._child_lock = threading.RLock()
 
     def backend_url(self) -> str:
         return self._backend_base_url
 
-    def write_runtime(self, record: dict[str, Any]) -> dict[str, str]:
-        current = parse_env(self.runtime_env_path)
-        next_values = {
-            "MODEL_BACKEND": record["backend"],
-            "MODEL_LOAD_TARGET": record["load_target"],
-            "MODEL_LAUNCH_ID": uuid.uuid4().hex,
-            "MODEL_ARGS": json.dumps(record.get("args") or {}),
-            "MODEL_LAUNCH_ENV": json.dumps(record.get("launch_env") or {}),
-            "MODEL_SERVED_NAMES": json.dumps(served_names(record)),
+    def _launch_config(self, record: dict[str, Any]) -> dict[str, str]:
+        launch_env = dict(record.get("launch_env") or {})
+        launch_env.pop("VLLM_CONTROL_PATCHES", None)
+        if patches := record.get("vllm_patches"):
+            launch_env["VLLM_CONTROL_PATCHES"] = json.dumps(patches)
+        return {
+            "unloaded": "",
+            "backend": record["backend"],
+            "load_target": record["load_target"],
+            "launch_id": uuid.uuid4().hex,
+            "args": json.dumps(record.get("args") or {}),
+            "launch_env": json.dumps(launch_env),
+            "served_names": json.dumps(served_names(record)),
+            "port": os.environ.get("VLLM_BACKEND_PORT", "8001"),
         }
-        write_env(self.runtime_env_path, next_values)
-        return current
 
-    def restore_runtime(self, previous: dict[str, str]) -> None:
-        write_env(self.runtime_env_path, previous)
-
-    def write_unload_runtime(self) -> dict[str, str]:
-        current = parse_env(self.runtime_env_path)
-        write_env(
-            self.runtime_env_path,
-            {
-                "MODEL_UNLOADED": "true",
-                "MODEL_LOAD_TARGET": "",
-            },
-        )
-        self.write_launch_status(
-            {
-                "state": "unloaded",
-                "stage": "backend unloaded",
-                "load_target": "",
-                "launch_id": "",
-                "pid": None,
-                "gpu_memory": self.gpu_memory_snapshot(),
+    def launch(self, record: dict[str, Any]) -> str:
+        config = self._launch_config(record)
+        status_path = self.status_path()
+        with self._child_lock:
+            baseline = prepare_gpu_for_launch(
+                status_path,
+                {
+                    "state": "reloading",
+                    "stage": "preparing GPU for reload",
+                    "load_target": config["load_target"],
+                    "launch_id": config["launch_id"],
+                },
+                self._child,
+            )
+            child = launch_child(config)
+            status = {
+                "state": "running",
+                "stage": "launched backend process",
+                "backend": config["backend"],
+                "load_target": config["load_target"],
+                "launch_id": config["launch_id"],
+                "pid": child.pid,
+                "started_at": time.time(),
+                "restart_count": 0,
+                "baseline_gpu_memory": baseline,
             }
-        )
-        return current
+            self._child = child
+            write_status(status_path, dict(status, gpu_memory=self.gpu_memory_snapshot()))
+            stream_child_logs(child, status_path, status)
+            threading.Thread(
+                target=self._watch_child,
+                args=(child, status),
+                daemon=True,
+            ).start()
+        return config["launch_id"]
 
-    def restart(self) -> None:
-        subprocess.run(
-            ["systemctl", "--user", "restart", "vllm-runtime.service"],
-            check=True,
-            timeout=30,
-        )
+    def _watch_child(
+        self,
+        child: subprocess.Popen[str],
+        status: dict[str, Any],
+    ) -> None:
+        return_code = child.wait()
+        with self._child_lock:
+            if self._child is not child:
+                return
+            self._child = None
+            previous = self.launch_status()
+            write_status(
+                self.status_path(),
+                dict(
+                    status,
+                    state="failed",
+                    stage=f"backend exited with code {return_code}",
+                    fatal_error=f"backend exited with code {return_code}",
+                    return_code=return_code,
+                    gpu_memory=self.gpu_memory_snapshot(),
+                    previous_error_excerpt=previous.get("error_excerpt"),
+                ),
+            )
+
+    def unload(self) -> None:
+        with self._child_lock:
+            child, self._child = self._child, None
+            stop_child(child)
+            cleanup_stale_vllm_processes()
+            self.write_launch_status(
+                {
+                    "state": "unloaded",
+                    "stage": "backend unloaded",
+                    "load_target": "",
+                    "launch_id": "",
+                    "pid": None,
+                    "gpu_memory": self.gpu_memory_snapshot(),
+                }
+            )
+
+    def close(self) -> None:
+        with self._child_lock:
+            child, self._child = self._child, None
+            if child is None:
+                return
+            self.write_launch_status(
+                {
+                    "state": "stopping",
+                    "stage": "stopping backend process",
+                    "load_target": self.launch_status().get("load_target", ""),
+                    "launch_id": self.launch_status().get("launch_id", ""),
+                    "pid": child.pid,
+                }
+            )
+            stop_child(child)
 
     def logs(self) -> str:
         return ""

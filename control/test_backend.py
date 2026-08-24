@@ -1,150 +1,72 @@
 from __future__ import annotations
 
-from .backend import BackendManager, launch_identity, parse_env
+import json
+
+from .backend import BackendManager, launch_identity
 
 
-def test_runtime_env_contains_only_native_runtime_configuration(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
+def test_launch_uses_resolved_record_without_runtime_manifest(tmp_path, monkeypatch) -> None:
+    launched = []
 
-    manager.write_runtime({
-        "name": "example", "backend": "vllm", "load_target": "org/example",
-        "args": {"max-model-len": 32768, "gpu-memory-utilization": 0.8},
-        "launch_env": {"VLLM_USE_V1": "1"},
-    })
+    class Child:
+        pid = 42
 
-    runtime = parse_env(runtime_path)
-    assert runtime["MODEL_BACKEND"] == "vllm"
-    assert runtime["MODEL_LOAD_TARGET"] == "org/example"
-    assert runtime["MODEL_ARGS"] == '{"max-model-len": 32768, "gpu-memory-utilization": 0.8}'
-    assert runtime["MODEL_LAUNCH_ENV"] == '{"VLLM_USE_V1": "1"}'
-
-
-def test_runtime_env_encodes_vllm_args(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
-    manager.write_runtime(
-        {
-            "name": "example",
-            "load_target": "org/example",
-            "backend": "vllm",
-            "args": {"hf-overrides": {"diffusion_sampler": "entropy_bound"}, "bool-flag": True},
-        }
+    manager = BackendManager(tmp_path, "http://127.0.0.1:8001")
+    monkeypatch.setattr("control.backend.prepare_gpu_for_launch", lambda *_args: {})
+    monkeypatch.setattr(
+        "control.backend.launch_child",
+        lambda config: launched.append(config) or Child(),
     )
+    monkeypatch.setattr("control.backend.stream_child_logs", lambda *_args: None)
+    monkeypatch.setattr(manager, "_watch_child", lambda *_args: None)
 
-    runtime = parse_env(runtime_path)
-    assert runtime["MODEL_ARGS"] == (
-        '{"hf-overrides": {"diffusion_sampler": "entropy_bound"}, "bool-flag": true}'
-    )
-
-
-def test_runtime_env_encodes_llama_args(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
-    manager.write_runtime(
-        {
-            "name": "example",
-            "backend": "llama.cpp",
-            "load_target": "/models/example.gguf",
-            "args": {"kv-unified": True, "no-kv-offload": True},
-        }
-    )
-
-    runtime = parse_env(runtime_path)
-    assert runtime["MODEL_ARGS"] == '{"kv-unified": true, "no-kv-offload": true}'
-
-
-def test_runtime_env_preserves_native_boolean_values(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
-
-    manager.write_runtime(
+    launch_id = manager.launch(
         {
             "name": "example",
             "backend": "vllm",
             "load_target": "org/example",
-            "args": {"enable-chunked-prefill": True, "async-scheduling": False},
+            "args": {"max-model-len": 32768, "enable-chunked-prefill": True},
+            "launch_env": {"VLLM_CONTROL_PATCHES": "spoofed", "OTHER": "1"},
+            "vllm_patches": ["first", "second"],
         }
     )
 
-    runtime = parse_env(runtime_path)
-    assert runtime["MODEL_ARGS"] == '{"enable-chunked-prefill": true, "async-scheduling": false}'
+    assert launched[0]["load_target"] == "org/example"
+    assert json.loads(launched[0]["args"]) == {
+        "max-model-len": 32768,
+        "enable-chunked-prefill": True,
+    }
+    assert json.loads(launched[0]["launch_env"]) == {
+        "OTHER": "1",
+        "VLLM_CONTROL_PATCHES": '["first", "second"]',
+    }
+    assert launched[0]["launch_id"] == launch_id
+    assert not (tmp_path / ".env.vllm-runtime").exists()
 
 
-def test_runtime_env_writes_fresh_launch_id(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
-    record = {"name": "example", "backend": "vllm", "load_target": "org/example", "args": {}}
+def test_launch_ids_are_fresh(tmp_path) -> None:
+    manager = BackendManager(tmp_path, "http://127.0.0.1:8001")
+    record = {"name": "example", "backend": "vllm", "load_target": "org/example"}
 
-    manager.write_runtime(record)
-    first = parse_env(runtime_path)["MODEL_LAUNCH_ID"]
-    manager.write_runtime(record)
-    second = parse_env(runtime_path)["MODEL_LAUNCH_ID"]
+    first = manager._launch_config(record)["launch_id"]
+    second = manager._launch_config(record)["launch_id"]
 
-    assert first
-    assert second != first
+    assert first != second
 
 
-def test_runtime_env_does_not_translate_native_values(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
+def test_unload_stops_owned_child_and_clears_status(tmp_path, monkeypatch) -> None:
+    child = object()
+    stopped = []
+    manager = BackendManager(tmp_path, "http://127.0.0.1:8001")
+    manager._child = child
+    monkeypatch.setattr("control.backend.stop_child", stopped.append)
+    monkeypatch.setattr("control.backend.cleanup_stale_vllm_processes", lambda: [])
 
-    manager.write_runtime(
-        {
-            "name": "example",
-            "backend": "vllm",
-            "load_target": "org/example",
-            "args": {"max-model-len": "auto", "gpu-memory-utilization": 0.8},
-        }
-    )
+    manager.unload()
 
-    runtime = parse_env(runtime_path)
-    assert runtime["MODEL_ARGS"] == '{"max-model-len": "auto", "gpu-memory-utilization": 0.8}'
-
-
-def test_unload_runtime_sets_sentinel_and_clears_load_target(tmp_path) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    runtime_path.write_text("MODEL_LOAD_TARGET=org/example\n", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
-
-    previous = manager.write_unload_runtime()
-
-    runtime = parse_env(runtime_path)
-    assert previous["MODEL_LOAD_TARGET"] == "org/example"
-    assert runtime["MODEL_UNLOADED"] == "true"
-    assert runtime["MODEL_LOAD_TARGET"] == ""
+    assert stopped == [child]
     assert manager.launch_status()["state"] == "unloaded"
     assert manager.launch_status()["load_target"] == ""
-
-
-def test_restart_restarts_runtime_service(tmp_path, monkeypatch) -> None:
-    calls = []
-
-    monkeypatch.setattr("control.backend.subprocess.run", lambda *args, **kwargs: calls.append((args, kwargs)))
-
-    manager = BackendManager(tmp_path, tmp_path / ".env", tmp_path / ".env.vllm-runtime", "http://127.0.0.1:8001")
-    manager.restart()
-
-    assert calls == [
-        (
-            (["systemctl", "--user", "restart", "vllm-runtime.service"],),
-            {"check": True, "timeout": 30},
-        )
-    ]
 
 
 def test_unloaded_launch_status_has_no_identity() -> None:
@@ -158,10 +80,7 @@ def test_unloaded_launch_status_has_no_identity() -> None:
 
 
 def test_wait_ready_ignores_same_load_target_from_previous_backend(tmp_path, monkeypatch) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
+    manager = BackendManager(tmp_path, "http://127.0.0.1:8001")
     old_status = {
         "pid": 100,
         "started_at": 1.0,
@@ -203,10 +122,7 @@ def test_wait_ready_ignores_same_load_target_from_previous_backend(tmp_path, mon
 
 
 def test_wait_ready_ignores_stale_failed_status_for_same_load_target(tmp_path, monkeypatch) -> None:
-    env_path = tmp_path / ".env"
-    runtime_path = tmp_path / ".env.vllm-runtime"
-    env_path.write_text("", encoding="utf-8")
-    manager = BackendManager(tmp_path, env_path, runtime_path, "http://127.0.0.1:8001")
+    manager = BackendManager(tmp_path, "http://127.0.0.1:8001")
     statuses = iter(
         [
             {"state": "failed", "load_target": "org/example", "launch_id": "old"},

@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any
 
 
+ROOT = Path(__file__).resolve().parent.parent
+COMPUTE_SANITIZER = Path("/opt/cuda/bin/compute-sanitizer")
+
+
 SUPERVISOR_ENV = {
     "MODEL_ARGS",
     "MODEL_BACKEND",
@@ -48,7 +52,6 @@ SUPERVISOR_ENV = {
     "VLLM_MOE_BACKEND",
     "VLLM_QUANTIZATION",
     "VLLM_REASONING_PARSER",
-    "VLLM_RUNTIME_ENV_FILE",
     "VLLM_SERVED_MODEL_NAMES",
     "VLLM_SPECULATIVE_CONFIG",
     "VLLM_SRC_BRANCH",
@@ -62,52 +65,6 @@ SUPERVISOR_ENV = {
     "VLLM_UNLOADED",
     "VLLM_WHEELHOUSE_DIR",
 }
-
-
-def parse_env_file(path: Path) -> dict[str, str]:
-    env: dict[str, str] = {}
-    if not path.exists():
-        return env
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line or line.lstrip().startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        env[key] = value
-    return env
-
-
-def runtime_config(runtime_file: Path) -> dict[str, str]:
-    runtime = parse_env_file(runtime_file)
-    unloaded = runtime.get("MODEL_UNLOADED") or os.environ.get("MODEL_UNLOADED", "")
-    load_target = ""
-    if unloaded.lower() not in {"1", "true", "yes", "on"}:
-        load_target = runtime.get("MODEL_LOAD_TARGET") or os.environ.get("MODEL_LOAD_TARGET", "")
-    return {
-        "unloaded": unloaded,
-        "backend": runtime.get("MODEL_BACKEND") or os.environ.get("MODEL_BACKEND", ""),
-        "load_target": load_target,
-        "launch_id": runtime.get("MODEL_LAUNCH_ID") or os.environ.get("MODEL_LAUNCH_ID", ""),
-        "args": runtime.get("MODEL_ARGS") or os.environ.get("MODEL_ARGS", ""),
-        "launch_env": runtime.get("MODEL_LAUNCH_ENV") or os.environ.get("MODEL_LAUNCH_ENV", ""),
-        "served_names": runtime.get("MODEL_SERVED_NAMES") or os.environ.get("MODEL_SERVED_NAMES", ""),
-        "port": os.environ.get("VLLM_BACKEND_PORT", "8001"),
-    }
-
-
-def config_signature(config: dict[str, str]) -> tuple[str, ...]:
-    return (
-        config["unloaded"],
-        config["backend"],
-        config["load_target"],
-        config["launch_id"],
-        config["args"],
-        config["served_names"],
-        config["launch_env"],
-    )
-
-
-def is_unloaded(config: dict[str, str]) -> bool:
-    return config["unloaded"].lower() in {"1", "true", "yes", "on"}
 
 
 def _append_args(raw_args: str, args: list[str]) -> None:
@@ -179,6 +136,37 @@ def triton_libcuda_path() -> str:
         if os.path.exists(os.path.join(path, "libcuda.so.1")):
             return path
     return ""
+
+
+def wrap_compute_sanitizer(args: list[str], env: dict[str, str]) -> list[str]:
+    if env.pop("VLLM_CONTROL_COMPUTE_SANITIZER", "") != "1":
+        return args
+    if not COMPUTE_SANITIZER.is_file():
+        raise RuntimeError(f"compute-sanitizer not found: {COMPUTE_SANITIZER}")
+    raw_filters = env.pop("VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS", "")
+    try:
+        filters = json.loads(raw_filters) if raw_filters else []
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS must be a JSON list") from exc
+    if not isinstance(filters, list) or any(
+        not isinstance(name, str) or not name or "," in name or "\0" in name for name in filters
+    ):
+        raise RuntimeError("VLLM_CONTROL_COMPUTE_SANITIZER_KERNELS must be a JSON list of names")
+    log_path = ROOT / "run" / "compute-sanitizer.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.unlink(missing_ok=True)
+    filter_args = [item for name in filters for item in ("--kernel-name", f"kernel_substring={name}")]
+    return [
+        str(COMPUTE_SANITIZER),
+        "--tool", "memcheck",
+        "--target-processes", "all",
+        "--error-exitcode", "86",
+        "--print-limit", "100",
+        "--show-backtrace", "yes",
+        "--log-file", str(log_path),
+        *filter_args,
+        *args,
+    ]
 
 
 def resolve_load_target(load_target: str) -> str:
@@ -424,6 +412,8 @@ def error_excerpt_from_lines(lines: list[str], limit: int = 80) -> str:
 
 def stage_from_log(line: str) -> str | None:
     lower = line.lower()
+    if "but not documented. make sure to add it to the docstring" in lower:
+        return None
     if fatal_error_from_log(line):
         return "failed"
     if "initializing a v1 llm engine" in lower:
@@ -623,9 +613,10 @@ def prepare_gpu_for_launch(
 
 def launch_child(config: dict[str, str]) -> subprocess.Popen[str]:
     args = build_args(config)
-    print(json.dumps({"event": "launch", "load_target": config["load_target"], "args": args}), flush=True)
     child_env = child_env_for_vllm()
     _append_launch_env(config, child_env)
+    args = wrap_compute_sanitizer(args, child_env)
+    print(json.dumps({"event": "launch", "load_target": config["load_target"], "args": args}), flush=True)
     if not child_env.get("TRITON_LIBCUDA_PATH"):
         libcuda_path = triton_libcuda_path()
         if libcuda_path:
@@ -646,152 +637,3 @@ def launch_child(config: dict[str, str]) -> subprocess.Popen[str]:
             daemon=True,
         ).start()
     return child
-
-
-def main() -> int:
-    runtime_file = Path(os.environ.get("VLLM_RUNTIME_ENV_FILE", "/opt/vllm-control/.env.vllm-runtime"))
-    status_path = Path(os.environ.get("VLLM_STATUS_FILE", "/opt/vllm-control/run/backend-status.json"))
-    should_stop = False
-    restart_count = 0
-
-    def handle_signal(signum: int, _frame) -> None:
-        nonlocal should_stop
-        should_stop = True
-        print(json.dumps({"event": "signal", "signal": signum}))
-        try:
-            merge_status(
-                status_path,
-                state="failed",
-                stage=f"runtime supervisor stopped by signal {signum}",
-                fatal_error=f"runtime supervisor stopped by signal {signum}",
-                gpu_memory=gpu_memory_snapshot(),
-            )
-        except Exception:
-            pass
-
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
-
-    def unloaded_status() -> dict[str, Any]:
-        return {
-            "state": "unloaded",
-            "stage": "backend unloaded",
-            "load_target": "",
-            "launch_id": "",
-            "pid": None,
-            "started_at": time.time(),
-            "restart_count": restart_count,
-            "gpu_memory": gpu_memory_snapshot(),
-        }
-
-    config = runtime_config(runtime_file)
-    signature = config_signature(config)
-    child: subprocess.Popen[str] | None = None
-    status_base: dict[str, Any] = unloaded_status()
-    if is_unloaded(config):
-        write_status(status_path, status_base)
-    else:
-        status_base = {
-            "state": "running",
-            "stage": "launched backend process",
-            "backend": backend_kind(config),
-            "load_target": config["load_target"],
-            "launch_id": config["launch_id"],
-            "pid": None,
-            "started_at": time.time(),
-            "restart_count": restart_count,
-        }
-        baseline_gpu_memory = prepare_gpu_for_launch(status_path, status_base)
-        status_base["baseline_gpu_memory"] = baseline_gpu_memory
-        child = launch_child(config)
-        status_base["pid"] = child.pid
-        write_status(status_path, dict(status_base, gpu_memory=gpu_memory_snapshot()))
-        stream_child_logs(child, status_path, status_base)
-
-    while True:
-        if should_stop:
-            write_status(status_path, dict(status_base, state="stopping", stage="stopping backend process"))
-            stop_child(child)
-            return 0
-
-        latest_config = runtime_config(runtime_file)
-        latest_signature = config_signature(latest_config)
-        if latest_signature != signature:
-            print(
-                json.dumps(
-                    {
-                        "event": "reload",
-                        "previous_load_target": config["load_target"],
-                        "next_load_target": latest_config["load_target"],
-                    }
-                )
-            )
-            if is_unloaded(latest_config):
-                stop_child(child)
-                cleanup_stale_vllm_processes()
-                child = None
-                config = latest_config
-                signature = latest_signature
-                status_base = unloaded_status()
-                write_status(status_path, status_base)
-                time.sleep(1)
-                continue
-            baseline_gpu_memory = prepare_gpu_for_launch(
-                status_path,
-                dict(status_base, state="reloading", stage="preparing GPU for reload"),
-                child,
-            )
-            config = latest_config
-            signature = latest_signature
-            child = launch_child(config)
-            status_base = {
-                "state": "running",
-                "stage": "reloaded backend process",
-                "backend": backend_kind(config),
-                "load_target": config["load_target"],
-                "launch_id": config["launch_id"],
-                "pid": child.pid,
-                "started_at": time.time(),
-                "restart_count": restart_count,
-                "baseline_gpu_memory": baseline_gpu_memory,
-            }
-            write_status(status_path, dict(status_base, gpu_memory=gpu_memory_snapshot()))
-            stream_child_logs(child, status_path, status_base)
-            time.sleep(1)
-            continue
-
-        if child is None:
-            time.sleep(1)
-            continue
-
-        return_code = child.poll()
-        if return_code is not None:
-            if should_stop:
-                return return_code
-            print(json.dumps({"event": "exit", "return_code": return_code, "load_target": config["load_target"]}), flush=True)
-            previous_status = {}
-            try:
-                previous_status = json.loads(status_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pass
-            previous_error_excerpt = previous_status.get("error_excerpt")
-            write_status(
-                status_path,
-                dict(
-                    status_base,
-                    state="failed",
-                    stage=f"backend exited with code {return_code}",
-                    fatal_error=f"backend exited with code {return_code}",
-                    return_code=return_code,
-                    gpu_memory=gpu_memory_snapshot(),
-                    previous_error_excerpt=previous_error_excerpt,
-                ),
-            )
-            child = None
-            continue
-
-        time.sleep(1)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

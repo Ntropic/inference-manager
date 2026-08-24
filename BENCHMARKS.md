@@ -63,12 +63,12 @@ headline numbers.
 | `mmlu_redux*` | 8192 | local serving cap | Same reason as MMLU-Pro. |
 | everything else | harness default | harness/default | No cap is injected unless `--max-new-tokens` is passed. |
 
-## Model-family overrides
+## Benchmark overrides
 
 Only add overrides when the model/serving stack prevents the official task logic
 from being applied.
 
-Current Qwen family config: `model-families/qwen3_5.yaml`
+Current Qwen family config: `.config/benchmarks/qwen3_5.yaml`
 
 | Setting | Value | Why |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ smallest compatibility change.
 
 ## Supported lm-eval tasks
 
-These are installed in `benchmark-files/venv-benchmark` and runnable through
+These are installed in the shared `.venv-pr45005` runtime and runnable through
 `vllm-control benchmark`.
 
 | Benchmark | Local task | Dataset/source | Eval kit | Eval logic | Overrides |
@@ -107,8 +107,8 @@ These should not be reimplemented in `lm-eval`; use their official harnesses.
 
 | Benchmark | Qwen3.6 parity? | Dataset/source | Eval kit | Package/install shape | Local status | Overrides |
 | --- | --- | --- | --- | --- | --- | --- |
-| Terminal-Bench 2.0 | yes | Terminal-Bench tasks | Terminal-Bench / Harbor Terminus harness | `pip install terminal-bench` or `uv tool install terminal-bench`; CLI is `tb` | `benchmark-files/venv-terminal-bench` when installed | Qwen card recipe: temp 1.0, top_p 0.95, top_k 20, max_tokens 80K, 256K ctx, avg 5 runs. |
-| LiveCodeBench v6 | yes | LiveCodeBench contest problems | LiveCodeBench repo | source install with `uv pip install -e .`; local wrapper expects `lcb_runner` | `benchmark-files/venv-livecodebench` when installed | Fix harness install/path before scoring. |
+| Terminal-Bench 2.0 | yes | Terminal-Bench tasks | Terminal-Bench / Harbor Terminus harness | `pip install terminal-bench` or `uv tool install terminal-bench`; CLI is `tb` | `.venv-pr45005` when installed | Qwen card recipe: temp 1.0, top_p 0.95, top_k 20, max_tokens 80K, 256K ctx, avg 5 runs. |
+| LiveCodeBench v6 | yes | LiveCodeBench contest problems | LiveCodeBench repo | source install with `uv pip install -e .`; local wrapper expects `lcb_runner` | `.venv-pr45005` when installed | Fix harness install/path before scoring. |
 | SWE-bench Verified / Pro / Multilingual | yes | SWE-bench issue/PR datasets | SWE-bench harness | source install with `pip install -e .`; Docker required for reproducible eval | not wired locally | Needs agent scaffold, not plain chat. Qwen card used internal bash + file-edit tools, temp 1.0, top_p 0.95, 200K context. |
 | HLE | yes | `cais/hle` / Center for AI Safety HLE | HLE repo | source repo with `pip install -r requirements.txt`; OpenAI-compatible eval | not wired locally | HLE guidance: at least 8192 completion tokens for reasoning models; temp defaults to 0 in their simple eval. |
 | AIME 2026 / HMMT Feb/Nov | yes | MathArena competition configs / HF MathArena datasets | MathArena | source repo; `uv` project or editable pip install | not wired locally | Prefer MathArena over lm-eval AIME for Qwen parity; it has final-answer configs for AIME 2026 and HMMT Feb 2026. |

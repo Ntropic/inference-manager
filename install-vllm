@@ -17,7 +17,7 @@ Options:
   --clean    Reset rootless Podman storage for the current user.
   --prune    Remove local localhost/vllm* containers/images and dangling images.
   --no-up    Build/install only; do not start the proxy.
-  --rebuild  Recreate .venv-runtime and reinstall vLLM/proxy image.
+  --rebuild  Recreate .venv-pr45005 and reinstall vLLM/proxy image.
   --precompiled
              Install editable vLLM using remote precompiled extensions.
   --local-wheel
@@ -240,9 +240,9 @@ torch_cuda_arch_list=$VLLM_TORCH_CUDA_ARCH_LIST"
 
 install_systemd_unit() {
   mkdir -p "$HOME/.config/systemd/user"
-  ln -sf "$SCRIPT_DIR/systemd/vllm-runtime.service" "$HOME/.config/systemd/user/vllm-runtime.service"
+  ln -sf "$SCRIPT_DIR/systemd/vllm-control.service" "$HOME/.config/systemd/user/vllm-control.service"
   systemctl --user daemon-reload
-  printf 'Installed user unit: %s\n' "$HOME/.config/systemd/user/vllm-runtime.service"
+  printf 'Installed user unit: %s\n' "$HOME/.config/systemd/user/vllm-control.service"
 }
 
 build_proxy_image() {
@@ -281,14 +281,18 @@ done
 need git
 need podman
 need podman-compose
+need python3
 need systemctl
 need uv
 
 source_env
+CONFIG_DIR="$(python3 -m control.config --install)"
+export VLLM_CONTROL_CONFIG_DIR="$CONFIG_DIR"
+printf 'Control config: %s\n' "$CONFIG_DIR"
 
 VLLM_SRC_DIR="$(abs_path "${VLLM_SRC_DIR:-../vllm-src-main}")"
 PROXY_IMAGE="${PROXY_IMAGE:-localhost/vllm-control-proxy:local}"
-RUNTIME_VENV_DIR="$(abs_path "${RUNTIME_VENV_DIR:-.venv-runtime}")"
+RUNTIME_VENV_DIR="$(abs_path "${RUNTIME_VENV_DIR:-.venv-pr45005}")"
 RUNTIME_PYTHON_VERSION="${RUNTIME_PYTHON_VERSION:-3.12}"
 RUNTIME_PYTHON="$RUNTIME_VENV_DIR/bin/python"
 VLLM_WHEELHOUSE_DIR="$(abs_path "${VLLM_WHEELHOUSE_DIR:-.wheelhouse/cuda}")"
