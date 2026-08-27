@@ -16,6 +16,7 @@ sys.modules.setdefault(
 )
 
 from control import downloader
+from control.checkpoint_manifest import MANIFEST_NAME
 from control.downloader import DownloadError, Downloader
 
 
@@ -36,12 +37,12 @@ def test_recorded_cache_path_promotes_snapshot_to_repo_dir(tmp_path) -> None:
     assert downloader._recorded_cache_path(str(snapshot)) == "models--org--model"
 
 
-def test_download_writes_tokenpruner_checkpoint_marker(tmp_path, monkeypatch) -> None:
+def test_download_writes_neutral_verified_checkpoint_manifest(tmp_path, monkeypatch) -> None:
     cache_root = tmp_path / "hf-cache"
     repo = cache_root / "models--org--model"
     snapshot = repo / "snapshots" / "abc"
     snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    (snapshot / "model.safetensors").write_bytes(b"weights")
 
     def fake_snapshot_download(**kwargs):
         assert kwargs["repo_id"] == "org/model"
@@ -54,27 +55,20 @@ def test_download_writes_tokenpruner_checkpoint_marker(tmp_path, monkeypatch) ->
         {"load_target": "org/model", "trust_remote_code": False}
     )
 
-    marker_path = repo / downloader.TOKENPRUNER_HF_DOWNLOAD_MARKER
+    marker_path = repo / MANIFEST_NAME
     marker = json.loads(marker_path.read_text(encoding="utf-8"))
     assert result["cache_paths"] == ["models--org--model"]
     assert marker == {
-        "allow_patterns": [
-            "*.json",
-            "*.safetensors",
-            "*.model",
-            "*.txt",
-            "README.md",
-        ],
+        "files": [{"path": "model.safetensors", "size": 7}],
         "kind": "checkpoint",
         "model": "org/model",
         "schema": 1,
         "snapshot_path": str(snapshot.resolve()),
-        "trust_remote_code": False,
     }
-    assert not (repo / f".{downloader.TOKENPRUNER_HF_DOWNLOAD_MARKER}.tmp").exists()
+    assert not (repo / f".{marker_path.name}.tmp").exists()
 
 
-def test_download_does_not_write_tokenpruner_marker_for_incomplete_snapshot(
+def test_download_does_not_write_manifest_for_incomplete_snapshot(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -91,7 +85,7 @@ def test_download_does_not_write_tokenpruner_marker_for_incomplete_snapshot(
     with pytest.raises(DownloadError, match="incomplete"):
         Downloader(tmp_path, cache_root, "").download({"load_target": "org/model"})
 
-    assert not (repo / downloader.TOKENPRUNER_HF_DOWNLOAD_MARKER).exists()
+    assert not (repo / MANIFEST_NAME).exists()
 
 
 def test_purge_removes_repo_cache_directory(tmp_path) -> None:

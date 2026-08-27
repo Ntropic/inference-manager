@@ -12,19 +12,15 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: ./install-vllm [--clean] [--prune] [--no-up] [--rebuild] [--precompiled|--local-wheel] [--yes]
+Usage: vllm-control install [--rebuild] [--no-start]
+
+Installs the checksum-pinned stock vLLM wheel into .venv-pr45005,
+installs/enables vllm-control.service, and normally restarts it.
+
 Options:
-  --clean    Reset rootless Podman storage for the current user.
-  --prune    Remove local localhost/vllm* containers/images and dangling images.
-  --no-up    Build/install only; do not start the proxy.
-  --rebuild  Recreate .venv-pr45005 and reinstall vLLM/proxy image.
-  --precompiled
-             Install editable vLLM using remote precompiled extensions.
-  --local-wheel
-             Build and install a local compiled wheel.
-  --yes      Do not prompt for --prune.
-  -h, --help Show this help text.
-Environment is read from .env.
+  --rebuild   Recreate the managed runtime venv before installing.
+  --no-start  Enable the service for boot, but do not start or restart it now.
+  -h, --help  Show this help text.
 EOF
 }
 
@@ -37,90 +33,25 @@ need() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
-ask() {
-  local prompt="$1" answer
-  if (( yes )); then
-    printf '%s [y/N]: y\n' "$prompt"
-    return 0
-  fi
-  read -r -p "$prompt [y/N]: " answer
-  [[ "$answer" == y || "$answer" == Y || "$answer" == yes || "$answer" == YES ]]
-}
-
 abs_path() {
   [[ "$1" == /* ]] && printf '%s\n' "$1" || printf '%s\n' "$SCRIPT_DIR/$1"
 }
 
-detect_cuda_arch_list() {
-  local caps
-  command -v nvidia-smi >/dev/null 2>&1 ||
-    die "VLLM_TORCH_CUDA_ARCH_LIST=auto requires nvidia-smi"
-  caps="$(
-    nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits |
-      awk 'match($0, /[0-9]+[.][0-9]+/) {print substr($0, RSTART, RLENGTH)}' |
-      sort -Vu |
-      paste -sd';' -
-  )"
-  [[ -n "$caps" ]] || die "could not detect GPU compute capability"
-  printf '%s\n' "$caps"
-}
-
-pip_install() {
-  local -a args
-  args=(--python "$RUNTIME_PYTHON")
-  [[ -n "$VLLM_WHEELHOUSE_DIR" && -d "$VLLM_WHEELHOUSE_DIR" ]] &&
-    args+=(--find-links "$VLLM_WHEELHOUSE_DIR")
-  args+=(--index-strategy unsafe-best-match)
-  args+=(--extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/${VLLM_WHEELHOUSE_CUDA_TAG}")
-  UV_LINK_MODE=copy uv pip install "${args[@]}" "$@"
-}
-
 source_env() {
-  local env_vllm_src_dir="${VLLM_SRC_DIR:-}"
   if [[ -f .env ]]; then
     set -a
     # shellcheck disable=SC1091
     . ./.env
     set +a
   fi
-  if [[ -n "$env_vllm_src_dir" ]]; then
-    VLLM_SRC_DIR="$env_vllm_src_dir"
-  fi
 }
 
-prune_artifacts() {
-  local containers images
-
-  containers="$(podman ps -a --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}' |
-    awk -F '\t' '$2 ~ /vllm/ || $3 ~ /^localhost\/vllm/ {print}')"
-  images="$(podman images -a --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Size}}' |
-    awk -F '\t' '$2 ~ /^localhost\/vllm/ {print}')"
-
-  printf 'Prune review: local vLLM containers marked REMOVE\n'
-  [[ -n "$containers" ]] && printf '%s\n' "$containers" | awk -F '\t' '{printf "  REMOVE container %s name=%s image=%s status=%s\n",$1,$2,$3,$4}' || printf '  none\n'
-
-  printf 'Prune review: local vLLM images marked REMOVE\n'
-  [[ -n "$images" ]] && printf '%s\n' "$images" | awk -F '\t' '{printf "  REMOVE image %s ref=%s:%s size=%s\n",$1,$2,$3,$4}' || printf '  none\n'
-
-  ask 'Remove the listed containers/images and dangling images?' || return 0
-
-  [[ -n "$containers" ]] && printf '%s\n' "$containers" | awk -F '\t' '{print $1}' | xargs -r podman rm -f
-  [[ -n "$images" ]] && printf '%s\n' "$images" | awk -F '\t' '{print $1}' | xargs -r podman rmi -f
-  podman image prune -f
-}
-
-check_source_clean() {
-  git -C "$VLLM_SRC_DIR" rev-parse --git-dir >/dev/null || die "not a git repo: $VLLM_SRC_DIR"
-  source_dirty="$(git -C "$VLLM_SRC_DIR" status --porcelain)"
-  [[ -z "$source_dirty" ]] || die "dirty vLLM source tree: $VLLM_SRC_DIR"
-}
-
-clean_source_artifacts() {
-  (
-    cd "$VLLM_SRC_DIR"
-    find vllm -name '*.so' -delete
-    rm -rf build dist vllm.egg-info
-  )
+pip_install() {
+  local -a args
+  args=(--python "$RUNTIME_PYTHON" --index-strategy unsafe-best-match)
+  [[ -d "$VLLM_WHEELHOUSE_DIR" ]] && args+=(--find-links "$VLLM_WHEELHOUSE_DIR")
+  args+=(--extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/${VLLM_CUDA_VARIANT}")
+  UV_LINK_MODE=copy uv pip install "${args[@]}" "$@"
 }
 
 ensure_runtime_venv() {
@@ -132,14 +63,6 @@ ensure_runtime_venv() {
   fi
 }
 
-install_runtime_deps() {
-  printf 'Installing runtime/build dependencies into %s\n' "$RUNTIME_VENV_DIR"
-  pip_install -r "$VLLM_SRC_DIR/requirements/build/cuda.txt"
-  pip_install -r "$VLLM_SRC_DIR/requirements/cuda.txt"
-  pin_runtime_packages
-  link_cuda_libs
-}
-
 pin_runtime_packages() {
   pip_install \
     'nvidia-cuda-runtime==13.0.96' \
@@ -147,220 +70,129 @@ pin_runtime_packages() {
     'nvidia-cuda-crt==13.0.88' \
     'nvidia-cuda-cccl==13.0.85' \
     'nvidia-nvvm==13.0.88'
-  pip_install 'fastapi==0.128.0' 'starlette==0.50.0'
 }
 
 link_cuda_libs() {
+  local nvrtc_builtins
   [[ -d "$PYTHON_CUDA_HOME/lib" ]] && ln -sfn lib "$PYTHON_CUDA_HOME/lib64"
   [[ -f "$PYTHON_CUDA_HOME/lib/libcudart.so.13" ]] &&
     ln -sfn libcudart.so.13 "$PYTHON_CUDA_HOME/lib/libcudart.so"
   [[ -f "$PYTHON_CUDA_HOME/lib/libnvrtc.so.13" ]] &&
     ln -sfn libnvrtc.so.13 "$PYTHON_CUDA_HOME/lib/libnvrtc.so"
-  [[ -f "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so.13.0" ]] &&
-    ln -sfn libnvrtc-builtins.so.13.0 "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so"
+  nvrtc_builtins="$(find "$PYTHON_CUDA_HOME/lib" -maxdepth 1 -type f \
+    -name 'libnvrtc-builtins.so.13.*' -printf '%f\n' | sort -V | tail -n 1)"
+  [[ -z "$nvrtc_builtins" ]] ||
+    ln -sfn "$nvrtc_builtins" "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so"
+}
+
+verify_wheel() {
+  local actual
+  [[ -f "$VLLM_WHEEL" ]] || die "missing verified wheel: $VLLM_WHEEL"
+  actual="$(sha256sum "$VLLM_WHEEL" | cut -d' ' -f1)"
+  [[ "$actual" == "$VLLM_WHEEL_SHA256" ]] ||
+    die "wheel checksum mismatch: expected $VLLM_WHEEL_SHA256, got $actual"
+}
+
+runtime_versions_match() {
+  local actual expected
+  [[ -x "$RUNTIME_PYTHON" ]] || return 1
+  expected='0.27.1|2.13.0+cu130|0.6.16.post3|0.6.16.post3|none'
+  actual="$("$RUNTIME_PYTHON" -c 'from importlib.metadata import PackageNotFoundError, version; names=("vllm", "torch", "flashinfer-python", "flashinfer-cubin"); values=[version(name) for name in names];
+try: values.append(version("flashinfer-jit-cache"))
+except PackageNotFoundError: values.append("none")
+print("|".join(values))' 2>/dev/null)" || return 1
+  [[ "$actual" == "$expected" ]]
 }
 
 install_runtime_vllm() {
-  local marker expected_marker wheel_dir wheel
-  local -a build_env
-  marker="$RUNTIME_VENV_DIR/.vllm-source-commit"
-  expected_marker="mode=$VLLM_INSTALL_MODE
-source=$source_commit
-precompiled_commit=${VLLM_PRECOMPILED_WHEEL_COMMIT:-}
-precompiled_location=${VLLM_PRECOMPILED_WHEEL_LOCATION:-}
-precompiled_variant=${VLLM_PRECOMPILED_WHEEL_VARIANT:-}
-cuda_home=$BUILD_CUDA_HOME
-torch_cuda_arch_list=$VLLM_TORCH_CUDA_ARCH_LIST"
+  local marker expected_marker
+  marker="$RUNTIME_VENV_DIR/.vllm-install"
+  expected_marker="mode=verified-wheel
+wheel=$(basename "$VLLM_WHEEL")
+wheel_sha256=$VLLM_WHEEL_SHA256
+cuda=$VLLM_CUDA_VARIANT
+flashinfer=$FLASHINFER_VERSION"
 
-  if (( ! rebuild )) && [[ -x "$RUNTIME_VENV_DIR/bin/vllm" && -f "$marker" ]] &&
-    [[ "$(cat "$marker")" == "$expected_marker" ]]; then
-    pin_runtime_packages
+  if (( ! rebuild )) && [[ -f "$marker" ]] &&
+    [[ "$(cat "$marker")" == "$expected_marker" ]] && runtime_versions_match; then
     link_cuda_libs
-    printf 'vLLM runtime already installed for commit %s\n' "$source_commit"
+    printf 'Managed vLLM runtime already matches verified wheel %s\n' \
+      "$(basename "$VLLM_WHEEL")"
     return 0
   fi
 
-  install_runtime_deps
-  if [[ "$VLLM_INSTALL_MODE" == precompiled ]]; then
-    printf 'Installing editable vLLM from %s with remote precompiled extensions\n' "$source_commit"
-    (
-      export VLLM_USE_PRECOMPILED=1
-      [[ -n "${VLLM_PRECOMPILED_WHEEL_COMMIT:-}" ]] &&
-        export VLLM_PRECOMPILED_WHEEL_COMMIT
-      [[ -n "${VLLM_PRECOMPILED_WHEEL_LOCATION:-}" ]] &&
-        export VLLM_PRECOMPILED_WHEEL_LOCATION
-      [[ -n "${VLLM_PRECOMPILED_WHEEL_VARIANT:-}" ]] &&
-        export VLLM_PRECOMPILED_WHEEL_VARIANT
-      pip_install --reinstall --torch-backend=auto --editable "$VLLM_SRC_DIR"
-    )
-    pin_runtime_packages
-    link_cuda_libs
-    printf '%s\n' "$expected_marker" > "$marker"
-    return 0
-  fi
-
-  need "$BUILD_CUDA_HOME/bin/nvcc"
-  printf 'Building host vLLM from local source %s\n' "$source_commit"
-  build_env=(
-    -u VLLM_USE_PRECOMPILED
-    -u VLLM_PRECOMPILED_WHEEL_COMMIT
-    -u VLLM_PRECOMPILED_WHEEL_LOCATION
-    -u VLLM_PRECOMPILED_WHEEL_VARIANT
-    CUDA_HOME="$BUILD_CUDA_HOME"
-    CUDA_PATH="$BUILD_CUDA_HOME"
-    CUDAToolkit_ROOT="$BUILD_CUDA_HOME"
-    CUDA_TOOLKIT_ROOT_DIR="$BUILD_CUDA_HOME"
-    CMAKE_CUDA_COMPILER="$BUILD_CUDA_HOME/bin/nvcc"
-    PATH="$BUILD_CUDA_HOME/bin:$PATH"
-    LD_LIBRARY_PATH="$BUILD_CUDA_LIB_DIR$HOST_COMPILER_LIB_PATH:${LD_LIBRARY_PATH:-}"
-    LIBRARY_PATH="$BUILD_CUDA_LIB_DIR$HOST_COMPILER_LIB_PATH:${LIBRARY_PATH:-}"
-    CC="$HOST_CC"
-    CXX="$HOST_CXX"
-    CUDAHOSTCXX="$HOST_CXX"
-    VLLM_TORCH_CUDA_ARCH_LIST="$VLLM_TORCH_CUDA_ARCH_LIST"
-    TORCH_CUDA_ARCH_LIST="$VLLM_TORCH_CUDA_ARCH_LIST"
-  )
-  [[ -n "$VLLM_CMAKE_CUDA_FLAGS" ]] && build_env+=(VLLM_CMAKE_CUDA_FLAGS="$VLLM_CMAKE_CUDA_FLAGS")
-  [[ -n "$BASE_BUILD_MAX_JOBS" ]] && build_env+=(MAX_JOBS="$BASE_BUILD_MAX_JOBS")
-  [[ -n "$BASE_BUILD_NVCC_THREADS" ]] && build_env+=(NVCC_THREADS="$BASE_BUILD_NVCC_THREADS")
-
-  wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/vllm-wheel.XXXXXX")"
-  (
-    cd "$VLLM_SRC_DIR"
-    env "${build_env[@]}" "$RUNTIME_PYTHON" setup.py bdist_wheel --dist-dir="$wheel_dir" --py-limited-api=cp38
-  )
-  wheel="$(find "$wheel_dir" -maxdepth 1 -name 'vllm-*.whl' -print -quit)"
-  [[ -n "$wheel" ]] || die "vLLM wheel build produced no wheel"
-  pip_install --reinstall --no-deps "$wheel"
+  (( rebuild )) || systemctl --user stop vllm-control.service || true
+  printf 'Installing stock vLLM wheel and standard FlashInfer %s\n' \
+    "$FLASHINFER_VERSION"
+  pip_install --torch-backend "$VLLM_CUDA_VARIANT" \
+    --reinstall-package vllm \
+    "$VLLM_WHEEL" \
+    "flashinfer-python==$FLASHINFER_VERSION" \
+    "$FLASHINFER_CUBIN_WHEEL_URL"
+  uv pip uninstall --python "$RUNTIME_PYTHON" flashinfer-jit-cache >/dev/null 2>&1 || true
   pin_runtime_packages
   link_cuda_libs
-  rm -rf "$wheel_dir"
+  runtime_versions_match || die "installed runtime versions do not match the pinned stack"
   printf '%s\n' "$expected_marker" > "$marker"
 }
 
 install_systemd_unit() {
+  local linger
   mkdir -p "$HOME/.config/systemd/user"
-  ln -sf "$SCRIPT_DIR/systemd/vllm-control.service" "$HOME/.config/systemd/user/vllm-control.service"
+  ln -sfn "$SCRIPT_DIR/systemd/vllm-control.service" \
+    "$HOME/.config/systemd/user/vllm-control.service"
   systemctl --user daemon-reload
-  printf 'Installed user unit: %s\n' "$HOME/.config/systemd/user/vllm-control.service"
-}
-
-build_proxy_image() {
-  local -a build_args
-  if (( ! rebuild )) && podman image exists "$PROXY_IMAGE"; then
-    return 0
+  systemctl --user enable vllm-control.service
+  linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
+  [[ "$linger" == yes ]] ||
+    printf 'warning: enable lingering for boot startup: loginctl enable-linger %s\n' "$(id -un)" >&2
+  if (( no_start )); then
+    printf 'Installed and enabled vllm-control.service; not started (--no-start).\n'
+  else
+    systemctl --user restart vllm-control.service
+    printf 'Installed, enabled, and restarted vllm-control.service.\n'
   fi
-  printf 'Building proxy image: %s\n' "$PROXY_IMAGE"
-  build_args=(--format docker -t "$PROXY_IMAGE" -f "$SCRIPT_DIR/control/Dockerfile")
-  (( rebuild )) && build_args+=(--no-cache)
-  podman build "${build_args[@]}" "$SCRIPT_DIR"
 }
 
-clean=0
-prune=0
-no_up=0
 rebuild=0
-yes=0
-install_mode_arg=""
-
+no_start=0
 while (($#)); do
   case "$1" in
-    --clean) clean=1 ;;
-    --prune) prune=1 ;;
-    --no-up) no_up=1 ;;
     --rebuild) rebuild=1 ;;
-    --precompiled) install_mode_arg=precompiled ;;
-    --local-wheel) install_mode_arg=local-wheel ;;
-    --yes) yes=1 ;;
+    --no-start) no_start=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
   shift
 done
 
-need git
-need podman
-need podman-compose
+need loginctl
 need python3
+need sha256sum
 need systemctl
 need uv
 
 source_env
 CONFIG_DIR="$(python3 -m control.config --install)"
 export VLLM_CONTROL_CONFIG_DIR="$CONFIG_DIR"
-printf 'Control config: %s\n' "$CONFIG_DIR"
-
-VLLM_SRC_DIR="$(abs_path "${VLLM_SRC_DIR:-../vllm-src-main}")"
-PROXY_IMAGE="${PROXY_IMAGE:-localhost/vllm-control-proxy:local}"
-RUNTIME_VENV_DIR="$(abs_path "${RUNTIME_VENV_DIR:-.venv-pr45005}")"
-RUNTIME_PYTHON_VERSION="${RUNTIME_PYTHON_VERSION:-3.12}"
+RUNTIME_VENV_DIR="$SCRIPT_DIR/.venv-pr45005"
+RUNTIME_PYTHON_VERSION=3.12
 RUNTIME_PYTHON="$RUNTIME_VENV_DIR/bin/python"
+VLLM_CUDA_VARIANT=cu130
 VLLM_WHEELHOUSE_DIR="$(abs_path "${VLLM_WHEELHOUSE_DIR:-.wheelhouse/cuda}")"
-VLLM_WHEELHOUSE_CUDA_TAG="${VLLM_WHEELHOUSE_CUDA_TAG:-cu130}"
 PYTORCH_CUDA_INDEX_BASE_URL="${PYTORCH_CUDA_INDEX_BASE_URL:-https://download.pytorch.org/whl}"
-VLLM_INSTALL_MODE="${install_mode_arg:-${VLLM_INSTALL_MODE:-precompiled}}"
-case "$VLLM_INSTALL_MODE" in
-  precompiled|local-wheel) ;;
-  *) die "VLLM_INSTALL_MODE must be precompiled or local-wheel" ;;
-esac
-VLLM_PRECOMPILED_WHEEL_COMMIT="${VLLM_PRECOMPILED_WHEEL_COMMIT:-}"
-VLLM_PRECOMPILED_WHEEL_LOCATION="${VLLM_PRECOMPILED_WHEEL_LOCATION:-}"
-VLLM_PRECOMPILED_WHEEL_VARIANT="${VLLM_PRECOMPILED_WHEEL_VARIANT:-}"
-VLLM_TORCH_CUDA_ARCH_LIST="${VLLM_TORCH_CUDA_ARCH_LIST:-auto}"
-if [[ "$VLLM_TORCH_CUDA_ARCH_LIST" == auto ]]; then
-  VLLM_TORCH_CUDA_ARCH_LIST="$(detect_cuda_arch_list)"
-fi
-VLLM_CMAKE_CUDA_FLAGS="${VLLM_CMAKE_CUDA_FLAGS:-}"
-BASE_BUILD_MAX_JOBS="${BASE_BUILD_MAX_JOBS:-}"
-BASE_BUILD_NVCC_THREADS="${BASE_BUILD_NVCC_THREADS:-}"
-CONDA_GCC11_DIR="$(abs_path "${CONDA_GCC11_DIR:-.conda-gcc11}")"
-if [[ -z "${HOST_CC:-}" && -x "$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-gcc" ]]; then
-  HOST_CC="$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-gcc"
-else
-  HOST_CC="${HOST_CC:-/usr/bin/gcc-15}"
-fi
-if [[ -z "${HOST_CXX:-}" && -x "$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-g++" ]]; then
-  HOST_CXX="$CONDA_GCC11_DIR/bin/x86_64-conda-linux-gnu-g++"
-else
-  HOST_CXX="${HOST_CXX:-/usr/bin/g++-15}"
-fi
-HOST_COMPILER_LIB_PATH=""
-[[ "$HOST_CC" == "$CONDA_GCC11_DIR/"* ]] && HOST_COMPILER_LIB_PATH=":$CONDA_GCC11_DIR/lib"
+VLLM_WHEEL="$SCRIPT_DIR/run/builds/official-v0271/vllm-0.27.1-cp38-abi3-manylinux_2_28_x86_64.whl"
+VLLM_WHEEL_SHA256=98e9fc2a1ed8549a733c9d1b242e2002b82367da9e29e37801761438cb3a2670
+FLASHINFER_VERSION=0.6.16.post3
+FLASHINFER_CUBIN_WHEEL_URL='https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.16.post3/flashinfer_cubin-0.6.16.post3-py3-none-any.whl#sha256=c79fba990aee2a7c7ef64208bb65900e45fe23c3a223f3dfc21eef225f43cba2'
 PYTHON_CUDA_HOME="$RUNTIME_VENV_DIR/lib/python3.12/site-packages/nvidia/cu13"
-BUILD_CUDA_HOME="${BUILD_CUDA_HOME:-${CUDA_HOME:-$PYTHON_CUDA_HOME}}"
-BUILD_CUDA_LIB_DIR="${BUILD_CUDA_LIB_DIR:-$BUILD_CUDA_HOME/lib64}"
-[[ -d "$BUILD_CUDA_LIB_DIR" ]] || BUILD_CUDA_LIB_DIR="$BUILD_CUDA_HOME/lib"
 
-need "$HOST_CC"
-need "$HOST_CXX"
-
-mkdir -p hf-cache run
-
-if (( clean )); then
-  podman-compose down --remove-orphans || true
-  podman system reset -f
+mkdir -p run
+verify_wheel
+printf 'Verified wheel: %s\n' "$(basename "$VLLM_WHEEL")"
+if (( rebuild )); then
+  systemctl --user stop vllm-control.service || true
 fi
-
-if (( prune )); then
-  prune_artifacts
-fi
-
-clean_source_artifacts
-check_source_clean
-source_branch="$(git -C "$VLLM_SRC_DIR" rev-parse --abbrev-ref HEAD)"
-source_commit="$(git -C "$VLLM_SRC_DIR" rev-parse HEAD)"
-printf 'vLLM source: branch=%s commit=%s\n' "$source_branch" "$source_commit"
-printf 'Install mode: %s\n' "$VLLM_INSTALL_MODE"
-printf 'CUDA arch list: %s\n' "$VLLM_TORCH_CUDA_ARCH_LIST"
-
 ensure_runtime_venv
 install_runtime_vllm
 install_systemd_unit
-build_proxy_image
-
-if (( no_up )); then
-  printf 'Build/install complete. Proxy not started (--no-up).\n'
-  exit 0
-fi
-
-podman-compose up -d proxy

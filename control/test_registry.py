@@ -5,6 +5,7 @@ import json
 import pytest
 import yaml
 
+from .checkpoint_manifest import write_checkpoint_manifest
 from .registry import Registry, RegistryError
 
 
@@ -78,7 +79,6 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
             {
                 "backend_defaults": {"vllm": {
                     "vision_device": "cpu",
-                    "vllm_patches": ["qwen_mtp_shared_weights"],
                     "args": {
                         "kv-cache-dtype": "fp8_e4m3", "max-num-seqs": 32,
                         "max-num-batched-tokens": 8192, "gpu-memory-utilization": 0.8,
@@ -95,7 +95,6 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
                         "backend": "vllm",
                         "load_target": "org/large",
                         "vision_device": None,
-                        "vllm_patches": [],
                         "args": {"max-model-len": 32768, "max-num-seqs": 2, "enable-chunked-prefill": False},
                     },
                 },
@@ -120,9 +119,7 @@ def test_models_inherit_defaults_and_can_override(tmp_path) -> None:
     assert large["args"]["max-num-seqs"] == 2
     assert large["args"]["enable-chunked-prefill"] is False
     assert base["vision_device"] == "cpu"
-    assert base["vllm_patches"] == ["qwen_mtp_shared_weights"]
     assert large["vision_device"] is None
-    assert large["vllm_patches"] == []
 
 
 def test_model_max_len_keeps_inherited_and_model_gpu_budgets(tmp_path) -> None:
@@ -223,7 +220,8 @@ def test_response_payload_adds_served_names_from_model_name(tmp_path) -> None:
 def test_response_payload_recognizes_absolute_local_model(tmp_path) -> None:
     model_path = tmp_path / "pruned"
     model_path.mkdir()
-    (model_path / "weights.bin").write_bytes(b"weights")
+    (model_path / "model.safetensors").write_bytes(b"weights")
+    write_checkpoint_manifest(model_path, model="pruned", snapshot_path=model_path)
     models_path = tmp_path / "models.yaml"
     models_path.write_text(
         yaml.safe_dump({"models": {"pruned": {
@@ -237,7 +235,7 @@ def test_response_payload_recognizes_absolute_local_model(tmp_path) -> None:
     assert record["cache"]["exists"] is True
     assert record["cache"]["complete"] is True
     assert record["cache"]["path"] == str(model_path)
-    assert record["cache"]["bytes"] == len(b"weights")
+    assert record["cache"]["bytes"] == len(b"weights") + (model_path / "hf_checkpoint_manifest.json").stat().st_size
 
 
 def test_resolve_request_profile_maps_virtual_name(tmp_path) -> None:

@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 import yaml
 
+from control.cli.profile import metric_label_values
 from control.config import find_config_dir
 
 
@@ -219,11 +220,137 @@ def cmd_current(_: argparse.Namespace) -> int:
     return 0
 
 
+GPU_KV_USAGE_METRIC = "vllm:kv_cache_usage_perc"
+CPU_KV_OCCUPANCY_METRIC = "vllm:kv_offload_cpu_cache_occupancy_perc"
+CPU_KV_BUSY_METRIC = "vllm:kv_offload_cpu_cache_usage_perc"
+CPU_KV_READ_METRIC = "vllm:kv_offload_cpu_cache_read_usage_perc"
+CPU_KV_WRITE_METRIC = "vllm:kv_offload_cpu_cache_write_usage_perc"
+
+
+def read_backend_metrics() -> str:
+    try:
+        response = requests.get(read_control_url() + "/metrics", timeout=5)
+        response.raise_for_status()
+        return response.text
+    except requests.RequestException:
+        return ""
+
+
+def prometheus_value(text: str, name: str, *, total: bool = False) -> float | None:
+    values = []
+    for raw_line in text.splitlines():
+        fields = raw_line.strip().rsplit(None, 1)
+        if len(fields) != 2 or fields[0].split("{", 1)[0] != name:
+            continue
+        try:
+            value = float(fields[1])
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            values.append(value)
+    if not values:
+        return None
+    return sum(values) if total else max(values)
+
+
+def _float(value: object) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def format_info(payload: dict, metrics: str) -> list[str]:
+    launch = payload.get("backend_launch_status") or {}
+    record = payload.get("record") or {}
+    memory = launch.get("memory_profile") or {}
+    args = launch.get("args") if isinstance(launch.get("args"), dict) else record.get("args") or {}
+    model = payload.get("active_model") or payload.get("selected_model") or "none"
+    backend = str(payload.get("backend_status") or "unknown")
+    state = launch.get("state")
+    if state and state != backend:
+        backend += f" ({state})"
+    lines = [f"Model: {model}", f"Backend: {backend}"]
+
+    gpu_total = _float(memory.get("allocated_kv_cache_gib") or memory.get("available_kv_cache_gib"))
+    gpu_tokens = max(
+        (
+            int(value)
+            for value in metric_label_values(
+                metrics, "vllm:cache_config_info", "kv_cache_size_tokens"
+            )
+            if value.isdigit()
+        ),
+        default=None,
+    )
+    gpu_usage = prometheus_value(metrics, GPU_KV_USAGE_METRIC)
+    if gpu_total is not None and gpu_usage is not None:
+        gpu_line = (
+            f"GPU KV cache: {gpu_total * gpu_usage:.2f}/{gpu_total:.2f} GiB "
+            f"occupied ({gpu_usage * 100:.1f}%)"
+        )
+    elif gpu_total is not None:
+        gpu_line = f"GPU KV cache: {gpu_total:.2f} GiB total (live occupancy unavailable)"
+    elif gpu_usage is not None:
+        gpu_line = f"GPU KV cache: {gpu_usage * 100:.1f}% occupied (total unavailable)"
+    else:
+        gpu_line = "GPU KV cache: unavailable"
+    if gpu_tokens is not None:
+        gpu_line += f"; capacity {gpu_tokens:,} tokens"
+    lines.append(gpu_line)
+
+    cpu_total = _float(args.get("kv-offloading-size"))
+    if not cpu_total or cpu_total <= 0:
+        lines.append("CPU KV offload: disabled")
+        return lines
+    cpu_tokens = (
+        round(gpu_tokens * cpu_total / gpu_total)
+        if gpu_tokens is not None and gpu_total is not None and gpu_total > 0
+        else None
+    )
+    cpu_usage = prometheus_value(metrics, CPU_KV_OCCUPANCY_METRIC)
+    if cpu_usage is None:
+        cpu_line = f"CPU KV offload: {cpu_total:.2f} GiB configured (live occupancy unavailable)"
+    else:
+        cpu_line = (
+            f"CPU KV offload: {cpu_total * cpu_usage:.2f}/{cpu_total:.2f} GiB "
+            f"occupied ({cpu_usage * 100:.1f}%)"
+        )
+    if cpu_tokens is not None:
+        cpu_line += f"; capacity ~{cpu_tokens:,} tokens"
+    lines.append(cpu_line)
+
+    busy = prometheus_value(metrics, CPU_KV_BUSY_METRIC)
+    read = prometheus_value(metrics, CPU_KV_READ_METRIC)
+    write = prometheus_value(metrics, CPU_KV_WRITE_METRIC)
+    if busy is not None:
+        detail = f"{cpu_total * busy:.2f} GiB pinned ({busy * 100:.1f}%"
+        if read is not None and write is not None:
+            detail += f"; read {read * 100:.1f}%, write {write * 100:.1f}%"
+        lines.append(f"CPU transfer pressure: {detail})")
+
+    loaded = prometheus_value(metrics, "vllm:kv_offload_load_bytes_total", total=True)
+    stored = prometheus_value(metrics, "vllm:kv_offload_store_bytes_total", total=True)
+    if loaded is not None or stored is not None:
+        lines.append(
+            f"KV transferred: {human_bytes(stored or 0)} GPU→CPU, "
+            f"{human_bytes(loaded or 0)} CPU→GPU"
+        )
+    return lines
+
+
+def cmd_info(_: argparse.Namespace) -> int:
+    payload = request("GET", "/control/models/current")
+    print("\n".join(format_info(payload, read_backend_metrics())))
+    return 0
+
+
 MONITOR_RE = re.compile(
     r"INFO \S+ (?P<time>\d\d:\d\d:\d\d).*"
     r"Avg prompt throughput: (?P<prefill>[\d.]+) tokens/s, "
     r"Avg generation throughput: (?P<generation>[\d.]+) tokens/s, "
     r"Running: (?P<active>\d+) reqs, Waiting: (?P<queued>\d+) reqs, "
+    r"(?:Deferred: \d+ reqs, )?"
     r"GPU KV cache usage: (?P<kv>[\d.]+)%, "
     r"Prefix cache hit rate: (?P<prefix>[\d.]+)%"
 )
@@ -242,23 +369,57 @@ SERVICE_FAILURE_RE = re.compile(
 KERNEL_NUMBER_RE = re.compile(r"(?<![A-Za-z_])(?:0x[0-9a-fA-F]+|-?\d+)(?![A-Za-z_])")
 
 
-def format_monitor_line(line: str) -> str | None:
+def monitor_kv_sample(metrics: str, sampled_at: float) -> tuple[float, float | None]:
+    usage = prometheus_value(metrics, GPU_KV_USAGE_METRIC)
+    capacity = max(
+        (
+            int(value)
+            for value in metric_label_values(metrics, "vllm:cache_config_info", "kv_cache_size_tokens")
+            if value.isdigit()
+        ),
+        default=None,
+    )
+    occupied = usage * capacity if usage is not None and capacity is not None else None
+    return sampled_at, occupied
+
+
+def monitor_kv_fill_rate(
+    previous: tuple[float, float | None] | None,
+    current: tuple[float, float | None],
+) -> float | None:
+    if previous is None or previous[1] is None or current[1] is None:
+        return None
+    elapsed = current[0] - previous[0]
+    return max(0.0, (current[1] - previous[1]) / elapsed) if elapsed > 0 else None
+
+
+def format_monitor_line(
+    line: str,
+    cpu_kv_usage: float | None = None,
+    kv_fill_rate: float | None = None,
+) -> str | None:
     match = MONITOR_RE.search(line)
     if not match:
         return None
     values = match.groupdict()
+    cpu_kv = f"{cpu_kv_usage * 100:8.1f}" if cpu_kv_usage is not None else f"{'-':>8}"
+    kv_fill = f"{kv_fill_rate:13.1f}" if kv_fill_rate is not None else f"{'-':>13}"
     return (
         f"{values['time']:<8} │ {float(values['prefill']):13.1f} │ "
+        f"{kv_fill} │ "
         f"{float(values['generation']):16.1f} │ {values['active']:>6} │ "
-        f"{values['queued']:>6} │ {float(values['kv']):5.1f} │ "
+        f"{values['queued']:>6} │ {float(values['kv']):8.1f} │ "
+        f"{cpu_kv} │ "
         f"{float(values['prefix']):8.1f}"
     )
 
 
 def cmd_monitor(_: argparse.Namespace) -> int:
     print(
-        f"{'TIME':<8} │ {'PREFILL tok/s':>13} │ {'GENERATION tok/s':>16} │ "
-        f"{'ACTIVE':>6} │ {'QUEUED':>6} │ {'KV %':>5} │ {'PREFIX %':>8}",
+        f"{'TIME':<8} │ {'PREFILL tok/s':>13} │ {'KV FILL tok/s':>13} │ "
+        f"{'GENERATION tok/s':>16} │ "
+        f"{'ACTIVE':>6} │ {'QUEUED':>6} │ {'GPU KV %':>8} │ {'CPU KV %':>8} │ "
+        f"{'PREFIX %':>8}",
         flush=True,
     )
     process = subprocess.Popen(
@@ -266,10 +427,18 @@ def cmd_monitor(_: argparse.Namespace) -> int:
         stdout=subprocess.PIPE,
         text=True,
     )
+    previous_kv_sample = None
     try:
         assert process.stdout is not None
         for line in process.stdout:
-            if formatted := format_monitor_line(line):
+            if not MONITOR_RE.search(line):
+                continue
+            metrics = read_backend_metrics()
+            cpu_kv_usage = prometheus_value(metrics, CPU_KV_OCCUPANCY_METRIC)
+            kv_sample = monitor_kv_sample(metrics, time.monotonic())
+            kv_fill_rate = monitor_kv_fill_rate(previous_kv_sample, kv_sample)
+            previous_kv_sample = kv_sample
+            if formatted := format_monitor_line(line, cpu_kv_usage, kv_fill_rate):
                 print(formatted, flush=True)
     except KeyboardInterrupt:
         return 0
@@ -511,6 +680,54 @@ def cmd_crash_watch(args: argparse.Namespace) -> int:
 
 def cmd_completion(args: argparse.Namespace) -> int:
     print((ROOT / "completions" / f"vllm-control.{args.shell}").read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def cmd_install(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="vllm-control install")
+    parser.add_argument(
+        "--backend",
+        action="append",
+        choices=("vllm", "llama.cpp"),
+        default=[],
+        help="Backend to install; repeat to install both",
+    )
+    parser.add_argument("--all", action="store_true", help="Install every supported backend")
+    parser.add_argument("--rebuild", action="store_true", help="Rebuild selected backends")
+    parser.add_argument("--no-start", action="store_true", help="Do not restart the control service")
+    args = parser.parse_args(argv)
+    if args.all and args.backend:
+        parser.error("--all cannot be combined with --backend")
+
+    backends = list(dict.fromkeys(args.backend))
+    if args.all:
+        backends = ["vllm", "llama.cpp"]
+    elif not backends:
+        if not sys.stdin.isatty():
+            parser.error("choose --backend (repeatable) or --all when input is not interactive")
+        print("Select backends to install:")
+        print("  1) vLLM")
+        print("  2) llama.cpp")
+        answer = input("Selection [1,2]: ").strip() or "1,2"
+        choices = {"1": "vllm", "2": "llama.cpp", "vllm": "vllm", "llama.cpp": "llama.cpp"}
+        try:
+            backends = list(dict.fromkeys(choices[item.strip()] for item in answer.split(",")))
+        except KeyError:
+            parser.error("selection must contain 1, 2, vllm, or llama.cpp")
+
+    installers = {
+        "vllm": ROOT / "install-vllm",
+        "llama.cpp": ROOT / "install-llama-cpp",
+    }
+    for index, backend in enumerate(backends):
+        command = [str(installers[backend])]
+        if args.rebuild:
+            command.append("--rebuild")
+        if args.no_start or index < len(backends) - 1:
+            command.append("--no-start")
+        result = subprocess.run(command, check=False)
+        if result.returncode:
+            return result.returncode
     return 0
 
 
@@ -1961,6 +2178,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("ls").set_defaults(func=cmd_ls)
     subparsers.add_parser("current").set_defaults(func=cmd_current)
+    subparsers.add_parser("install", help="Install supported inference backends")
+    subparsers.add_parser("info", help="Show live GPU and CPU KV-cache usage").set_defaults(func=cmd_info)
     subparsers.add_parser("monitor", help="Stream vLLM throughput and cache usage").set_defaults(func=cmd_monitor)
     crash_logs = subparsers.add_parser(
         "crash-logs", help="Collect and compact privileged NVIDIA kernel logs"
@@ -2096,6 +2315,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["__complete-models"]:
         return print_model_names()
+    if argv and argv[0] == "install":
+        return cmd_install(argv[1:])
     if argv and argv[0] == "profile":
         from control.cli import profile
 

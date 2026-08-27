@@ -1,26 +1,16 @@
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 from typing import Any
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
+from .checkpoint_manifest import write_checkpoint_manifest
+
 
 class DownloadError(RuntimeError):
     pass
-
-
-TOKENPRUNER_HF_DOWNLOAD_MARKER = "tokenpruner_hf_download.json"
-TOKENPRUNER_HF_MARKER_SCHEMA = 1
-TOKENPRUNER_CHECKPOINT_ALLOW_PATTERNS = (
-    "*.json",
-    "*.safetensors",
-    "*.model",
-    "*.txt",
-    "README.md",
-)
 
 
 class Downloader:
@@ -61,33 +51,19 @@ class Downloader:
             raise DownloadError(f"Hugging Face download is incomplete: {incomplete}")
         return repo_path
 
-    def _write_tokenpruner_checkpoint_marker(
+    def _write_checkpoint_manifest(
         self,
         *,
         model: str,
-        trust_remote_code: bool,
         snapshot_path: str,
     ) -> None:
         repo_path = self._verified_snapshot_repo_path(snapshot_path)
         snapshot = Path(snapshot_path).resolve()
-        allow_patterns = list(TOKENPRUNER_CHECKPOINT_ALLOW_PATTERNS)
-        if trust_remote_code:
-            allow_patterns.append("*.py")
-        marker = {
-            "schema": TOKENPRUNER_HF_MARKER_SCHEMA,
-            "model": model,
-            "kind": "checkpoint",
-            "trust_remote_code": trust_remote_code,
-            "allow_patterns": allow_patterns,
-            "snapshot_path": str(snapshot),
-        }
-        marker_path = repo_path / TOKENPRUNER_HF_DOWNLOAD_MARKER
-        tmp_path = marker_path.with_name(f".{marker_path.name}.tmp")
-        tmp_path.write_text(
-            json.dumps(marker, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        write_checkpoint_manifest(
+            repo_path,
+            model=model,
+            snapshot_path=snapshot,
         )
-        tmp_path.replace(marker_path)
 
     def download(self, record: dict[str, Any]) -> dict[str, Any]:
         self.cache_root.mkdir(parents=True, exist_ok=True)
@@ -116,6 +92,10 @@ class Downloader:
                 )
                 details["cache_paths"].append(self._recorded_cache_path(model_path))
                 details["selected_file"] = filename
+                self._write_checkpoint_manifest(
+                    model=repo_id,
+                    snapshot_path=str(Path(model_path).parent),
+                )
                 tokenizer = (record.get("args") or {}).get("tokenizer")
                 if tokenizer:
                     tokenizer_path = snapshot_download(
@@ -131,9 +111,8 @@ class Downloader:
                     token=token,
                 )
                 details["cache_paths"].append(self._recorded_cache_path(snapshot_path))
-                self._write_tokenpruner_checkpoint_marker(
+                self._write_checkpoint_manifest(
                     model=record["load_target"],
-                    trust_remote_code=bool((record.get("args") or {}).get("trust-remote-code")),
                     snapshot_path=snapshot_path,
                 )
         except Exception as exc:  # noqa: BLE001

@@ -1,13 +1,14 @@
 # Native vLLM Runtime
 
 The control daemon and its packaged vLLM child run directly on the host under
-one systemd user service. The runtime does not use a custom vLLM image,
-Compose, or the sibling source checkout.
+one systemd user service. The runtime does not use a custom vLLM image or
+Compose. The sibling source checkout is used only to build the installed
+wheel.
 
 ```mermaid
 flowchart LR
     client[OpenAI-compatible client] -->|0.0.0.0:8000| control[systemd user service<br/>control daemon]
-    control -->|/v1/*| backend[vLLM 0.27.1 child<br/>.venv-pr45005<br/>127.0.0.1:8001]
+    control -->|/v1/*| backend[pinned SM120 vLLM child<br/>.venv-pr45005<br/>127.0.0.1:8001]
     config[.config/models.yaml<br/>default_model<br/>benchmarks/<br/>monkey-patches/] -->|configures| control
     config -->|selected patches| backend
     control -->|starts and reloads| backend
@@ -71,6 +72,3 @@ run loads slower than normal. Avoid broad filters such as `cutlass`. It overwrit
 `run/compute-sanitizer.log` on each run and caps output at 100 error reports;
 it does not log successful CUDA calls. The attached crash watcher still retains
 only five seconds before and three seconds after failure.
-
-Do not run the legacy Compose stack alongside this service because it uses
-the same public port.

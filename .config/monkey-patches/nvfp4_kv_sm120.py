@@ -1,5 +1,5 @@
-# Source port: https://github.com/hikarioyama/vllm-nvfp4-kv-sm120/commit/f6156ee3b22b24885a52c02bdafb34a9c201fe86 with routing from PR https://github.com/vllm-project/vllm/pull/50288; deviations: retains vLLM's swizzled V scales and de-swizzles them in an isolated FlashInfer overlay, and requires HND on SM120 because these kernels use HND cache addressing.
-"""SM120 NVFP4 KV via FlashInfer FA2 prefill and XQA decode.
+# Source port: https://github.com/hikarioyama/vllm-nvfp4-kv-sm120/commit/f6156ee3b22b24885a52c02bdafb34a9c201fe86 with routing from PR https://github.com/vllm-project/vllm/pull/50288; deviations: retains vLLM's swizzled V scales and de-swizzles them in an isolated FlashInfer overlay, requires HND, and uses FA2 for both prefill and decode.
+"""SM120 NVFP4 KV via FlashInfer FA2 prefill and decode.
 
 Runtime adaptation of https://github.com/hikarioyama/vllm-nvfp4-kv-sm120
 (commit f6156ee), with the phase routing from
@@ -161,9 +161,9 @@ def _install_vllm_wiring(module, fi_utils) -> None:
 
     @wraps(original_trtllm)
     def supports_trtllm_attention(is_prefill: bool = False) -> bool:
-        # SM120 has no TRT-LLM generated prefill cubin. FlashInfer's shared
-        # API does have the SM120 XQA decode kernel, however.
-        return not is_prefill if enabled() else original_trtllm(is_prefill=is_prefill)
+        # NVFP4 on SM120 is served entirely by FA2. XQA/trtllm-gen cannot
+        # consume this patched paged-cache representation.
+        return False if enabled() else original_trtllm(is_prefill=is_prefill)
 
     fi_utils.supports_trtllm_attention = supports_trtllm_attention
     module.supports_trtllm_attention = supports_trtllm_attention
@@ -197,6 +197,8 @@ def _install_vllm_wiring(module, fi_utils) -> None:
             module.supports_trtllm_attention = old
         if is_sm120() and self.is_kvcache_nvfp4:
             self.kv_cache_dtype = module.torch.uint8
+            self.use_trtllm_decode_attention = False
+            self.flashinfer_trtllm_api_decode_kernel = None
 
     original_q_dtype = builder.get_q_data_type
 
@@ -208,6 +210,19 @@ def _install_vllm_wiring(module, fi_utils) -> None:
 
     builder.__init__ = builder_init
     builder.get_q_data_type = get_q_data_type
+
+    original_cudagraph_support = builder.get_cudagraph_support
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        cache = getattr(vllm_config, "cache_config", None)
+        dtype = getattr(cache, "cache_dtype", None)
+        dtype = getattr(dtype, "value", dtype)
+        if is_sm120() and dtype == "nvfp4":
+            return module.AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return original_cudagraph_support(vllm_config, kv_cache_spec)
+
+    builder.get_cudagraph_support = get_cudagraph_support
     builder.build = _rewrite(
         builder.build,
         [
@@ -246,16 +261,6 @@ def _install_vllm_wiring(module, fi_utils) -> None:
         ],
     )
 
-    original_decode_kernel = builder._get_flashinfer_trtllm_api_decode_kernel
-
-    @staticmethod
-    def get_decode_kernel():
-        if is_sm120():
-            return module.FlashInferDecodeKernel.XQA
-        return original_decode_kernel()
-
-    builder._get_flashinfer_trtllm_api_decode_kernel = get_decode_kernel
-
     original_impl_init = impl.__init__
 
     @wraps(original_impl_init)
@@ -265,6 +270,9 @@ def _install_vllm_wiring(module, fi_utils) -> None:
             self._nvfp4_fp8_out = None
 
     impl.__init__ = impl_init
+    module.nvfp4_split_data_scale = module.torch._dynamo.disable(
+        module.nvfp4_split_data_scale
+    )
     impl.forward = _rewrite(
         impl.forward,
         [

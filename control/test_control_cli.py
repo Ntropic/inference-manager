@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import runpy
@@ -22,6 +23,61 @@ def test_completion_lists_local_model_names(tmp_path, monkeypatch, capsys) -> No
 
     assert CONTROL["main"](["__complete-models"]) == 0
     assert capsys.readouterr().out == "model:a\nmodel:b\n"
+
+
+def test_install_delegates_to_installer(monkeypatch) -> None:
+    seen = {}
+
+    def run(command, *, check):
+        seen["command"] = command
+        seen["check"] = check
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(CONTROL["subprocess"], "run", run)
+    assert CONTROL["main"](
+        ["install", "--backend", "vllm", "--rebuild", "--no-start"]
+    ) == 7
+    assert seen == {
+        "command": [str(CONTROL["ROOT"] / "install-vllm"), "--rebuild", "--no-start"],
+        "check": False,
+    }
+
+
+def test_install_all_dispatches_each_backend_and_restarts_once(monkeypatch) -> None:
+    commands = []
+
+    def run(command, *, check):
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(CONTROL["subprocess"], "run", run)
+
+    assert CONTROL["main"](["install", "--all", "--rebuild"]) == 0
+    assert commands == [
+        [str(CONTROL["ROOT"] / "install-vllm"), "--rebuild", "--no-start"],
+        [str(CONTROL["ROOT"] / "install-llama-cpp"), "--rebuild"],
+    ]
+
+
+def test_install_interactively_selects_llama_cpp(monkeypatch) -> None:
+    class TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    commands = []
+    monkeypatch.setattr(CONTROL["sys"], "stdin", TTY("2\n"))
+    monkeypatch.setattr(
+        CONTROL["subprocess"],
+        "run",
+        lambda command, *, check: (
+            commands.append(command) or SimpleNamespace(returncode=0)
+        ),
+    )
+
+    assert CONTROL["main"](["install", "--no-start"]) == 0
+    assert commands == [
+        [str(CONTROL["ROOT"] / "install-llama-cpp"), "--no-start"]
+    ]
 
 
 def test_ls_distinguishes_selected_from_loaded(capsys, monkeypatch) -> None:
@@ -53,9 +109,72 @@ def test_monitor_line_is_compact() -> None:
         "Prefix cache hit rate: 0.0%"
     )
     assert CONTROL["format_monitor_line"](line) == (
-        "12:21:31 │           0.0 │             93.0 │      1 │ "
-        "     0 │  27.7 │      0.0"
+        "12:21:31 │           0.0 │             - │             93.0 │      1 │ "
+        "     0 │     27.7 │        - │      0.0"
     )
+    assert CONTROL["format_monitor_line"](line, 0.625, 2048.0) == (
+        "12:21:31 │           0.0 │        2048.0 │             93.0 │      1 │ "
+        "     0 │     27.7 │     62.5 │      0.0"
+    )
+    assert CONTROL["format_monitor_line"](
+        line.replace("Waiting: 0 reqs,", "Waiting: 0 reqs, Deferred: 2 reqs,")
+    )
+
+
+def test_monitor_kv_fill_rate_exposes_hidden_prompt_work() -> None:
+    metrics = '\n'.join([
+        'vllm:kv_cache_usage_perc{engine="0"} 0.5',
+        'vllm:cache_config_info{engine="0",kv_cache_size_tokens="500000"} 1',
+    ])
+    previous = CONTROL["monitor_kv_sample"](metrics.replace("0.5", "0.4"), 10.0)
+    current = CONTROL["monitor_kv_sample"](metrics, 20.0)
+
+    assert CONTROL["monitor_kv_fill_rate"](previous, current) == 5000.0
+
+
+def test_info_reports_gpu_and_cpu_kv_capacity_and_usage() -> None:
+    payload = {
+        "active_model": "qwen",
+        "backend_status": "ready",
+        "record": {"args": {"kv-offloading-size": 4}},
+        "backend_launch_status": {
+            "state": "running",
+            "args": {"kv-offloading-size": 16},
+            "memory_profile": {"allocated_kv_cache_gib": 8},
+        },
+    }
+    metrics = "\n".join([
+        'vllm:kv_cache_usage_perc{engine="0"} 0.25',
+        'vllm:kv_offload_cpu_cache_occupancy_perc{engine="0"} 0.5',
+        'vllm:kv_offload_cpu_cache_usage_perc{engine="0"} 0.125',
+        'vllm:kv_offload_cpu_cache_read_usage_perc{engine="0"} 0.05',
+        'vllm:kv_offload_cpu_cache_write_usage_perc{engine="0"} 0.075',
+        'vllm:kv_offload_store_bytes_total{engine="0"} 2147483648',
+        'vllm:kv_offload_load_bytes_total{engine="0"} 1073741824',
+        'vllm:cache_config_info{engine="0",kv_cache_size_tokens="400000"} 1',
+    ])
+
+    assert CONTROL["format_info"](payload, metrics) == [
+        "Model: qwen",
+        "Backend: ready (running)",
+        "GPU KV cache: 2.00/8.00 GiB occupied (25.0%); capacity 400,000 tokens",
+        "CPU KV offload: 8.00/16.00 GiB occupied (50.0%); capacity ~800,000 tokens",
+        "CPU transfer pressure: 2.00 GiB pinned (12.5%; read 5.0%, write 7.5%)",
+        "KV transferred: 2.0GiB GPU→CPU, 1.0GiB CPU→GPU",
+    ]
+
+
+def test_prometheus_value_distinguishes_missing_and_sums_counters() -> None:
+    metrics = "\n".join([
+        'vllm:sample{engine="0"} 0.25',
+        'vllm:sample{engine="1"} 0.5',
+        'vllm:counter_total{engine="0"} 10',
+        'vllm:counter_total{engine="1"} 20',
+    ])
+
+    assert CONTROL["prometheus_value"](metrics, "vllm:sample") == 0.5
+    assert CONTROL["prometheus_value"](metrics, "vllm:counter_total", total=True) == 30
+    assert CONTROL["prometheus_value"](metrics, "vllm:missing") is None
 
 
 def test_kernel_events_compact_repeated_numeric_variants() -> None:

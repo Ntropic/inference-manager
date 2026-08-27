@@ -22,6 +22,7 @@ Environment=CXX=/home/vllm/vllm/.conda-gcc11/bin/x86_64-conda-linux-gnu-g++
 Environment=CUDAHOSTCXX=/home/vllm/vllm/.conda-gcc11/bin/x86_64-conda-linux-gnu-g++
 Environment=LIBRARY_PATH=/usr/lib
 Environment=VLLM_USE_FLASHINFER_SAMPLER=0
+Environment=PYTHONNOUSERSITE=1
 Environment=LD_LIBRARY_PATH=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13/lib:/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/torch/lib:/home/vllm/vllm/.conda-gcc11/lib
 Environment=PATH=/home/vllm/vllm/.venv-pr45005/lib/python3.12/site-packages/nvidia/cu13/bin:/home/vllm/vllm/.conda-gcc11/bin:/home/vllm/vllm/.venv-pr45005/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/home/vllm/vllm/.venv-pr45005/bin/python -m control.app

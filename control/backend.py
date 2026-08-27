@@ -98,6 +98,7 @@ class BackendManager:
                 "stage": "launched backend process",
                 "backend": config["backend"],
                 "load_target": config["load_target"],
+                "args": record.get("args") or {},
                 "launch_id": config["launch_id"],
                 "pid": child.pid,
                 "started_at": time.time(),

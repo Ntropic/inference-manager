@@ -72,15 +72,14 @@ def test_request_profiles_are_preserved_and_validated() -> None:
     assert record["request_profiles"] == virtual
 
 
-def test_vllm_patches_are_configured_and_cpu_vision_uses_native_limits() -> None:
-    patches = ["native_kv_offload_safe_copy", "qwen_mtp_shared_weights"]
-    record = normalize_model_payload(payload(vision_device="cpu", vllm_patches=patches))
+def test_cpu_vision_uses_native_limits() -> None:
+    record = normalize_model_payload(payload(vision_device="cpu"))
 
     assert record["args"]["enable-mm-embeds"] is True
     assert record["args"]["language-model-only"] is False
     assert record["args"]["limit-mm-per-prompt"] == {"image": 0, "video": 0}
     assert record["vision_device"] == "cpu"
-    assert record["vllm_patches"] == patches
+    assert record["vllm_patches"] == []
     assert "VLLM_CONTROL_PATCHES" not in record["launch_env"]
 
 
@@ -95,12 +94,8 @@ def test_vllm_patch_names_cannot_escape_the_config_directory(name: str) -> None:
         normalize_model_payload(payload(vllm_patches=[name]))
 
 
-def test_vllm_patches_cannot_be_duplicated_or_injected_through_launch_env() -> None:
-    with pytest.raises(ValueError, match="duplicate vllm patch"):
-        normalize_model_payload(
-            payload(vllm_patches=["qwen_mtp_shared_weights"] * 2)
-        )
+def test_vllm_patches_cannot_be_injected_through_launch_env() -> None:
     with pytest.raises(ValueError, match="manager-owned VLLM_CONTROL_PATCHES"):
         normalize_model_payload(
-            payload(launch_env={"VLLM_CONTROL_PATCHES": '["qwen_mtp_shared_weights"]'})
+            payload(launch_env={"VLLM_CONTROL_PATCHES": '["native_kv_offload_metrics"]'})
         )

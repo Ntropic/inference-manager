@@ -3,12 +3,11 @@
 This repository manages a native vLLM installation and its local model
 registry.
 
-- vLLM `0.27.1` is installed in `.venv-pr45005`.
+- The checksum-pinned vLLM 0.27.1 SM120 wheel is installed in `.venv-pr45005`.
 - `vllm-control.service` exposes the public API on `0.0.0.0:8000` and
   supervises `vllm serve` on `127.0.0.1:8001`.
 - The configured default model is loaded when the service starts.
-- Podman and the sibling vLLM source checkout are not used by the running
-  backend.
+- Installation uses the verified local wheel; Podman is not used.
 
 OpenAI-compatible clients should use:
 
@@ -38,21 +37,37 @@ Configuration is resolved by the first directory containing `models.yaml`:
 only when none of those locations is valid. Benchmarks and monkey patches live
 under the selected directory's `benchmarks/` and `monkey-patches/` subfolders.
 
-The old `install-vllm` and Compose files describe a legacy bootstrap path.
-They are not part of the currently running service and should not be used to
-start or upgrade the packaged runtime.
+Install or upgrade the complete runtime with `vllm-control install`. It verifies
+the pinned wheel checksum, installs it with Torch cu130 and standard FlashInfer
+`0.6.16.post3` plus matching cubins, and installs the user service. It does not
+compile or repackage vLLM.
+
+## Runtime Source
+
+The installed vLLM wheel is stock, checksum-pinned vLLM 0.27.1. Compatibility
+fixes live in `.config/monkey-patches` and are selected per model; installed
+vLLM and FlashInfer files are never modified. llama.cpp is built from pinned
+tag `b10451` into `run/backends/llama.cpp`.
 
 ## Services
 
-Install and enable the native user units:
+Interactively select one or both supported backends and enable/restart the
+native user service:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-ln -sf /home/vllm/vllm/systemd/vllm-control.service \
-  ~/.config/systemd/user/vllm-control.service
-systemctl --user daemon-reload
-systemctl --user enable --now vllm-control
+vllm-control install
 ```
+
+For non-interactive installs, select backends explicitly:
+
+```bash
+vllm-control install --backend vllm
+vllm-control install --backend llama.cpp
+vllm-control install --all
+```
+
+Use `--no-start` to install and enable it without restarting the active
+service. The configured `default_model` is loaded whenever the service starts.
 
 Inspect them with:
 
@@ -113,8 +128,6 @@ models:
     backend: vllm
     load_target: org/example
     vision_device: cpu
-    vllm_patches:
-      - qwen_mtp_shared_weights
     args:
       max-model-len: 128000
       speculative-config:
@@ -122,13 +135,8 @@ models:
         num_speculative_tokens: 2
 ```
 
-`vllm_patches` selects exact file stems from `.config/monkey-patches/`. Each
-selected file defines `apply()` and is loaded in memory without editing the
-installed vLLM package. Patch files are trusted Python executed at backend
-startup. `qwen_mtp_shared_weights` skips duplicate MTP embedding
-and LM-head allocations when the checkpoint marks them shared.
-`native_kv_offload_safe_copy` validates every native KV transfer, leaves its
-mmap unpinned, and uses serialized copies instead of batched asynchronous DMA.
+Optional `vllm_patches` select exact file stems from `.config/monkey-patches/`.
+No runtime monkey patches are configured for the standard NVFP4 deployment.
 `vision_device: cpu` runs Qwen3.5 image encoding in the proxy and uses vLLM's
 native zero-limit multimodal mode to avoid loading the GPU vision tower.
 
@@ -254,6 +262,7 @@ The profiler reports:
 
 - The host GPU is an RTX 5090 / SM120.
 - Configured Qwen weights use NVFP4.
-- KV cache currently uses FP8 because optimized SM120 NVFP4 KV-attention
-  kernels are not available in this runtime.
+- KV cache uses the pinned SM120 NVFP4 FlashInfer path.
+- Native CPU KV offloading remains enabled; the source backports do not
+  serialize or disable its asynchronous transfers.
 - MTP speculative decoding is configured per model in `.config/models.yaml`.

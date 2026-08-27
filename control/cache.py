@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .checkpoint_manifest import MANIFEST_NAME, verify_checkpoint_manifest
+
 
 def cache_path_candidates(cache_root: Path, rel_path: str) -> list[Path]:
     path = Path(rel_path)
@@ -53,11 +55,15 @@ def cache_summary(cache_root: Path, record: dict[str, Any]) -> dict[str, Any]:
             except OSError:
                 pass
     exists = all(path.exists() for path in paths)
+    manifest_ok = False
+    if exists:
+        manifest_root = local_target if is_local else repo_dir_for_record(cache_root, record)
+        manifest_ok, _ = verify_checkpoint_manifest(manifest_root / MANIFEST_NAME)
     return {
         "path": str(repo_dir),
         "paths": [str(path) for path in paths],
         "exists": exists,
-        "complete": exists and incomplete == 0,
+        "complete": exists and incomplete == 0 and manifest_ok,
         "bytes": sum(
             (unique_file_size(path) if is_local else snapshot_size(path))
             if path.exists()

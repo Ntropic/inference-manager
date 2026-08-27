@@ -269,7 +269,7 @@ def backend_status_summary() -> str:
     return "backend status: " + "; ".join(parts)
 
 
-def start_compose(base_url: str, timeout: float, verbose: bool = True) -> None:
+def wait_for_service(base_url: str, timeout: float, verbose: bool = True) -> None:
     if verbose:
         log("using existing control service")
     try:
@@ -1403,7 +1403,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         )
 
     try:
-        start_compose(base_url, args.startup_timeout)
+        wait_for_service(base_url, args.startup_timeout)
         original_active = get_json(base_url, "/control/models/current").get("active_model")
         log(f"running {total_cases} backend combinations")
         for case_index, load_args in enumerate(selected_cases, start=1):

@@ -41,6 +41,10 @@ def test_launch_uses_resolved_record_without_runtime_manifest(tmp_path, monkeypa
         "VLLM_CONTROL_PATCHES": '["first", "second"]',
     }
     assert launched[0]["launch_id"] == launch_id
+    assert manager.launch_status()["args"] == {
+        "max-model-len": 32768,
+        "enable-chunked-prefill": True,
+    }
     assert not (tmp_path / ".env.vllm-runtime").exists()
 
 

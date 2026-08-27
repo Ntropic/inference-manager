@@ -158,7 +158,6 @@ def apply() -> None:
         "Qwen GDN/MTP accepted-token state bounds enabled (vLLM #50021)"
     )
 
-
 if __name__ == "__main__":
     assert "mask=idx_in_row" in _patch_fla_source(_FLA_OLD)
     assert "num_accepted > seqlen" in _patch_conv_source(_CONV_OLD)

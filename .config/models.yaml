@@ -1,21 +1,13 @@
-default_model: qwen3.8:27b-pruned
+default_model: qwen3.8:27b-quasar-pruned
 
 backend_defaults:
   vllm:
     vision_device: cpu
     vllm_patches:
-      - qwen_mtp_shared_weights
-      - qwen_gdn_mtp_bounds
-      - nvfp4_a4q_sm120
-      - nvfp4_xqa_decode_sm120
-      - nvfp4_xqa_mtp_sm120
-      - qwen_gdn_prefill_sm120
-      - native_kv_offload_lifecycle
-      - native_kv_offload_ordered_copy
-      - native_kv_offload_hybrid_recovery
-      # vLLM #39617 fixes native CPU-block sizing; keep this blocking fallback
-      # available only if ordered async copies still reproduce a driver crash.
-      # - native_kv_offload_safe_copy
+      - nvfp4_kv_sm120
+      # Optional MTP backports; enable only after the NVFP4 baseline is verified.
+      - qwen_mtp_shared_weights  # vLLM PR #44644
+      - qwen_gdn_mtp_bounds     # vLLM PR #50021
     args:
       max-num-seqs: 4
       max-num-batched-tokens: 4096
@@ -27,9 +19,14 @@ backend_defaults:
       kv-offloading-backend: native
       kv-transfer-config:
         kv_load_failure_policy: recompute
+      attention-backend: FLASHINFER
+      compilation-config:
+        mode: 3
+        cudagraph_mode: PIECEWISE
       speculative-config:
         method: mtp
-        num_speculative_tokens: 2
+        num_speculative_tokens: 3
+      enable-prefix-caching: true
       reasoning-parser: qwen3
       quantization: modelopt
       language-model-only: true
@@ -68,6 +65,17 @@ models:
             chat_template_kwargs.enable_thinking: false
           parameters: *qwen38_instruct_parameters
 
+  qwen3.8:27b-quasar:
+    backend: vllm
+    load_target: /models/models/derived-quasar-qwen3.8-27b-nvfp4-unsloth-mtp
+    args:
+      max-model-len: 262144
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      linear-backend: cutlass
+      enable-auto-tool-choice: true
+    request_profile: *qwen38_request_profile
 
   qwen3.8:27b-pruned:
     backend: vllm
@@ -75,7 +83,6 @@ models:
     args:
       max-model-len: 262144
       quantization: compressed-tensors
-      enable-prefix-caching: true
       tool-call-parser: qwen3_coder
       language-model-only: false
       linear-backend: cutlass
@@ -86,6 +93,18 @@ models:
         endpoint: completions
         fim: true
 
+  qwen3.8:27b-quasar-pruned:
+    backend: vllm
+    load_target: /models/models/derived-quasar-qwen3.8-27b-nvfp4-pruned-unsloth-mtp
+    args:
+      max-model-len: 262144
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      linear-backend: cutlass
+      enable-auto-tool-choice: true
+    request_profile: *qwen38_request_profile
+    
   qwen3.8:27b-gguf-q4-xl:
     backend: llama.cpp
     load_target: /models/models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/f1bfb127c64f7072bdd2cad55f258b9c8b2910fe/Qwen3.8-27B-UD-Q4_K_XL.gguf

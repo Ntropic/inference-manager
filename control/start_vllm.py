@@ -178,8 +178,14 @@ def backend_kind(config: dict[str, str]) -> str:
 
 
 def build_llama_args(config: dict[str, str]) -> list[str]:
+    managed = ROOT / "run" / "backends" / "llama.cpp" / "bin" / "llama-server"
+    default = (
+        managed
+        if managed.is_file()
+        else Path("/home/vllm/llama.cpp/build/bin/llama-server")
+    )
     args = [
-        os.environ.get("LLAMA_SERVER_BIN", "/home/vllm/llama.cpp/build/bin/llama-server"),
+        os.environ.get("LLAMA_SERVER_BIN", str(default)),
         "--model",
         resolve_load_target(config["load_target"]),
         "--host",

@@ -8,10 +8,14 @@ _vllm_control()
     command=${COMP_WORDS[1]}
 
     if (( COMP_CWORD == 1 )); then
-        COMPREPLY=($(compgen -W 'ls current monitor crash-watch crash-logs completion unload add load pull rm overhead eval profile benchmark' -- "$cur"))
+        COMPREPLY=($(compgen -W 'ls current install info monitor crash-watch crash-logs completion unload add load pull rm overhead eval profile benchmark' -- "$cur"))
         return
     fi
 
+    if [[ $command == install ]]; then
+        COMPREPLY=($(compgen -W '--backend --all --rebuild --no-start --help vllm llama.cpp' -- "$cur"))
+        return
+    fi
     if [[ $command == completion && $COMP_CWORD == 2 ]]; then
         COMPREPLY=($(compgen -W bash -- "$cur"))
         return
