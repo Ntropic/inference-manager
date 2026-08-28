@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-LOG_FILE="${INSTALL_LOG_FILE:-./install_log}"
-
-if : > "$LOG_FILE" 2>/dev/null; then
-  exec > >(tee "$LOG_FILE")
-  exec 2> >(tee -a "$LOG_FILE" >&2)
-fi
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
 
 usage() {
   cat <<'EOF'
-Usage: vllm-control install [--rebuild] [--no-start]
+Usage: install-vllm [--rebuild]
 
-Installs the checksum-pinned stock vLLM wheel into .venv-pr45005,
-installs/enables vllm-control.service, and normally restarts it.
+Installs pinned public vLLM, Torch, and FlashInfer packages into .venv.
+Package pins come from the vLLM group in pyproject.toml.
 
 Options:
-  --rebuild   Recreate the managed runtime venv before installing.
-  --no-start  Enable the service for boot, but do not start or restart it now.
+  --rebuild   Recreate .venv before installing.
   -h, --help  Show this help text.
 EOF
 }
@@ -33,166 +26,55 @@ need() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
-abs_path() {
-  [[ "$1" == /* ]] && printf '%s\n' "$1" || printf '%s\n' "$SCRIPT_DIR/$1"
-}
-
-source_env() {
-  if [[ -f .env ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env
-    set +a
-  fi
-}
-
-pip_install() {
-  local -a args
-  args=(--python "$RUNTIME_PYTHON" --index-strategy unsafe-best-match)
-  [[ -d "$VLLM_WHEELHOUSE_DIR" ]] && args+=(--find-links "$VLLM_WHEELHOUSE_DIR")
-  args+=(--extra-index-url "${PYTORCH_CUDA_INDEX_BASE_URL}/${VLLM_CUDA_VARIANT}")
-  UV_LINK_MODE=copy uv pip install "${args[@]}" "$@"
-}
-
-ensure_runtime_venv() {
+ensure_venv() {
   if (( rebuild )); then
-    rm -rf -- "$RUNTIME_VENV_DIR"
+    rm -rf -- "$RUNTIME_VENV"
   fi
-  if [[ ! -x "$RUNTIME_PYTHON" ]]; then
-    uv venv --python "$RUNTIME_PYTHON_VERSION" "$RUNTIME_VENV_DIR"
-  fi
-}
-
-pin_runtime_packages() {
-  pip_install \
-    'nvidia-cuda-runtime==13.0.96' \
-    'nvidia-cuda-nvcc==13.0.88' \
-    'nvidia-cuda-crt==13.0.88' \
-    'nvidia-cuda-cccl==13.0.85' \
-    'nvidia-nvvm==13.0.88'
+  [[ -x "$RUNTIME_PYTHON" ]] ||
+    uv venv --python 3.12 "$RUNTIME_VENV"
 }
 
 link_cuda_libs() {
-  local nvrtc_builtins
-  [[ -d "$PYTHON_CUDA_HOME/lib" ]] && ln -sfn lib "$PYTHON_CUDA_HOME/lib64"
-  [[ -f "$PYTHON_CUDA_HOME/lib/libcudart.so.13" ]] &&
+  local builtins
+  [[ -d "$PYTHON_CUDA_HOME/lib" ]] || return 0
+  ln -sfn lib "$PYTHON_CUDA_HOME/lib64"
+  [[ ! -f "$PYTHON_CUDA_HOME/lib/libcudart.so.13" ]] ||
     ln -sfn libcudart.so.13 "$PYTHON_CUDA_HOME/lib/libcudart.so"
-  [[ -f "$PYTHON_CUDA_HOME/lib/libnvrtc.so.13" ]] &&
+  [[ ! -f "$PYTHON_CUDA_HOME/lib/libnvrtc.so.13" ]] ||
     ln -sfn libnvrtc.so.13 "$PYTHON_CUDA_HOME/lib/libnvrtc.so"
-  nvrtc_builtins="$(find "$PYTHON_CUDA_HOME/lib" -maxdepth 1 -type f \
+  builtins="$(find "$PYTHON_CUDA_HOME/lib" -maxdepth 1 -type f \
     -name 'libnvrtc-builtins.so.13.*' -printf '%f\n' | sort -V | tail -n 1)"
-  [[ -z "$nvrtc_builtins" ]] ||
-    ln -sfn "$nvrtc_builtins" "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so"
+  [[ -z "$builtins" ]] ||
+    ln -sfn "$builtins" "$PYTHON_CUDA_HOME/lib/libnvrtc-builtins.so"
 }
 
-verify_wheel() {
-  local actual
-  [[ -f "$VLLM_WHEEL" ]] || die "missing verified wheel: $VLLM_WHEEL"
-  actual="$(sha256sum "$VLLM_WHEEL" | cut -d' ' -f1)"
-  [[ "$actual" == "$VLLM_WHEEL_SHA256" ]] ||
-    die "wheel checksum mismatch: expected $VLLM_WHEEL_SHA256, got $actual"
-}
-
-runtime_versions_match() {
-  local actual expected
-  [[ -x "$RUNTIME_PYTHON" ]] || return 1
-  expected='0.27.1|2.13.0+cu130|0.6.16.post3|0.6.16.post3|none'
-  actual="$("$RUNTIME_PYTHON" -c 'from importlib.metadata import PackageNotFoundError, version; names=("vllm", "torch", "flashinfer-python", "flashinfer-cubin"); values=[version(name) for name in names];
-try: values.append(version("flashinfer-jit-cache"))
-except PackageNotFoundError: values.append("none")
-print("|".join(values))' 2>/dev/null)" || return 1
-  [[ "$actual" == "$expected" ]]
-}
-
-install_runtime_vllm() {
-  local marker expected_marker
-  marker="$RUNTIME_VENV_DIR/.vllm-install"
-  expected_marker="mode=verified-wheel
-wheel=$(basename "$VLLM_WHEEL")
-wheel_sha256=$VLLM_WHEEL_SHA256
-cuda=$VLLM_CUDA_VARIANT
-flashinfer=$FLASHINFER_VERSION"
-
-  if (( ! rebuild )) && [[ -f "$marker" ]] &&
-    [[ "$(cat "$marker")" == "$expected_marker" ]] && runtime_versions_match; then
-    link_cuda_libs
-    printf 'Managed vLLM runtime already matches verified wheel %s\n' \
-      "$(basename "$VLLM_WHEEL")"
-    return 0
-  fi
-
-  (( rebuild )) || systemctl --user stop vllm-control.service || true
-  printf 'Installing stock vLLM wheel and standard FlashInfer %s\n' \
-    "$FLASHINFER_VERSION"
-  pip_install --torch-backend "$VLLM_CUDA_VARIANT" \
-    --reinstall-package vllm \
-    "$VLLM_WHEEL" \
-    "flashinfer-python==$FLASHINFER_VERSION" \
-    "$FLASHINFER_CUBIN_WHEEL_URL"
+install_runtime() {
+  UV_LINK_MODE=copy uv pip install \
+    --python "$RUNTIME_PYTHON" \
+    --torch-backend "$CUDA_VARIANT" \
+    --group vllm
   uv pip uninstall --python "$RUNTIME_PYTHON" flashinfer-jit-cache >/dev/null 2>&1 || true
-  pin_runtime_packages
   link_cuda_libs
-  runtime_versions_match || die "installed runtime versions do not match the pinned stack"
-  printf '%s\n' "$expected_marker" > "$marker"
-}
-
-install_systemd_unit() {
-  local linger
-  mkdir -p "$HOME/.config/systemd/user"
-  ln -sfn "$SCRIPT_DIR/systemd/vllm-control.service" \
-    "$HOME/.config/systemd/user/vllm-control.service"
-  systemctl --user daemon-reload
-  systemctl --user enable vllm-control.service
-  linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
-  [[ "$linger" == yes ]] ||
-    printf 'warning: enable lingering for boot startup: loginctl enable-linger %s\n' "$(id -un)" >&2
-  if (( no_start )); then
-    printf 'Installed and enabled vllm-control.service; not started (--no-start).\n'
-  else
-    systemctl --user restart vllm-control.service
-    printf 'Installed, enabled, and restarted vllm-control.service.\n'
-  fi
+  sha256sum pyproject.toml | cut -d' ' -f1 > "$RUNTIME_VENV/.vllm-install"
 }
 
 rebuild=0
-no_start=0
 while (($#)); do
   case "$1" in
     --rebuild) rebuild=1 ;;
-    --no-start) no_start=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
   shift
 done
 
-need loginctl
 need python3
-need sha256sum
-need systemctl
 need uv
 
-source_env
-CONFIG_DIR="$(python3 -m control.config --install)"
-export VLLM_CONTROL_CONFIG_DIR="$CONFIG_DIR"
-RUNTIME_VENV_DIR="$SCRIPT_DIR/.venv-pr45005"
-RUNTIME_PYTHON_VERSION=3.12
-RUNTIME_PYTHON="$RUNTIME_VENV_DIR/bin/python"
-VLLM_CUDA_VARIANT=cu130
-VLLM_WHEELHOUSE_DIR="$(abs_path "${VLLM_WHEELHOUSE_DIR:-.wheelhouse/cuda}")"
-PYTORCH_CUDA_INDEX_BASE_URL="${PYTORCH_CUDA_INDEX_BASE_URL:-https://download.pytorch.org/whl}"
-VLLM_WHEEL="$SCRIPT_DIR/run/builds/official-v0271/vllm-0.27.1-cp38-abi3-manylinux_2_28_x86_64.whl"
-VLLM_WHEEL_SHA256=98e9fc2a1ed8549a733c9d1b242e2002b82367da9e29e37801761438cb3a2670
-FLASHINFER_VERSION=0.6.16.post3
-FLASHINFER_CUBIN_WHEEL_URL='https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.16.post3/flashinfer_cubin-0.6.16.post3-py3-none-any.whl#sha256=c79fba990aee2a7c7ef64208bb65900e45fe23c3a223f3dfc21eef225f43cba2'
-PYTHON_CUDA_HOME="$RUNTIME_VENV_DIR/lib/python3.12/site-packages/nvidia/cu13"
-
-mkdir -p run
-verify_wheel
-printf 'Verified wheel: %s\n' "$(basename "$VLLM_WHEEL")"
-if (( rebuild )); then
-  systemctl --user stop vllm-control.service || true
-fi
-ensure_runtime_venv
-install_runtime_vllm
-install_systemd_unit
+RUNTIME_VENV="$ROOT/.venv"
+RUNTIME_PYTHON="$RUNTIME_VENV/bin/python"
+CUDA_VERSION="$(python3 -m llm_control.dependencies vllm-cuda-version)"
+CUDA_VARIANT="cu${CUDA_VERSION/.}"
+PYTHON_CUDA_HOME="$RUNTIME_VENV/lib/python3.12/site-packages/nvidia/cu13"
+ensure_venv
+install_runtime

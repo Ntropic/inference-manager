@@ -1,0 +1,27 @@
+[Unit]
+Description=llm-control service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={root}
+EnvironmentFile={config_dir}/.env
+Environment="LLM_CONTROL_ROOT={root}"
+Environment="LLM_CONTROL_CONFIG_DIR={config_dir}"
+Environment="LLM_CONTROL_STATUS_FILE={status_file}"
+Environment="HF_HUB_CACHE={hf_cache_dir}"
+Environment="CUDA_HOME={cuda_home}"
+Environment="CUDA_PATH={cuda_home}"
+Environment="CC={cc}"
+Environment="CXX={cxx}"
+Environment="CUDAHOSTCXX={cxx}"
+Environment="PYTHONNOUSERSITE=1"
+Environment="PATH={cuda_home}/bin:{root}/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart="{python}" -m llm_control.app
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

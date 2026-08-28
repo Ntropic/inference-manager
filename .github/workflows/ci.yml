@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      LLM_CONTROL_CONFIG_DIR: ${{ github.workspace }}/.llm-control
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test tools
+        run: python -m pip install pytest pyyaml requests questionary==2.1.1 huggingface-hub ruff
+
+      - name: Python checks
+        run: |
+          python -m compileall -q llm_control tests llm-control
+          ruff check llm_control tests llm-control
+          python -m pytest -q tests
+
+      - name: Shell checks
+        run: |
+          bash -n install-vllm install-llama-cpp completions/llm-control.bash
+          shellcheck --severity=error install-vllm install-llama-cpp completions/llm-control.bash
+
+      - name: CLI help and completion smoke tests
+        run: |
+          export PATH="$PWD:$PATH"
+          ./llm-control --version
+          commands="$(./llm-control __complete '' | grep -v '^-')"
+          test -n "$commands"
+          for flag in -h --help; do
+            ./llm-control "$flag" >/dev/null
+            for command in $commands; do
+              ./llm-control "$command" "$flag" >/dev/null
+            done
+            ./llm-control eval livecodebench "$flag" >/dev/null
+            ./llm-control eval terminal-bench "$flag" >/dev/null
+          done
+          ./llm-control completion bash | bash -n
+
+      - name: Publication hygiene
+        run: |
+          git diff --check
+          legacy_cli='vllm''-control'
+          legacy_env='VLLM''_CONTROL'
+          if git grep -n -e "$legacy_cli" -e "$legacy_env" -- .; then
+            echo "legacy project name remains" >&2
+            exit 1
+          fi
+          if git grep -nE '(^|[[:space:]])(from|import)[[:space:]]+control([[:space:].]|$)' -- .; then
+            echo "legacy Python package import remains" >&2
+            exit 1
+          fi
+          if git ls-files | grep -Eq '(^|/)(\.agents|\.codex)(/|$)|(^|/)(AGENTS\.md|SPEC\.md)$'; then
+            echo "private agent or spec file is tracked" >&2
+            exit 1
+          fi
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -Fvx '.llm-control/.env.example'; then
+            echo "environment file containing possible secrets is tracked" >&2
+            exit 1
+          fi
+          if git archive --format=tar HEAD | tar -tf - | grep -Eq '(^|/)(\.agents|\.codex)(/|$)|(^|/)(AGENTS\.md|SPEC\.md)$'; then
+            echo "private agent or spec file entered release archive" >&2
+            exit 1
+          fi
+          hf_prefix='hf_'
+          openai_prefix='sk-'
+          github_prefix='gh[pousr]_'
+          if git grep -nE "${hf_prefix}[A-Za-z0-9]{20,}|${openai_prefix}[A-Za-z0-9]{20,}|${github_prefix}[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}" -- .; then
+            echo "possible committed credential found" >&2
+            exit 1
+          fi

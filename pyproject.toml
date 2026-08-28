@@ -1,0 +1,50 @@
+[project]
+name = "llm-control"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = []
+
+[tool.llm-control]
+vllm-cuda-version = "13.0"
+llama-cpp-cuda-version = "13.3"
+cuda-architecture = "120"
+
+[dependency-groups]
+core = [
+  "huggingface-hub==1.28.0",
+  "pyyaml==6.0.3",
+  "questionary==2.1.1",
+  "requests==2.34.2",
+]
+vllm = [
+  { include-group = "core" },
+  "flashinfer-python==0.6.16.post3",
+  "flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.16.post3/flashinfer_cubin-0.6.16.post3-py3-none-any.whl#sha256=c79fba990aee2a7c7ef64208bb65900e45fe23c3a223f3dfc21eef225f43cba2",
+  "nvidia-cuda-cccl==13.0.85",
+  "nvidia-cuda-crt==13.0.88",
+  "nvidia-cuda-nvcc==13.0.88",
+  "nvidia-cuda-runtime==13.0.96",
+  "nvidia-nvvm==13.0.88",
+  "torch==2.13.0+cu130",
+  "vllm==0.27.1",
+]
+benchmark-basic = [
+  { include-group = "core" },
+  "datasets==4.1.1",
+]
+benchmark = [
+  { include-group = "benchmark-basic" },
+  "immutabledict==4.2.2",
+  "langdetect==1.0.9",
+  "lm-eval[api]==0.4.9.2",
+  "nltk==3.9.2",
+  "transformers==5.16.1",
+]
+livecodebench = [
+  { include-group = "core" },
+  "livecodebench @ git+https://github.com/LiveCodeBench/LiveCodeBench.git@28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24",
+]
+terminal-bench = [
+  { include-group = "core" },
+  "terminal-bench==0.1.1",
+]

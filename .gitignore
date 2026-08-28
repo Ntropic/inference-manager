@@ -1,19 +1,45 @@
+# Private agent instructions and unpublished specs
+.agents/
+.codex/
+AGENTS.md
+SPEC.md
+
+# Secrets and local environment
 .env
-.env.vllm-runtime
+.env.*
+!.llm-control/.env.example
+*.key
+*.pem
+*.token
+*.secret
+secrets/
+.llm-control/*.bak
+
+# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv*/
+
+# Native builds and downloaded packages
 .conda-gcc11/
 .build/
 .wheelhouse/
+build/
+dist/
+
+# Models, measurements, and runtime state
+*.bin
+*.gguf
+*.safetensors
 hf-cache/
-pruned-models
+pruned-models/
+benchmark-files/
 benchmark-results/
+results/
 profiles/
 run/
-control/run/
 install_log
 *.log
 screenlog.*
-cufile.log

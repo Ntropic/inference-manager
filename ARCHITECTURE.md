@@ -1,74 +1,84 @@
-# Native vLLM Runtime
+# Architecture
 
-The control daemon and its packaged vLLM child run directly on the host under
-one systemd user service. The runtime does not use a custom vLLM image or
-Compose. The sibling source checkout is used only to build the installed
-wheel.
+`llm-control` is one host manager plus at most one inference child. The manager
+owns model state, downloads, request rewriting, and backend lifecycle. vLLM and
+llama.cpp remain native child processes.
 
 ```mermaid
 flowchart LR
-    client[OpenAI-compatible client] -->|0.0.0.0:8000| control[systemd user service<br/>control daemon]
-    control -->|/v1/*| backend[pinned SM120 vLLM child<br/>.venv-pr45005<br/>127.0.0.1:8001]
-    config[.config/models.yaml<br/>default_model<br/>benchmarks/<br/>monkey-patches/] -->|configures| control
-    config -->|selected patches| backend
-    control -->|starts and reloads| backend
-    control -->|writes| status[run/backend-status.json]
-    backend --> models[/models/models]
-    backend --> pruned[/models/pruned]
+    client[OpenAI client or CLI] -->|optional public bearer| manager[llm-control manager]
+    manager --> control[Lifecycle and job handlers]
+    manager --> proxy[OpenAI-compatible proxy]
+    proxy --> vision[Optional CPU vision encoder]
+    proxy -->|private backend bearer| backend[vLLM or llama.cpp child]
+    config[Selected .llm-control directory] --> manager
+    control --> cache[Managed HF cache and checkpoint manifests]
+    control --> backend
+    backend --> status[Runtime status and logs]
 ```
 
-## Process Ownership
+## Config flow
 
-- `vllm-control.service` runs `python -m control.app`.
-- `control.app` launches and supervises the packaged `vllm serve` command.
-- `control/start_vllm.py` contains launch, cleanup, logging, and status helpers.
-- A model switch replaces the `vllm serve` child without restarting the service.
-- A service restart loads `default_model` from the current `models.yaml`.
+The process-only `LLM_CONTROL_CONFIG_DIR` has first choice, followed by
+`~/.llm-control/` and repository `.llm-control/`. A candidate is valid when it
+contains `models.yaml`.
 
-## Ports
+After selection, keys present in that directory's `.env` replace inherited
+process values, including with an empty string. Remaining process values replace
+built-in defaults. Relative paths in `.env`, `models.yaml`, benchmark config,
+and patch selection resolve from the selected config directory.
 
-- `0.0.0.0:8000`: local-network OpenAI-compatible and control API
-- `127.0.0.1:8001`: internal vLLM backend
+`models.yaml` is human-owned. `pull` and API requests never rewrite it. Registry
+records merge backend defaults, model settings, and temporary load overrides in
+that order. Backend-native argument names pass through unchanged after rejecting
+manager-owned host, port, target, served-name, and credential options.
 
-## Commands
+## Process flow
 
-```bash
-systemctl --user status vllm-control --no-pager
-journalctl --user -u vllm-control -f
+The installer resolves checkout, `.venv`, config, cache, status, CUDA, and
+compiler paths and writes a systemd user unit. That unit runs
+`python -m llm_control.app`. On startup the manager validates config and may load
+`default_model`.
 
-./vllm-control current
-./vllm-control load <model>
-./vllm-control unload
-./vllm-control crash-watch
-./vllm-control crash-logs
-```
+A load request resolves the registry record and config-relative target, applies
+only its selected patch modules, then starts either:
 
-Run `crash-watch` before a failure test. It keeps only five seconds before a
-detected engine failure and three seconds after it, then runs the kernel
-capture as root through `su`. Repeated and numeric-variant lines are compacted into
-one file in `run/crash-logs/`; the CLI never reads or stores a password. Change
-the window with `--before` and `--after`. `su` handles the root-password prompt
-itself, retrying up to three times on failure.
+- vLLM through `python -m llm_control.vllm_entrypoint serve`; or
+- the pinned managed `llama-server` binary.
 
-`crash-logs` remains available for collecting a historical kernel-only window,
-including after reboot with `--boot -1`.
+Only one child is active. Switching models replaces it without restarting the
+manager. Status, state, and log paths resolve from config. A manager restart
+reloads `default_model`; profiling
+restores the exact pre-run model, or returns to unloaded state when none was
+active.
 
-CUDA diagnostics are an explicit, temporary model load and never apply at boot.
-After a successful load, the same command starts the bounded crash watcher and
-remains attached until it saves a crash bundle or you press Ctrl-C:
+## Request and authentication flow
 
-```bash
-./vllm-control load qwen3.8:27b-pruned --debug-cuda
-./vllm-control load qwen3.8:27b-pruned --sanitize-cuda
-./vllm-control load qwen3.8:27b-pruned --sanitize-cuda \
-  --sanitize-kernel triton_red_fused__to_copy_add_fused_add_rms_norm_3
-```
+The manager exposes `/v1/*` and `/control/*` on `LLM_CONTROL_HOST` and
+`LLM_CONTROL_PORT`. If `LLM_CONTROL_PUBLIC_API_KEY` exists and is non-empty, all
+these routes require its bearer token and failures return JSON `401`. If absent,
+the listener is unauthenticated and warns when bound beyond loopback.
 
-`--sanitize-cuda` runs backend processes under Compute Sanitizer memcheck
-without `CUDA_LAUNCH_BLOCKING`. Repeat `--sanitize-kernel SUBSTRING` to check
-only matching CUDA kernels; without a filter, every kernel is checked. CUDA
-API and allocation tracking still wraps the whole process, so even a filtered
-run loads slower than normal. Avoid broad filters such as `cutlass`. It overwrites
-`run/compute-sanitizer.log` on each run and caps output at 100 error reports;
-it does not log successful CUDA calls. The attached crash watcher still retains
-only five seconds before and three seconds after failure.
+The inference child binds its own port and always receives
+`LLM_CONTROL_BACKEND_API_KEY`. The proxy strips any caller `Authorization`
+header and injects this backend bearer, so public credentials and arbitrary
+caller credentials never reach the child.
+
+For `/v1/*`, the proxy resolves public model names, applies configured request
+defaults, and can convert supported Qwen image inputs to CPU-generated embeds.
+It then forwards the request and streams the response. `/control/*` stays in the
+manager and exposes reads, load/unload, pull, jobs, and overhead—not registry
+mutation.
+
+## Cache boundary
+
+Hugging Face repository IDs are downloaded under `LLM_CONTROL_HF_CACHE_DIR`.
+Each completed managed cache contains `hf_checkpoint_manifest.json`; snapshot
+and file paths are relative and file sizes are verified. GGUF manifests also
+identify the selected file.
+
+Explicit local targets remain user-owned. Deletion is allowed only for a
+resolved path inside the managed cache; absolute-path injection, `..`, and
+symlink escape are rejected. Missing remote cache is an ordinary “not
+downloaded” state. Missing explicit local targets and corrupt/incomplete managed
+caches are reported by `doctor`.
