@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 
-from llm_control.backend import BackendManager, launch_identity
+from llm_control.backend import BackendManager, launch_identity, launch_key
+from llm_control.start_vllm import LAUNCH_KEY_ENV
 
 
 def test_launch_uses_resolved_record_without_runtime_manifest(tmp_path, monkeypatch) -> None:
@@ -36,15 +37,88 @@ def test_launch_uses_resolved_record_without_runtime_manifest(tmp_path, monkeypa
         "max-model-len": 32768,
         "enable-chunked-prefill": True,
     }
-    assert json.loads(launched[0]["launch_env"]) == {
+    launch_env = json.loads(launched[0]["launch_env"])
+    assert launch_env == {
         "OTHER": "1",
         "LLM_CONTROL_PATCHES": '["first", "second"]',
+        LAUNCH_KEY_ENV: launched[0]["launch_key"],
     }
     assert launched[0]["launch_id"] == launch_id
     assert manager.launch_status()["args"] == {
         "max-model-len": 32768,
         "enable-chunked-prefill": True,
     }
+    assert manager.launch_status()["launch_key"] == launched[0]["launch_key"]
+
+
+def test_launch_key_tracks_effective_settings_environment_and_patch_code(
+    tmp_path,
+) -> None:
+    config_dir = tmp_path / "config"
+    patch_dir = config_dir / "monkey-patches"
+    patch_dir.mkdir(parents=True)
+    patch = patch_dir / "tuning.py"
+    patch.write_text("value = 1\n", encoding="utf-8")
+    runtime_env = {
+        "LLM_CONTROL_CONFIG_DIR": str(config_dir),
+        "VLLM_ATTENTION_BACKEND": "FLASHINFER",
+        "LLM_CONTROL_PUBLIC_API_KEY": "ignored-secret",
+    }
+    record = {
+        "name": "example",
+        "backend": "vllm",
+        "load_target": "org/example",
+        "args": {"gpu-memory-utilization": 0.9},
+        "launch_env": {"CUDA_LAUNCH_BLOCKING": "0"},
+        "vllm_patches": ["tuning"],
+    }
+    original = launch_key(record, runtime_env)
+
+    assert launch_key({**record, "args": dict(record["args"])}, dict(runtime_env)) == original
+    assert launch_key(
+        {**record, "args": {"gpu-memory-utilization": 0.8}}, runtime_env
+    ) != original
+    assert launch_key(
+        {**record, "launch_env": {"CUDA_LAUNCH_BLOCKING": "1"}}, runtime_env
+    ) != original
+    assert launch_key(
+        record, {**runtime_env, "VLLM_ATTENTION_BACKEND": "TRITON_ATTN"}
+    ) != original
+    assert launch_key(
+        record, {**runtime_env, "LLM_CONTROL_PUBLIC_API_KEY": "changed"}
+    ) == original
+
+    patch.write_text("value = 2\n", encoding="utf-8")
+    assert launch_key(record, runtime_env) != original
+
+
+def test_is_ready_requires_matching_launch_key_and_served_model(
+    tmp_path, monkeypatch
+) -> None:
+    runtime_env = {"VLLM_ATTENTION_BACKEND": "FLASHINFER"}
+    manager = BackendManager(
+        tmp_path, "http://127.0.0.1:8001", runtime_env=runtime_env
+    )
+    record = {
+        "name": "example",
+        "backend": "vllm",
+        "load_target": "org/example",
+        "args": {"max-model-len": 32768},
+    }
+    status = {
+        "state": "running",
+        "launch_key": launch_key(record, runtime_env),
+    }
+    monkeypatch.setattr(manager, "launch_status", lambda: status)
+    monkeypatch.setattr(manager, "model_names", lambda: ["example"])
+
+    assert manager.is_ready(record)
+    assert not manager.is_ready(
+        {**record, "args": {"max-model-len": 65536}}
+    )
+
+    monkeypatch.setattr(manager, "model_names", lambda: ["different"])
+    assert not manager.is_ready(record)
 
 
 def test_launch_ids_are_fresh(tmp_path) -> None:

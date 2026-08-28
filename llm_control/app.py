@@ -132,6 +132,7 @@ class ControlService:
                 if key != "LLM_CONTROL_CONFIG_DIR"
             }
         )
+        runtime_env.setdefault("VLLM_ENABLE_STARTUP_PLAN", "1")
         runtime_env["LLM_CONTROL_CONFIG_DIR"] = str(config_dir.resolve())
         runtime_env["LLM_CONTROL_STATUS_FILE"] = str(
             resolve_path(
@@ -153,6 +154,7 @@ class ControlService:
                 runtime_env[key] = str(resolve_path(config_dir, runtime_env[key]))
         self.backend_api_key = env.get("LLM_CONTROL_BACKEND_API_KEY", "")
         self.public_api_key = env.get("LLM_CONTROL_PUBLIC_API_KEY", "")
+        self.api_model_switching = env.get("LLM_CONTROL_API_MODEL_SWITCHING", "0") == "1"
         if not self.backend_api_key:
             raise RuntimeError(
                 "LLM_CONTROL_BACKEND_API_KEY is required; run llm-control install"
@@ -195,17 +197,7 @@ class ControlService:
     ) -> str | None:
         if not selected_name or not record:
             return None
-        launch = self.backend.launch_status()
-        if (
-            launch.get("state") != "running"
-            or launch.get("load_target") != record["load_target"]
-        ):
-            return None
-        try:
-            names = set(self.backend.model_names())
-        except (requests.RequestException, ValueError):
-            return None
-        return selected_name if names.intersection(served_names(record)) else None
+        return selected_name if self.backend.is_ready(record) else None
 
     def list_models(self) -> dict[str, Any]:
         payload = self.registry.response_payload()
@@ -238,6 +230,20 @@ class ControlService:
             "backend_status": self.backend.status(),
             "backend_launch_status": self.backend.launch_status(),
             "backend_url": self.backend.backend_url(),
+        }
+
+    def request_models(self) -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "llm-control",
+                }
+                for name in self.registry.request_model_names()
+            ],
         }
 
     def unload_model(self) -> dict[str, Any]:
@@ -324,43 +330,60 @@ class ControlService:
         except ValueError as exc:
             raise HttpError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
 
-    def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
-        name = payload.get("name")
-        if not isinstance(name, str) or not name:
-            raise HttpError(HTTPStatus.BAD_REQUEST, "name is required")
-        with self.mutation_lock:
-            record = self._record_with_overrides(name, payload)
-            if not cache_summary(self.cache_root, record)["complete"]:
-                raise HttpError(
-                    HTTPStatus.CONFLICT, f"model '{name}' is missing cache content"
-                )
-            previous_launch_status = self.backend.launch_status()
-            previous_active, _ = self.registry.current()
-            try:
-                launch_id = self.backend.launch(record)
-                self.backend.wait_ready(
-                    served_names(record),
-                    previous_launch_status=previous_launch_status,
-                    expected_load_target=record["load_target"],
-                    expected_launch_id=launch_id,
-                )
-            except BackendError as exc:
-                if previous_active:
-                    try:
-                        previous_record = self.registry.get_model(previous_active)
-                        self.backend.launch(previous_record)
-                    except Exception:
-                        pass
-                else:
-                    self.backend.unload()
-                detail = str(exc)
-                raise HttpError(HTTPStatus.BAD_GATEWAY, detail) from exc
+    def _load_model(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        record = self._record_with_overrides(name, payload)
+        if not cache_summary(self.cache_root, record)["complete"]:
+            raise HttpError(
+                HTTPStatus.CONFLICT, f"model '{name}' is missing cache content"
+            )
+        if self.backend.is_ready(record):
             self.registry.set_active(name)
+            return {
+                "active_model": name,
+                "record": dict(record, served_names=served_names(record)),
+                "backend_url": self.backend.backend_url(),
+                "reused": True,
+            }
+        previous_launch_status = self.backend.launch_status()
+        previous_active, _ = self.registry.current()
+        try:
+            launch_id = self.backend.launch(record)
+            self.backend.wait_ready(
+                served_names(record),
+                previous_launch_status=previous_launch_status,
+                expected_load_target=record["load_target"],
+                expected_launch_id=launch_id,
+            )
+        except BackendError as exc:
+            if previous_active:
+                try:
+                    previous_record = self.registry.get_model(previous_active)
+                    self.backend.launch(previous_record)
+                except Exception:
+                    pass
+            else:
+                self.backend.unload()
+            raise HttpError(HTTPStatus.BAD_GATEWAY, str(exc)) from exc
+        self.registry.set_active(name)
         return {
             "active_model": name,
             "record": dict(record, served_names=served_names(record)),
             "backend_url": self.backend.backend_url(),
         }
+
+    def load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "name is required")
+        with self.mutation_lock:
+            return self._load_model(name, payload)
+
+    def ensure_request_model(self, name: str) -> None:
+        with self.mutation_lock:
+            active_name, active_record = self.registry.current()
+            if active_name == name and self._loaded_model(active_name, active_record):
+                return
+            self._load_model(name, {"name": name})
 
     def start_load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = payload.get("name")
@@ -518,6 +541,21 @@ class ControlService:
                     cache=cache_summary(self.cache_root, record),
                     pre_load=self.jobs[job_id].get("pre_load"),
                 )
+                if self.backend.is_ready(record):
+                    names = self.backend.model_names()
+                    self.registry.set_active(name)
+                    self._update_job(
+                        job_id,
+                        status="complete",
+                        message="already ready",
+                        cache=cache_summary(self.cache_root, record),
+                        active_model=name,
+                        backend_models=names,
+                        backend_launch_status=self.backend.launch_status(),
+                        record=dict(record, served_names=served_names(record)),
+                        reused=True,
+                    )
+                    return
                 previous_launch_status = self.backend.launch_status()
                 expected_launch_id = self.backend.launch(record)
                 previous_identity = launch_identity(previous_launch_status)

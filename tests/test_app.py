@@ -31,6 +31,8 @@ def test_control_service_defaults_runtime_state_under_config(
     assert service.registry.path == config_dir / "models.yaml"
     assert service.registry.state_path == config_dir / "state" / "control-state.json"
     assert service.backend.status_path() == config_dir / "state" / "backend-status.json"
+    assert service.api_model_switching is False
+    assert service.backend.runtime_env["VLLM_ENABLE_STARTUP_PLAN"] == "1"
 
 
 def test_selected_env_overrides_process_environment_by_key_presence(
@@ -43,7 +45,8 @@ def test_selected_env_overrides_process_environment_by_key_presence(
     (config_dir / ".env").write_text(
         "LLM_CONTROL_BACKEND_PORT=9001\n"
         "LLM_CONTROL_BACKEND_API_KEY=file-secret\n"
-        "LLM_CONTROL_PUBLIC_API_KEY=\n",
+        "LLM_CONTROL_PUBLIC_API_KEY=\n"
+        "LLM_CONTROL_API_MODEL_SWITCHING=1\n",
         encoding="utf-8",
     )
     (config_dir / "models.yaml").write_text("models: {}\n", encoding="utf-8")
@@ -58,6 +61,7 @@ def test_selected_env_overrides_process_environment_by_key_presence(
     assert service.backend.backend_url() == "http://127.0.0.1:9001"
     assert service.backend_api_key == "file-secret"
     assert service.public_api_key == ""
+    assert service.api_model_switching is True
 
 
 def test_service_resolves_configured_tool_paths(tmp_path, monkeypatch) -> None:
@@ -119,6 +123,55 @@ def test_selected_model_is_not_reported_loaded_when_backend_is_down(
     assert payload["selected_model"] == "example"
     assert payload["loaded_model"] is None
     assert payload["active_model"] is None
+
+
+def test_request_models_formats_registry_catalog() -> None:
+    service = ControlService.__new__(ControlService)
+    service.registry = types.SimpleNamespace(
+        request_model_names=lambda: ["example", "example:fim"]
+    )
+
+    assert service.request_models() == {
+        "object": "list",
+        "data": [
+            {
+                "id": "example",
+                "object": "model",
+                "created": 0,
+                "owned_by": "llm-control",
+            },
+            {
+                "id": "example:fim",
+                "object": "model",
+                "created": 0,
+                "owned_by": "llm-control",
+            },
+        ],
+    }
+
+
+def test_ensure_request_model_keeps_healthy_active_model() -> None:
+    service = ControlService.__new__(ControlService)
+    record = {"name": "example"}
+    service.mutation_lock = threading.Lock()
+    service.registry = types.SimpleNamespace(current=lambda: ("example", record))
+    service._loaded_model = lambda name, value: name if value is record else None
+    service._load_model = lambda *_args: pytest.fail("active model was reloaded")
+
+    service.ensure_request_model("example")
+
+
+def test_ensure_request_model_loads_inactive_model() -> None:
+    service = ControlService.__new__(ControlService)
+    service.mutation_lock = threading.Lock()
+    service.registry = types.SimpleNamespace(current=lambda: ("old", {}))
+    service._loaded_model = lambda *_args: "old"
+    loads = []
+    service._load_model = lambda name, payload: loads.append((name, payload))
+
+    service.ensure_request_model("new")
+
+    assert loads == [("new", {"name": "new"})]
 
 
 def test_service_start_selects_configured_default_model(tmp_path, monkeypatch) -> None:
@@ -216,6 +269,7 @@ def test_load_timeout_unloads_backend(tmp_path, monkeypatch) -> None:
     service.jobs = {"job": {"pre_load": None}}
     unloads = []
     service.backend = types.SimpleNamespace(
+        is_ready=lambda _record: False,
         launch_status=lambda: {},
         launch=lambda _record: "launch-id",
         unload=lambda: unloads.append(True),
@@ -232,6 +286,35 @@ def test_load_timeout_unloads_backend(tmp_path, monkeypatch) -> None:
 
     assert unloads == [True]
     assert service.jobs["job"]["status"] == "failed"
+
+
+def test_load_job_reuses_identical_ready_backend(tmp_path, monkeypatch) -> None:
+    service = ControlService.__new__(ControlService)
+    service.cache_root = tmp_path
+    service.mutation_lock = threading.Lock()
+    service.jobs_lock = threading.Lock()
+    service.jobs = {"job": {"pre_load": None}}
+    active = []
+    service.registry = types.SimpleNamespace(set_active=active.append)
+    service.backend = types.SimpleNamespace(
+        is_ready=lambda _record: True,
+        model_names=lambda: ["example"],
+        launch_status=lambda: {"state": "running"},
+        launch=lambda _record: pytest.fail("ready backend was restarted"),
+    )
+    monkeypatch.setattr(
+        "llm_control.app.cache_summary", lambda *_args: {"complete": True}
+    )
+
+    service._run_load_job(
+        "job",
+        "example",
+        {"name": "example", "backend": "vllm", "load_target": "org/example"},
+    )
+
+    assert active == ["example"]
+    assert service.jobs["job"]["status"] == "complete"
+    assert service.jobs["job"]["reused"] is True
 
 
 def test_load_snapshot_uses_shared_gpu_probe(monkeypatch) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 import pytest
 
 from llm_control.start_vllm import (
+    LAUNCH_KEY_ENV,
     backend_kind,
     build_args,
     child_env_for_vllm,
@@ -55,7 +57,9 @@ def test_parse_memory_profile_line() -> None:
 def test_child_env_strips_manager_secrets_but_keeps_native_vllm_env(monkeypatch) -> None:
     monkeypatch.setenv("LLM_CONTROL_STATUS_FILE", "/tmp/status.json")
     monkeypatch.setenv("LLM_CONTROL_BACKEND_API_KEY", "secret")
+    monkeypatch.setenv("LLM_CONTROL_API_MODEL_SWITCHING", "1")
     monkeypatch.setenv("LLM_CONTROL_CONFIG_DIR", "/tmp/config")
+    monkeypatch.setenv(LAUNCH_KEY_ENV, "stale-launch")
     monkeypatch.setenv("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
     monkeypatch.setenv("VLLM_USE_V1", "1")
 
@@ -63,6 +67,8 @@ def test_child_env_strips_manager_secrets_but_keeps_native_vllm_env(monkeypatch)
 
     assert "LLM_CONTROL_STATUS_FILE" not in env
     assert "LLM_CONTROL_BACKEND_API_KEY" not in env
+    assert "LLM_CONTROL_API_MODEL_SWITCHING" not in env
+    assert LAUNCH_KEY_ENV not in env
     assert env["LLM_CONTROL_CONFIG_DIR"] == "/tmp/config"
     assert env["VLLM_ATTENTION_BACKEND"] == "TRITON_ATTN"
     assert env["VLLM_USE_V1"] == "1"
@@ -125,6 +131,61 @@ def test_parse_available_kv_line() -> None:
     payload = parse_memory_line("Available KV cache memory: 10.75 GiB")
 
     assert payload["available_kv_cache_gib"] == 10.75
+
+
+def test_parse_persisted_startup_plan_hit() -> None:
+    line = (
+        "Applying persisted startup plan (fingerprint abc123): "
+        "kv_cache_memory_bytes=11005853696 (10.25 GiB), recorded free-memory "
+        "baseline 30.00 GiB, current 30.10 GiB. Memory profiling will be skipped."
+    )
+
+    payload = parse_memory_line(line)
+
+    assert payload["startup_plan_cache_hit"] is True
+    assert payload["startup_plan_fingerprint"] == "abc123"
+    assert payload["allocated_kv_cache_gib"] == 10.25
+    assert payload["available_kv_cache_gib"] == 10.25
+    assert stage_from_log(line) == "compiling model"
+
+
+def test_parse_explicit_or_cached_kv_reservation() -> None:
+    line = (
+        "Initial free memory 30.10 GiB, reserved 10.25 GiB memory for KV Cache "
+        "as specified by kv_cache_memory_bytes config and skipped memory profiling."
+    )
+
+    payload = parse_memory_line(line)
+
+    assert payload["allocated_kv_cache_gib"] == 10.25
+    assert payload["available_kv_cache_gib"] == 10.25
+    assert stage_from_log(line) == "allocating KV cache"
+
+
+def test_vllm_entrypoint_extends_upstream_startup_plan_fingerprint(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv(LAUNCH_KEY_ENV, raising=False)
+    from llm_control import vllm_entrypoint
+
+    class StartupPlan:
+        @staticmethod
+        def compute_plan_fingerprint(*_args, **_kwargs):
+            return "upstream"
+
+    startup_plan = StartupPlan()
+    monkeypatch.setattr(
+        vllm_entrypoint.importlib,
+        "import_module",
+        lambda _name: startup_plan,
+    )
+    monkeypatch.setenv(LAUNCH_KEY_ENV, "launch-a")
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+
+    vllm_entrypoint.apply_startup_plan_launch_key()
+
+    expected = hashlib.sha256(b"upstream:launch-a").hexdigest()[:16]
+    assert startup_plan.compute_plan_fingerprint(None, 0, 1) == expected
 
 
 def test_parse_needed_kv_line() -> None:

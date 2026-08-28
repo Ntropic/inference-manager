@@ -146,6 +146,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if path.startswith("/control/") or path == "/control/models":
             self.handle_control(path)
             return
+        if (
+            self.command == "GET"
+            and path == "/v1/models"
+            and self.service.api_model_switching
+        ):
+            self.respond_json(HTTPStatus.OK, self.service.request_models())
+            return
         self.forward_request()
 
     def handle_control(self, path: str) -> None:
@@ -196,6 +203,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 resolved = self.service.registry.resolve_request_profile(payload.get("model", ""))
                 if resolved:
                     payload = apply_request_profile(path, payload, *resolved)
+                if self.service.api_model_switching and payload.get("model"):
+                    self.service.ensure_request_model(payload["model"])
                 payload = apply_request_defaults(payload, self.service.registry.request_profile(payload.get("model", "")))
                 try:
                     record = self.service.registry.get_model(payload.get("model", ""))
@@ -206,8 +215,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 headers["Content-Length"] = str(len(body))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
-            except ValueError as exc:
-                self.respond_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                status = getattr(exc, "status_code", HTTPStatus.BAD_REQUEST)
+                self.respond_json(status, {"error": str(exc)})
                 return
         try:
             response = requests.request(

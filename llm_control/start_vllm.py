@@ -13,6 +13,7 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
+LAUNCH_KEY_ENV = "LLM_CONTROL_LAUNCH_KEY"
 COMPUTE_SANITIZER = Path(
     os.environ.get("LLM_CONTROL_COMPUTE_SANITIZER_BIN", "/opt/cuda/bin/compute-sanitizer")
 )
@@ -21,9 +22,11 @@ COMPUTE_SANITIZER = Path(
 SUPERVISOR_ENV = {
     "LLM_CONTROL_BACKEND_API_KEY",
     "LLM_CONTROL_BACKEND_PORT",
+    "LLM_CONTROL_API_MODEL_SWITCHING",
     "LLM_CONTROL_HF_CACHE_DIR",
     "LLM_CONTROL_HOST",
     "LLM_CONTROL_LLAMA_SERVER_BIN",
+    LAUNCH_KEY_ENV,
     "LLM_CONTROL_PORT",
     "LLM_CONTROL_PUBLIC_API_KEY",
     "LLM_CONTROL_ROOT",
@@ -259,6 +262,28 @@ def size_to_gib(value: str, unit: str) -> float:
 def parse_memory_line(line: str) -> dict[str, Any]:
     memory: dict[str, Any] = {}
     match = re.search(
+        r"Applying persisted startup plan \(fingerprint (?P<fingerprint>[0-9a-f]+)\): "
+        r"kv_cache_memory_bytes=(?P<bytes>[0-9]+) \((?P<kv>[0-9.]+) GiB\).*"
+        r"Memory profiling will be skipped",
+        line,
+        re.IGNORECASE,
+    )
+    if match:
+        memory.update(
+            startup_plan_cache_hit=True,
+            startup_plan_fingerprint=match.group("fingerprint"),
+            available_kv_cache_gib=float(match.group("kv")),
+            allocated_kv_cache_gib=float(match.group("kv")),
+        )
+    match = re.search(
+        r"reserved (?P<kv>[0-9.]+) GiB memory for KV Cache .*skipped memory profiling",
+        line,
+        re.IGNORECASE,
+    )
+    if match:
+        memory["available_kv_cache_gib"] = float(match.group("kv"))
+        memory["allocated_kv_cache_gib"] = float(match.group("kv"))
+    match = re.search(
         r"\((?P<needed>[0-9.]+) GiB KV cache is needed, which is larger than the available KV cache memory "
         r"\((?P<available>[0-9.]+) GiB\)",
         line,
@@ -389,6 +414,10 @@ def stage_from_log(line: str) -> str | None:
         return None
     if fatal_error_from_log(line):
         return "failed"
+    if "applying persisted startup plan" in lower:
+        return "compiling model"
+    if "skipped memory profiling" in lower:
+        return "allocating KV cache"
     if "initializing a v1 llm engine" in lower:
         return "initializing engine"
     if "model loading took" in lower:

@@ -110,6 +110,16 @@ class Registry:
         record = data["models"].get(served_name)
         return record.get("request_profile") or {} if isinstance(record, dict) else {}
 
+    def request_model_names(self) -> list[str]:
+        names = []
+        for model_name, record in sorted(self.load()["models"].items()):
+            names.append(model_name)
+            names.extend(
+                f"{model_name}:{profile_name}"
+                for profile_name in sorted((record.get("request_profiles") or {}))
+            )
+        return names
+
     def set_active(self, name: str | None) -> None:
         with self.lock:
             self._save_state({"active_model": name})

@@ -102,8 +102,9 @@ def test_vllm_patch_names_cannot_escape_the_config_directory(name: str) -> None:
         normalize_model_payload(payload(vllm_patches=[name]))
 
 
-def test_vllm_patches_cannot_be_injected_through_launch_env() -> None:
-    with pytest.raises(ValueError, match="manager-owned LLM_CONTROL_PATCHES"):
+@pytest.mark.parametrize("key", ["LLM_CONTROL_PATCHES", "LLM_CONTROL_LAUNCH_KEY"])
+def test_manager_env_cannot_be_injected_through_launch_env(key: str) -> None:
+    with pytest.raises(ValueError, match=f"manager-owned {key}"):
         normalize_model_payload(
-            payload(launch_env={"LLM_CONTROL_PATCHES": '["native_kv_offload_metrics"]'})
+            payload(launch_env={key: "spoofed"})
         )

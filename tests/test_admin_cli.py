@@ -30,10 +30,10 @@ def model_config(path: Path) -> bytes:
     return content
 
 
-def test_add_edits_validates_and_backs_up(tmp_path, monkeypatch) -> None:
+def test_edit_validates_and_backs_up(tmp_path, monkeypatch) -> None:
     config = tmp_path / ".llm-control"
     original = model_config(config)
-    globals_ = CONTROL["cmd_add"].__globals__
+    globals_ = CONTROL["cmd_edit"].__globals__
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
     monkeypatch.setitem(
         globals_,
@@ -41,13 +41,13 @@ def test_add_edits_validates_and_backs_up(tmp_path, monkeypatch) -> None:
         lambda path: path.write_text("models: {}\n", encoding="utf-8"),
     )
 
-    assert CONTROL["cmd_add"](argparse.Namespace()) == 0
+    assert CONTROL["cmd_edit"](argparse.Namespace()) == 0
     assert (config / "models.yaml.bak").read_bytes() == original
     assert (config / "models.yaml").read_text(encoding="utf-8") == "models: {}\n"
 
 
 @pytest.mark.parametrize("choice", ["r", "v"])
-def test_add_redo_and_revert_then_reopen(choice, tmp_path, monkeypatch) -> None:
+def test_edit_redo_and_revert_then_reopen(choice, tmp_path, monkeypatch) -> None:
     config = tmp_path / ".llm-control"
     original = model_config(config)
     calls = 0
@@ -61,20 +61,20 @@ def test_add_redo_and_revert_then_reopen(choice, tmp_path, monkeypatch) -> None:
         assert target.read_bytes() == (original if choice == "v" else b"models: [\n")
         target.write_text("models: {}\n", encoding="utf-8")
 
-    globals_ = CONTROL["cmd_add"].__globals__
+    globals_ = CONTROL["cmd_edit"].__globals__
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
     monkeypatch.setitem(globals_, "run_editor", edit)
     monkeypatch.setattr(CONTROL["sys"], "stdin", TTY())
     monkeypatch.setattr(builtins, "input", lambda _prompt: choice)
 
-    assert CONTROL["cmd_add"](argparse.Namespace()) == 0
+    assert CONTROL["cmd_edit"](argparse.Namespace()) == 0
     assert calls == 2
 
 
-def test_add_abort_restores_original(tmp_path, monkeypatch) -> None:
+def test_edit_abort_restores_original(tmp_path, monkeypatch) -> None:
     config = tmp_path / ".llm-control"
     original = model_config(config)
-    globals_ = CONTROL["cmd_add"].__globals__
+    globals_ = CONTROL["cmd_edit"].__globals__
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
     monkeypatch.setitem(
         globals_,
@@ -84,7 +84,7 @@ def test_add_abort_restores_original(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(CONTROL["sys"], "stdin", TTY())
     monkeypatch.setattr(builtins, "input", lambda _prompt: "a")
 
-    assert CONTROL["cmd_add"](argparse.Namespace()) == 1
+    assert CONTROL["cmd_edit"](argparse.Namespace()) == 1
     assert (config / "models.yaml").read_bytes() == original
 
 
@@ -157,7 +157,7 @@ def test_rm_refuses_active_model_before_prompt(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("interactive", [False, True])
-def test_doctor_only_cleans_stale_yaml_interactively(
+def test_cleanup_only_removes_stale_yaml_interactively(
     interactive, tmp_path, monkeypatch
 ) -> None:
     import llm_control.registry
@@ -190,7 +190,7 @@ def test_doctor_only_cleans_stale_yaml_interactively(
         def remove_model(self, name):
             removed.append(name)
 
-    globals_ = CONTROL["cmd_doctor"].__globals__
+    globals_ = CONTROL["cmd_cleanup"].__globals__
     monkeypatch.setattr(llm_control.registry, "Registry", Registry)
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
     monkeypatch.setitem(
@@ -219,7 +219,7 @@ def test_doctor_only_cleans_stale_yaml_interactively(
         CONTROL["sys"], "stdin", TTY() if interactive else io.StringIO()
     )
 
-    assert CONTROL["cmd_doctor"](argparse.Namespace()) == 1
+    assert CONTROL["cmd_cleanup"](argparse.Namespace()) == 1
     assert removed == (["stale"] if interactive else [])
 
 

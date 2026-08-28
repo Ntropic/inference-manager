@@ -1,108 +1,119 @@
 # llm-control
 
-Small Linux service for running local language models behind one
-OpenAI-compatible endpoint. It adds the operational pieces that backend servers
-do not provide together:
+**Manage and serve local LLMs. One API. Multiple backends.**
 
-- switch between vLLM and llama.cpp models without restarting the manager;
-- optionally move Qwen image encoding to CPU to preserve GPU memory;
-- apply model-scoped compatibility patches without modifying installed packages;
-- download, verify, describe, and safely remove managed model caches;
-- profile launch configurations and benchmark speed and quality.
+- **Lifecycle** — register, pull, validate, load, switch, unload, remove
+- **Backends** — vLLM and llama.cpp; one OpenAI-compatible `/v1/*` API
+- **Control API** — model switching, downloads, jobs, status, overhead
+- **Supervision** — backend processes, ports, credentials, runtime state
+- **vLLM patches** — model-scoped hacks; no installed-package edits
+- **GPU memory** — CPU vision encoding; native KV-cache offload
+- **Performance** — live monitoring, benchmarks, profiling, evals
+- **Debugging** — cleanup, crash capture, focused runtime diagnostics
 
-> **Hardware scope:** shipped defaults and runtime pins target one NVIDIA RTX
-> 5090 (Blackwell SM120), CUDA 13, and NVFP4 Qwen models. Treat them as a tested
-> hardware recipe, not portable defaults. Edit the copied config before using
-> another GPU or model family.
+> ### Example: Qwen3.8-27B Quasar Pruned - NVFP4 - MTP3
+>
+> Settings shipped in default config.
+>
+> | Capability | Result | Capability | Result |
+> | --- | ---: | --- | ---: |
+> | Full context | **262,144 tok** | GPU KV cache | **500,015 tok** |
+> | Single stream | **109 tok/s** | 4-stream aggregate | **391 tok/s** |
+> | Prompt processing | **12.3K tok/s** | Concurrent sequences | **4** |
+> | CPU KV offload | **~744,901 tok** | Vision encoding | **CPU** |
 
-Package and benchmark pins live in `pyproject.toml`; `.env` contains only
-deployment settings and secrets.
+Ships with SM120 NVFP4 KV-cache and Qwen MTP patches, plus ready-to-run Qwen3.8
+profiles for base, Quasar, pruned, and GGUF variants.
 
 ## Install
 
-Requirements: Linux, Bash, systemd user services, Python 3.12, `uv`, an NVIDIA
-driver, and a CUDA toolchain. Clone this GitHub repository into a directory
-named `llm-control`, then run the interactive installer:
+Requires Linux with Bash, Python 3.12, `uv`, an NVIDIA driver, and a CUDA
+toolchain. The systemd user service is optional.
 
 ```bash
+git clone <repository-url> llm-control
 cd llm-control
 ./llm-control install
 ```
 
-The installer copies config to `~/.llm-control/`, then uses `uv` to create or
-reuse one managed `.venv`. Its checkbox shows installed backend versions and
-lets you choose vLLM, llama.cpp, the user service, command link, and Bash
-completion before installation starts. The PATH option appears only when
-`~/.local/bin` is missing. Non-interactive installation stops instead of
-guessing answers.
+Installer:
 
-## Use
+- copies config to `~/.llm-control/`
+- creates/reuses one `.venv`
+- installs selected vLLM and/or llama.cpp backends
+- offers `~/.local/bin/llm-control`
+- offers generated systemd user service
+- shows installed versions before changes
+- aborts non-interactive runs; no guessed answers
 
-```bash
-llm-control doctor
-llm-control ls
-llm-control pull qwen3.8:27b
-llm-control load qwen3.8:27b
-llm-control current
-llm-control unload
+Package pins: `pyproject.toml`. Deployment settings and secrets: `.env`.
+
+## CLI
+
+```text
+llm-control COMMAND [ARGUMENT ...]
 ```
 
-`llm-control add` opens `models.yaml` with `$VISUAL`, then `$EDITOR`.
-`llm-control rm MODEL` refuses to remove an active model and confirms cache and
-config removal separately. Run `llm-control COMMAND --help` for every command's
-options.
+| Command | Purpose |
+| --- | --- |
+| `ls` | model list |
+| `current` | current model |
+| `install` | setup |
+| `info` | cache usage |
+| `monitor` | live metrics |
+| `crash-logs` | crash report |
+| `crash-watch` | crash capture |
+| `unload` | stop model |
+| `edit` | edit config |
+| `load MODEL` | load model |
+| `pull MODEL [MODEL ...]` | download models |
+| `rm MODEL` | remove model |
+| `overhead` | memory overhead |
+| `cleanup` | stale entries |
+| `eval livecodebench [MODEL ...]` | code eval |
+| `eval terminal-bench [MODEL ...]` | terminal eval |
+| `profile MODEL [MODEL ...]` | settings sweep |
+| `benchmark MODEL [MODEL ...]` | speed/quality |
 
-Manual completion setup:
+Run `COMMAND --help` for options. Benchmark details: [BENCHMARKS.md](BENCHMARKS.md).
 
-```bash
-source <(llm-control completion bash)
+## Config
+
+First directory containing `models.yaml` wins:
+
+1. process `LLM_CONTROL_CONFIG_DIR`
+2. `~/.llm-control/`
+3. repository `.llm-control/`
+
+Value precedence:
+
+```text
+selected .env > process environment > built-in defaults
 ```
 
-### Profile and benchmark
+Key presence wins. Empty `.env` value still overrides process environment.
+`LLM_CONTROL_CONFIG_DIR` stays process-only: it selects `.env`.
 
-```bash
-llm-control profile qwen3.8:27b --runs 5
-llm-control benchmark qwen3.8:27b --tasks smoke --task-limit 10
-```
+### Model paths
 
-The profiler compares launch settings and restores the exact model that was
-active before the run, including after failure or Ctrl-C. The benchmark command
-runs a prompt-corpus speed check and optional `lm-eval` tasks. See
-[BENCHMARKS.md](BENCHMARKS.md) for result semantics and experimental harnesses.
+- `org/model` — Hugging Face repo; `pull` downloads it
+- `/absolute/path` — local checkpoint or GGUF
+- `./path`, `../path` — relative to selected config directory
+- `~/path` — home-relative local path
 
-## Config and model paths
+Hugging Face auth: `hf auth login`, `HF_TOKEN`, or
+`HUGGING_FACE_HUB_TOKEN`. systemd does not read `.bashrc`; use Hugging Face
+credential storage or service `.env`.
 
-Config discovery stops at the first directory containing `models.yaml`:
+Managed cache:
 
-1. `LLM_CONTROL_CONFIG_DIR` from the process environment;
-2. `~/.llm-control/`;
-3. the repository's `.llm-control/`.
+- `hf_checkpoint_manifest.json` beside model data
+- relative snapshot/weight paths and sizes
+- manifest = completeness source of truth
+- `pull` never rewrites `models.yaml`
+- purge rejects traversal and symlink escape
 
-Within the selected directory, values explicitly present in `.env` override
-process environment values—even when empty. Process environment values then
-override built-in defaults. `LLM_CONTROL_CONFIG_DIR` itself is process-only
-because it selects that `.env`. Shipped `.env.example` omits Hugging Face and
-public API tokens.
-
-Relative filesystem paths in config resolve from the selected config directory.
-A `load_target` may be:
-
-- a Hugging Face repository ID such as `org/model`, downloaded under
-  `LLM_CONTROL_HF_CACHE_DIR` by `pull`;
-- an absolute local checkpoint or GGUF path;
-- a config-relative local path explicitly beginning with `./` or `../` (or a
-  home-relative path beginning with `~/`).
-
-Use the explicit prefix for relative local files: bare `org/model` syntax is a
-Hugging Face ID.
-
-Managed downloads contain `hf_checkpoint_manifest.json` with relative snapshot
-and weight paths plus sizes. This manifest is the completeness source of truth.
-Removal stays inside the configured managed cache and rejects traversal or
-symlink escape. `pull` never rewrites `models.yaml`; missing remote cache means
-“not downloaded,” while a missing explicit local path is stale.
-
-Minimal registry entry:
+Minimal model:
 
 ```yaml
 models:
@@ -113,54 +124,63 @@ models:
       max-model-len: 32768
 ```
 
-Backend `args` use exact native option names without leading `--`. Model values
-override `backend_defaults`; temporary `load` options override both. Patch names
-select exact files from `monkey-patches/` and are applied only to that launch.
+Argument merge order:
 
-For gated Hugging Face models, use `hf auth login` or set `HF_TOKEN` /
-`HUGGING_FACE_HUB_TOKEN`. A token in the selected `.env` would win over the
-shell. systemd does not source `.bashrc`, so prefer the Hugging Face credential
-store or the service `.env` for daemon downloads.
-
-## API and authentication
-
-The public listener serves `/v1/*` and `/control/*`; the backend listens on a
-separate private port. Installation generates `LLM_CONTROL_BACKEND_API_KEY` in
-the selected `.env` with mode `0600`. The proxy removes caller authorization and
-uses this private key for backend requests.
-
-Set `LLM_CONTROL_PUBLIC_API_KEY` manually to require
-`Authorization: Bearer …` on every public API route. Without it, APIs are
-unauthenticated; binding `LLM_CONTROL_HOST` beyond loopback therefore exposes
-model execution and lifecycle controls to the network.
-
-```bash
-curl -H 'Authorization: Bearer <public-key>' \
-  http://127.0.0.1:8000/control/models/current
-
-curl -H 'Authorization: Bearer <public-key>' \
-  -H 'Content-Type: application/json' \
-  http://127.0.0.1:8000/v1/chat/completions \
-  -d '{"model":"qwen3.8:27b","messages":[{"role":"user","content":"Hello"}]}'
+```text
+backend_defaults < model args < temporary load overrides
 ```
 
-Control routes intentionally exclude config mutation. Edit and validate
-`models.yaml` through the CLI instead.
+Backend `args` use native option names without `--`. `vllm_patches` selects
+files from `monkey-patches/`; patches apply only to that launch.
+
+The shipped vLLM config reuses its startup memory plan when the model, launch
+settings, environment, and patches are unchanged. Any change invalidates it.
+
+## API and auth
+
+- public inference: `/v1/*`
+- public management: `/control/*`
+- private backend: separate loopback port
+- installer-generated backend key: mode-`0600` `.env`
+- proxy replaces caller authorization with backend credential
+
+Optional public auth:
+
+```dotenv
+LLM_CONTROL_PUBLIC_API_KEY=change-me
+```
+
+Set: bearer auth required for every `/v1/*` and `/control/*` request. Unset:
+no public auth. Do not expose an unauthenticated non-loopback bind to an
+untrusted network.
+
+Inference-request model switching is off by default. Enable it in `.env` with:
+
+```dotenv
+LLM_CONTROL_API_MODEL_SWITCHING=1
+```
+
+When enabled, `GET /v1/models` lists every model in `models.yaml` plus each
+`MODEL:PROFILE` submodel under `request_profiles`. An inference request naming a
+different entry loads its base model before forwarding the request. When
+disabled, inference requests do not switch models and `/v1/models` describes
+only the active backend.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/control/models` | List configured models and cache state |
-| `GET` | `/control/models/current` | Report active model and backend state |
-| `POST` | `/control/models/load` | Load a model synchronously |
-| `POST` | `/control/models/load-async` | Start a load job |
-| `POST` | `/control/models/unload` | Stop the backend |
-| `POST` | `/control/models/pull` | Start a managed download |
-| `GET` | `/control/jobs/{id}` | Inspect an asynchronous job |
-| `GET` | `/control/overhead` | Report measured runtime overhead |
+| `GET` | `/control/models` | Models and cache state |
+| `GET` | `/control/models/current` | Active model and backend |
+| `POST` | `/control/models/load` | Synchronous load |
+| `POST` | `/control/models/load-async` | Asynchronous load |
+| `POST` | `/control/models/unload` | Stop backend |
+| `POST` | `/control/models/pull` | Download model |
+| `GET` | `/control/jobs/{id}` | Job status |
+| `GET` | `/control/overhead` | Runtime overhead |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for process and trust boundaries.
+Control API never edits `models.yaml`. Use `edit` and `rm`.
+
+Process and trust boundaries: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## License
 
-GPL-3.0-only. Imported patch provenance and upstream Apache-2.0 terms are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+GPL-3.0-only. Patch provenance: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

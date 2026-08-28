@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -13,6 +14,8 @@ import requests
 
 from .schemas import served_names
 from .start_vllm import (
+    LAUNCH_KEY_ENV,
+    child_env_for_vllm,
     cleanup_stale_vllm_processes,
     gpu_memory_snapshot,
     launch_child,
@@ -25,6 +28,68 @@ from .start_vllm import (
 
 class BackendError(RuntimeError):
     pass
+
+
+ENGINE_ENV_PREFIXES = (
+    "CUDA_",
+    "FLASHINFER_",
+    "NCCL_",
+    "NVIDIA_",
+    "PYTORCH_",
+    "TORCH_",
+    "TRITON_",
+    "VLLM_",
+)
+ENGINE_ENV_NAMES = {"CC", "CUDAHOSTCXX", "CXX", "LD_LIBRARY_PATH"}
+
+
+def _patch_fingerprints(
+    record: dict[str, Any], runtime_env: dict[str, str]
+) -> list[dict[str, str | None]]:
+    config_dir = runtime_env.get("LLM_CONTROL_CONFIG_DIR")
+    fingerprints = []
+    for name in record.get("vllm_patches") or []:
+        digest = None
+        if config_dir:
+            try:
+                contents = (
+                    Path(config_dir) / "monkey-patches" / f"{name}.py"
+                ).read_bytes()
+                digest = hashlib.sha256(contents).hexdigest()
+            except OSError:
+                pass
+        fingerprints.append({"name": name, "sha256": digest})
+    return fingerprints
+
+
+def launch_key(record: dict[str, Any], runtime_env: dict[str, str]) -> str:
+    launch_env = {
+        str(key): str(value) for key, value in (record.get("launch_env") or {}).items()
+    }
+    launch_env.pop(LAUNCH_KEY_ENV, None)
+    launch_env.pop("LLM_CONTROL_PATCHES", None)
+    effective_env = child_env_for_vllm(runtime_env)
+    effective_env.update(launch_env)
+    engine_env = {
+        key: value
+        for key, value in effective_env.items()
+        if key in ENGINE_ENV_NAMES or key.startswith(ENGINE_ENV_PREFIXES)
+    }
+    payload = {
+        "schema": 1,
+        "backend": record["backend"],
+        "load_target": record["load_target"],
+        "args": record.get("args") or {},
+        "launch_env": launch_env,
+        "served_names": served_names(record),
+        "patches": _patch_fingerprints(record, runtime_env),
+        "engine_env": engine_env,
+        "llama_server_bin": runtime_env.get("LLM_CONTROL_LLAMA_SERVER_BIN", ""),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def launch_identity(status: dict[str, Any]) -> tuple[Any, Any] | None:
@@ -57,13 +122,18 @@ class BackendManager:
 
     def _launch_config(self, record: dict[str, Any]) -> dict[str, str]:
         launch_env = dict(record.get("launch_env") or {})
+        launch_env.pop(LAUNCH_KEY_ENV, None)
         launch_env.pop("LLM_CONTROL_PATCHES", None)
         if patches := record.get("vllm_patches"):
             launch_env["LLM_CONTROL_PATCHES"] = json.dumps(patches)
+        key = launch_key(record, self.runtime_env)
+        if record["backend"] == "vllm":
+            launch_env[LAUNCH_KEY_ENV] = key
         return {
             "backend": record["backend"],
             "load_target": record["load_target"],
             "launch_id": uuid.uuid4().hex,
+            "launch_key": key,
             "args": json.dumps(record.get("args") or {}),
             "launch_env": json.dumps(launch_env),
             "served_names": json.dumps(served_names(record)),
@@ -83,6 +153,7 @@ class BackendManager:
                     "stage": "preparing GPU for reload",
                     "load_target": config["load_target"],
                     "launch_id": config["launch_id"],
+                    "launch_key": config["launch_key"],
                 },
                 self._child,
             )
@@ -94,6 +165,7 @@ class BackendManager:
                 "load_target": config["load_target"],
                 "args": record.get("args") or {},
                 "launch_id": config["launch_id"],
+                "launch_key": config["launch_key"],
                 "pid": child.pid,
                 "started_at": time.time(),
                 "restart_count": 0,
@@ -108,6 +180,19 @@ class BackendManager:
                 daemon=True,
             ).start()
         return config["launch_id"]
+
+    def is_ready(self, record: dict[str, Any]) -> bool:
+        status = self.launch_status()
+        if (
+            status.get("state") != "running"
+            or status.get("launch_key") != launch_key(record, self.runtime_env)
+        ):
+            return False
+        try:
+            names = set(self.model_names())
+        except (requests.RequestException, TypeError, ValueError):
+            return False
+        return bool(names.intersection(served_names(record)))
 
     def _watch_child(
         self,

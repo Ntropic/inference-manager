@@ -127,8 +127,10 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     args = normalize_args(payload.get("args"), backend)
     launch_env = optional_env_object(payload, "launch_env") or {}
-    if "LLM_CONTROL_PATCHES" in launch_env:
-        raise ValueError("launch_env cannot override manager-owned LLM_CONTROL_PATCHES")
+    manager_env = {"LLM_CONTROL_LAUNCH_KEY", "LLM_CONTROL_PATCHES"}
+    if blocked := manager_env.intersection(launch_env):
+        key = min(blocked)
+        raise ValueError(f"launch_env cannot override manager-owned {key}")
     if vision_device == "cpu":
         args.update({
             "language-model-only": False,

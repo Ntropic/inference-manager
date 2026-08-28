@@ -46,11 +46,15 @@ only its selected patch modules, then starts either:
 - vLLM through `python -m llm_control.vllm_entrypoint serve`; or
 - the pinned managed `llama-server` binary.
 
-Only one child is active. Switching models replaces it without restarting the
+Only one child is active. A management load replaces it without restarting the
 manager. Status, state, and log paths resolve from config. A manager restart
-reloads `default_model`; profiling
-restores the exact pre-run model, or returns to unloaded state when none was
-active.
+reloads `default_model`; profiling restores the exact pre-run model, or returns
+to unloaded state when none was active.
+
+An identical load keeps the healthy child. For a restarted vLLM child, the
+upstream startup-plan cache reuses KV sizing and skips memory profiling only
+when llm-control's effective launch fingerprint and vLLM's hardware/config
+fingerprint both match.
 
 ## Request and authentication flow
 
@@ -64,11 +68,16 @@ The inference child binds its own port and always receives
 header and injects this backend bearer, so public credentials and arbitrary
 caller credentials never reach the child.
 
-For `/v1/*`, the proxy resolves public model names, applies configured request
-defaults, and can convert supported Qwen image inputs to CPU-generated embeds.
-It then forwards the request and streams the response. `/control/*` stays in the
-manager and exposes reads, load/unload, pull, jobs, and overhead—not registry
-mutation.
+By default, `/v1/*` requests use the active backend and cannot switch models.
+With `LLM_CONTROL_API_MODEL_SWITCHING=1`, the manager serves `/v1/models` from
+the selected `models.yaml`, listing every configured model and each
+`MODEL:PROFILE` entry under `request_profiles`. An inference request naming a
+different entry synchronously loads its base model before forwarding it.
+
+The proxy applies configured request defaults and can convert supported Qwen
+image inputs to CPU-generated embeds. It then forwards the request and streams
+the response. `/control/*` stays in the manager and exposes reads, load/unload,
+pull, jobs, and overhead—not registry mutation.
 
 ## Cache boundary
 
@@ -81,4 +90,4 @@ Explicit local targets remain user-owned. Deletion is allowed only for a
 resolved path inside the managed cache; absolute-path injection, `..`, and
 symlink escape are rejected. Missing remote cache is an ordinary “not
 downloaded” state. Missing explicit local targets and corrupt/incomplete managed
-caches are reported by `doctor`.
+caches are reported by `cleanup`.

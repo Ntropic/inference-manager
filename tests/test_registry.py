@@ -312,6 +312,8 @@ def test_resolve_request_profile_maps_virtual_name(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    resolved = Registry(models_path, cache_root).resolve_request_profile("example:fim")
+    registry = Registry(models_path, cache_root)
+    resolved = registry.resolve_request_profile("example:fim")
 
     assert resolved == ("example", {"endpoint": "completions", "fim": True})
+    assert registry.request_model_names() == ["example", "example:fim"]

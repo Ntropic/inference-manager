@@ -1139,13 +1139,13 @@ def validate_models_file(path: Path) -> None:
 def run_editor(path: Path) -> None:
     editor = ENV.get("VISUAL") or ENV.get("EDITOR")
     if not editor:
-        raise SystemExit("set $VISUAL or $EDITOR before running llm-control add")
+        raise SystemExit("set $VISUAL or $EDITOR before running llm-control edit")
     completed = subprocess.run([*shlex.split(editor), str(path)], check=False)
     if completed.returncode:
         raise RuntimeError(f"editor exited with status {completed.returncode}")
 
 
-def cmd_add(_: argparse.Namespace) -> int:
+def cmd_edit(_: argparse.Namespace) -> int:
     path = CONFIG_DIR / "models.yaml"
     original = path.read_bytes()
     backup = path.with_suffix(path.suffix + ".bak")
@@ -1951,7 +1951,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
     return int(failed)
 
 
-def cmd_doctor(_: argparse.Namespace) -> int:
+def cmd_cleanup(_: argparse.Namespace) -> int:
     from llm_control.registry import Registry, RegistryError
 
     errors = 0
@@ -2154,8 +2154,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Command groups:
   Setup:                    install, completion
-  Models:                   ls, current, add, load, unload, pull, rm
-  Monitoring/Diagnostics:  info, monitor, overhead, doctor, crash-logs, crash-watch
+  Models:                   ls, current, edit, load, unload, pull, rm
+  Monitoring/Diagnostics:  info, monitor, overhead, cleanup, crash-logs, crash-watch
   Profiling/Benchmarking:   profile, benchmark, eval""",
     )
     parser.add_argument(
@@ -2220,8 +2220,8 @@ def build_parser() -> argparse.ArgumentParser:
     unload.add_argument("--json", action="store_true", help="print full JSON response")
     unload.set_defaults(func=cmd_unload)
 
-    add = subparsers.add_parser("add", help="edit and validate models.yaml")
-    add.set_defaults(func=cmd_add)
+    edit = subparsers.add_parser("edit", help="edit and validate models.yaml")
+    edit.set_defaults(func=cmd_edit)
 
     load = subparsers.add_parser("load", help="select and load a configured model")
     load.add_argument("name", help="configured model name")
@@ -2291,8 +2291,8 @@ def build_parser() -> argparse.ArgumentParser:
     overhead.set_defaults(func=cmd_overhead)
 
     subparsers.add_parser(
-        "doctor", help="check config, runtime, auth, service, and cache"
-    ).set_defaults(func=cmd_doctor)
+        "cleanup", help="check installation and remove stale model entries"
+    ).set_defaults(func=cmd_cleanup)
 
     eval_parser = subparsers.add_parser(
         "eval", help="run external eval harnesses with pinned dependencies"
