@@ -84,6 +84,24 @@ def resolve_path(config_dir: Path, value: str | Path) -> Path:
     return (config_dir / path).resolve() if not path.is_absolute() else path.resolve()
 
 
+def sync_managed_patches(
+    config_dir: Path,
+    package_dir: Path | None = None,
+) -> Path:
+    """Copy shipped patch code without replacing user configuration."""
+    package_dir = package_dir or Path(__file__).resolve().parent
+    source = package_dir.parent / CONFIG_NAME / "bugfixes"
+    target = config_dir / "bugfixes"
+    if source.resolve() != target.resolve():
+        shutil.copytree(
+            source,
+            target,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+    return config_dir
+
+
 def install_config_dir(
     package_dir: Path | None = None,
     home: Path | None = None,
@@ -94,7 +112,7 @@ def install_config_dir(
     target = Path(environ[CONFIG_DIR_ENV]).expanduser() if environ.get(CONFIG_DIR_ENV) else (home or Path.home()) / CONFIG_NAME
     target = target.resolve()
     if (target / "models.yaml").is_file():
-        return target
+        return sync_managed_patches(target, package_dir)
     source = package_dir.parent / CONFIG_NAME
     if not (source / "models.yaml").is_file():
         raise FileNotFoundError(f"shipped config not found: {source}")
@@ -109,7 +127,7 @@ def install_config_dir(
         shutil.copy2(example, env_file)
     if env_file.exists():
         env_file.chmod(0o600)
-    return target
+    return sync_managed_patches(target, package_dir)
 
 
 def main(argv: list[str] | None = None) -> int:

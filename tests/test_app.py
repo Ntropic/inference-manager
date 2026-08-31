@@ -45,11 +45,12 @@ def test_selected_env_overrides_process_environment_by_key_presence(
     (config_dir / ".env").write_text(
         "LLM_CONTROL_BACKEND_PORT=9001\n"
         "LLM_CONTROL_BACKEND_API_KEY=file-secret\n"
-        "LLM_CONTROL_PUBLIC_API_KEY=\n"
-        "LLM_CONTROL_API_MODEL_SWITCHING=1\n",
+        "LLM_CONTROL_PUBLIC_API_KEY=\n",
         encoding="utf-8",
     )
-    (config_dir / "models.yaml").write_text("models: {}\n", encoding="utf-8")
+    (config_dir / "models.yaml").write_text(
+        "api_model_switching: true\nmodels: {}\n", encoding="utf-8"
+    )
     monkeypatch.setenv("LLM_CONTROL_ROOT", str(root))
     monkeypatch.setenv("LLM_CONTROL_BACKEND_PORT", "9002")
     monkeypatch.setenv("LLM_CONTROL_BACKEND_API_KEY", "process-secret")
@@ -127,8 +128,10 @@ def test_selected_model_is_not_reported_loaded_when_backend_is_down(
 
 def test_request_models_formats_registry_catalog() -> None:
     service = ControlService.__new__(ControlService)
+    service.api_model_switching = True
     service.registry = types.SimpleNamespace(
-        request_model_names=lambda: ["example", "example:fim"]
+        request_model_names=lambda: ["example", "example:fim"],
+        current=lambda: (None, None),
     )
 
     assert service.request_models() == {

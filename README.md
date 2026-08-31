@@ -6,8 +6,8 @@
 - **Backends** — vLLM and llama.cpp; one OpenAI-compatible `/v1/*` API
 - **Control API** — model switching, downloads, jobs, status, overhead
 - **Supervision** — backend processes, ports, credentials, runtime state
-- **vLLM patches** — model-scoped hacks; no installed-package edits
-- **GPU memory** — CPU vision encoding; native KV-cache offload
+- **SM120 NVFP4** — writer-side vLLM cache integration; pinned FlashInfer prefill fix
+- **GPU memory** — CPU vision encoding; compact NVFP4 KV cache
 - **Performance** — live monitoring, benchmarks, profiling, evals
 - **Debugging** — cleanup, crash capture, focused runtime diagnostics
 
@@ -17,10 +17,10 @@
 >
 > | Capability | Result | Capability | Result |
 > | --- | ---: | --- | ---: |
-> | Full context | **262,144 tok** | GPU KV cache | **500,015 tok** |
-> | Single stream | **109 tok/s** | 4-stream aggregate | **391 tok/s** |
-> | Prompt processing | **12.3K tok/s** | Concurrent sequences | **4** |
-> | CPU KV offload | **~744,901 tok** | Vision encoding | **CPU** |
+> | Full context | **262,144 tok** | GPU KV cache | **487,879 tok (1.86× ctx)** |
+> | Single stream | **103–104 tok/s** | 4-stream aggregate | **409–410 tok/s** |
+> | Prompt processing | **13.4K–13.6K tok/s** | Concurrent sequences | **4** |
+> | CPU KV offload | **Disabled** | Vision encoding | **CPU** |
 
 Ships with SM120 NVFP4 KV-cache and Qwen MTP patches, plus ready-to-run Qwen3.8
 profiles for base, Quasar, pruned, and GGUF variants.
@@ -62,7 +62,6 @@ llm-control COMMAND [ARGUMENT ...]
 | `info` | cache usage |
 | `monitor` | live metrics |
 | `crash-logs` | crash report |
-| `crash-watch` | crash capture |
 | `unload` | stop model |
 | `edit` | edit config |
 | `load MODEL` | load model |
@@ -131,7 +130,7 @@ backend_defaults < model args < temporary load overrides
 ```
 
 Backend `args` use native option names without `--`. `vllm_patches` selects
-files from `monkey-patches/`; patches apply only to that launch.
+files from `bugfixes/`; bugfixes apply only to that launch.
 
 The shipped vLLM config reuses its startup memory plan when the model, launch
 settings, environment, and patches are unchanged. Any change invalidates it.

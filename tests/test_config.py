@@ -8,6 +8,7 @@ from llm_control.config import (
     find_config_dir,
     install_config_dir,
     resolve_path,
+    sync_managed_patches,
 )
 
 
@@ -69,13 +70,32 @@ def test_install_copies_shipped_defaults(tmp_path: Path) -> None:
     (source / ".env.example").write_text("PORT=8000\n", encoding="utf-8")
     (source / ".env").write_text("SECRET=do-not-copy\n", encoding="utf-8")
     (source / "models.yaml.bak").write_text("secret backup\n", encoding="utf-8")
-    (source / "monkey-patches").mkdir()
+    (source / "bugfixes").mkdir()
 
     target = install_config_dir(package_dir, home, {})
 
     assert target == (home / ".llm-control").resolve()
     assert (target / "models.yaml").is_file()
-    assert (target / "monkey-patches").is_dir()
+    assert (target / "bugfixes").is_dir()
     assert (target / ".env").read_text(encoding="utf-8") == "PORT=8000\n"
     assert (target / ".env").stat().st_mode & 0o777 == 0o600
     assert not (target / "models.yaml.bak").exists()
+
+
+def test_managed_patches_update_without_replacing_local_config(tmp_path: Path) -> None:
+    package_dir = tmp_path / "install" / "llm_control"
+    shipped = package_dir.parent / ".llm-control" / "bugfixes"
+    live = tmp_path / ".llm-control"
+    package_dir.mkdir(parents=True)
+    shipped.mkdir(parents=True)
+    write_config(live)
+    (shipped / "managed.py").write_text("new\n", encoding="utf-8")
+    (live / "bugfixes").mkdir()
+    (live / "bugfixes" / "managed.py").write_text("old\n", encoding="utf-8")
+    (live / "bugfixes" / "local.py").write_text("local\n", encoding="utf-8")
+
+    sync_managed_patches(live, package_dir)
+
+    assert (live / "models.yaml").read_text(encoding="utf-8") == "models: {}\n"
+    assert (live / "bugfixes" / "managed.py").read_text(encoding="utf-8") == "new\n"
+    assert (live / "bugfixes" / "local.py").read_text(encoding="utf-8") == "local\n"

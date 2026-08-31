@@ -2,33 +2,30 @@
 # HF owner/repo values download under LLM_CONTROL_HF_CACHE_DIR. Explicit
 # relative paths resolve from this directory; absolute paths remain absolute.
 default_model: qwen3.8:27b-quasar-pruned
+api_model_switching: false
+pull_on_load: true
 
 backend_defaults:
   vllm:
     vision_device: cpu
     vllm_patches:
+      # Requires the PR #46329 writer-side SM120 cache build.
       - nvfp4_kv_sm120
       # Pinned Qwen MTP backports required by this SM120 recipe.
       - qwen_mtp_shared_weights  # vLLM PR #44644
       - qwen_gdn_mtp_bounds     # vLLM PR #50021
     args:
       max-num-seqs: 4
-      max-num-batched-tokens: 4096
-      gpu-memory-utilization: 0.92
+      # SM120 NVFP4: >2.5k prefill caused Xid 79; 2,048 passed 94k-prefix replay.
+      max-num-batched-tokens: 2048
+      gpu-memory-utilization: 0.94
       enable-chunked-prefill: true
       no-async-scheduling: true
       kv-cache-dtype: nvfp4
-      kv-offloading-size: 16
-      kv-offloading-backend: native
-      kv-transfer-config:
-        kv_load_failure_policy: recompute
       attention-backend: FLASHINFER
       compilation-config:
         mode: 3
         cudagraph_mode: PIECEWISE
-      speculative-config:
-        method: mtp
-        num_speculative_tokens: 3
       enable-prefix-caching: true
       reasoning-parser: qwen3
       quantization: modelopt
@@ -49,6 +46,9 @@ models:
       language-model-only: false
       linear-backend: cutlass
       enable-auto-tool-choice: true
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 3
     request_profile: &qwen38_request_profile
       parameters:
         temperature: 1.0
@@ -78,6 +78,9 @@ models:
       language-model-only: false
       linear-backend: cutlass
       enable-auto-tool-choice: true
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 3
     request_profile: *qwen38_request_profile
 
   qwen3.8:27b-pruned:
@@ -90,6 +93,9 @@ models:
       language-model-only: false
       linear-backend: cutlass
       enable-auto-tool-choice: true
+      speculative-config:
+        method: mtp
+        num_speculative_tokens: 3
     request_profile: *qwen38_request_profile
     request_profiles:
       fim:
@@ -101,12 +107,36 @@ models:
     load_target: /models/models/derived-quasar-qwen3.8-27b-nvfp4-pruned-unsloth-mtp
     args:
       max-model-len: 262144
+      kv-offloading-size: 16
+      kv-transfer-config:
+        kv_load_failure_policy: recompute
       quantization: compressed-tensors
       tool-call-parser: qwen3_coder
       language-model-only: false
-      linear-backend: cutlass
+      linear-backend: flashinfer_b12x
       enable-auto-tool-choice: true
     request_profile: *qwen38_request_profile
+    request_profiles:
+      fim:
+        endpoint: completions
+        fim: true
+    variants:
+      mtp3:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+      dflash2:
+        dependencies:
+          dflash2:
+            source_model: josch15366/Qwen3.8-27B-DFlash2-FP8
+        vllm_patches:
+          - dflash_quantized_draft
+        args:
+          speculative-config:
+            method: dflash
+            model: ${dependency:dflash2}
+            num_speculative_tokens: 7
 
   qwen3.8:27b-gguf-q4-xl:
     backend: llama.cpp

@@ -6,18 +6,18 @@ Apache-2.0 material; their upstream notices and license remain in force.
 The installer uses [Questionary 2.1.1](https://github.com/tmbo/questionary),
 distributed under the MIT License.
 
-## Runtime patches
+## Runtime bugfixes
 
-- `.llm-control/monkey-patches/nvfp4_kv_sm120.py` adapts
+- `.llm-control/bugfixes/nvfp4_kv_sm120.py` adapts
   [hikarioyama/vllm-nvfp4-kv-sm120 at f6156ee3](https://github.com/hikarioyama/vllm-nvfp4-kv-sm120/commit/f6156ee3b22b24885a52c02bdafb34a9c201fe86)
   and routing from [vLLM PR 50288](https://github.com/vllm-project/vllm/pull/50288).
   This version retains vLLM's swizzled V scales, de-swizzles them in an isolated
   FlashInfer overlay, requires HND, and uses FA2 for prefill and decode.
-- `.llm-control/monkey-patches/qwen_gdn_mtp_bounds.py` backports the
+- `.llm-control/bugfixes/qwen_gdn_mtp_bounds.py` backports the
   Qwen-relevant FLA, causal-convolution, and Mamba-copy bounds from
   [vLLM PR 50021](https://github.com/vllm-project/vllm/pull/50021) to vLLM
   0.27.1; KDA and Mamba2 changes are omitted.
-- `.llm-control/monkey-patches/qwen_mtp_shared_weights.py` adapts
+- `.llm-control/bugfixes/qwen_mtp_shared_weights.py` adapts
   [vLLM PR 44644](https://github.com/vllm-project/vllm/pull/44644) to vLLM
   0.27.1 and a single pipeline stage using temporary module-global constructor
   swaps.

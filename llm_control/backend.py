@@ -53,7 +53,7 @@ def _patch_fingerprints(
         if config_dir:
             try:
                 contents = (
-                    Path(config_dir) / "monkey-patches" / f"{name}.py"
+                    Path(config_dir) / "bugfixes" / f"{name}.py"
                 ).read_bytes()
                 digest = hashlib.sha256(contents).hexdigest()
             except OSError:
@@ -80,6 +80,7 @@ def launch_key(record: dict[str, Any], runtime_env: dict[str, str]) -> str:
         "backend": record["backend"],
         "load_target": record["load_target"],
         "args": record.get("args") or {},
+        "dependencies": record.get("resolved_dependencies") or {},
         "launch_env": launch_env,
         "served_names": served_names(record),
         "patches": _patch_fingerprints(record, runtime_env),

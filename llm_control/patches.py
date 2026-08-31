@@ -16,7 +16,7 @@ PATCH_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 def patch_file(name: str, config_dir: Path | None = None) -> Path:
     if not isinstance(name, str) or not PATCH_NAME.fullmatch(name):
         raise ValueError(f"invalid vllm patch name: {name!r}")
-    path = (config_dir or find_config_dir()) / "monkey-patches" / f"{name}.py"
+    path = (config_dir or find_config_dir()) / "bugfixes" / f"{name}.py"
     if not path.is_file():
         raise ValueError(f"unknown vllm patch: {name}")
     return path

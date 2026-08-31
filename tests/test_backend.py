@@ -55,7 +55,7 @@ def test_launch_key_tracks_effective_settings_environment_and_patch_code(
     tmp_path,
 ) -> None:
     config_dir = tmp_path / "config"
-    patch_dir = config_dir / "monkey-patches"
+    patch_dir = config_dir / "bugfixes"
     patch_dir.mkdir(parents=True)
     patch = patch_dir / "tuning.py"
     patch.write_text("value = 1\n", encoding="utf-8")

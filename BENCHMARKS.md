@@ -11,15 +11,25 @@ case, and sends sequential prefill/decode requests:
 
 ```bash
 llm-control profile qwen3.8:27b \
+  --measure kv-gib kv-tokens gpu-gib acceptance \
+  --pp 512 2048 \
+  --tg 128 \
+  --concurrent 1 4 \
   --attention-backend FLASHINFER TRITON_ATTN \
   --speculative-config '{"method":"mtp","num_speculative_tokens":0}' \
                        '{"method":"mtp","num_speculative_tokens":2}' \
   --runs 5
 ```
 
-It records launch failures without abandoning later cases and reports prefill
-throughput, decode throughput excluding the token produced during prefill, and
-MTP acceptance when metrics provide it. Results default under
+Backend options form table rows; requested measurements and concurrencies form
+columns. Unspecified backend options retain their `models.yaml` values. Failed
+measurements render as dashes, with details in the exceptions artifact. Use
+`gpu-gib` for live used/total GPU memory after the row's requests. Use
+concurrent throughput cells as `aggregate (per-request×concurrency)`;
+`acceptance` reports average accepted speculative tokens per draft round. Use
+`--format tsv` to replace the default Markdown table. The profiler
+automatically moves `speculative-config` and `gpu-memory-utilization` to the
+end of the matrix and prunes higher values in a failed branch. Results default under
 `LLM_CONTROL_PROFILE_ROOT`; `--no-save` prints a throwaway run and
 `--resume` continues an existing result set.
 

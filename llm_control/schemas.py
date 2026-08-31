@@ -90,6 +90,49 @@ def normalize_virtual_profiles(value: Any) -> dict[str, dict[str, Any]]:
     return value
 
 
+def normalize_dependencies(value: Any) -> dict[str, dict[str, str]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("dependencies must be a YAML mapping")
+    dependencies: dict[str, dict[str, str]] = {}
+    for name, payload in value.items():
+        if not isinstance(name, str) or not name or any(char in name for char in "@:$"):
+            raise ValueError("dependency names must be non-empty selector-safe strings")
+        source_model = payload if isinstance(payload, str) else payload.get("source_model") if isinstance(payload, dict) else None
+        if not isinstance(source_model, str) or not source_model.strip():
+            raise ValueError(f"dependency '{name}' requires source_model")
+        dependencies[name] = {"source_model": source_model.strip(), "load_target": source_model.strip()}
+    return dependencies
+
+
+def normalize_variants(value: Any, backend: str) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("variants must be a YAML mapping")
+    variants: dict[str, dict[str, Any]] = {}
+    for name, payload in value.items():
+        if not isinstance(name, str) or not name or any(char in name for char in "@:"):
+            raise ValueError("variant names must be non-empty selector-safe strings")
+        if name == "plain":
+            raise ValueError("plain is implicit and must not be declared as a variant")
+        if not isinstance(payload, dict):
+            raise ValueError(f"variant '{name}' must be a YAML mapping")
+        unknown = set(payload) - {"args", "dependencies", "vllm_patches"}
+        if unknown:
+            raise ValueError(f"variant '{name}' has unknown keys: {', '.join(sorted(unknown))}")
+        variants[name] = {
+            "args": normalize_args(payload.get("args"), backend, f"variants.{name}.args"),
+            "dependencies": normalize_dependencies(payload.get("dependencies")),
+            "vllm_patches": payload.get("vllm_patches") or [],
+        }
+        if not isinstance(variants[name]["vllm_patches"], list) or any(not isinstance(patch, str) for patch in variants[name]["vllm_patches"]):
+            raise ValueError(f"variant '{name}' vllm_patches must be a list of names")
+        validate_patch_names(variants[name]["vllm_patches"])
+    return variants
+
+
 def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
@@ -126,6 +169,13 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
     validate_patch_names(patches)
 
     args = normalize_args(payload.get("args"), backend)
+    dependencies = normalize_dependencies(payload.get("dependencies"))
+    variants = normalize_variants(payload.get("variants"), backend)
+    default_variant = payload.get("default_variant")
+    if default_variant is not None and (
+        not isinstance(default_variant, str) or default_variant not in variants
+    ):
+        raise ValueError("default_variant must name a declared variant")
     launch_env = optional_env_object(payload, "launch_env") or {}
     manager_env = {"LLM_CONTROL_LAUNCH_KEY", "LLM_CONTROL_PATCHES"}
     if blocked := manager_env.intersection(launch_env):
@@ -144,6 +194,9 @@ def normalize_model_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "quant_variant": quant_variant.strip() if isinstance(quant_variant, str) else None,
         "load_target": load_target.strip(),
         "args": args,
+        "dependencies": dependencies,
+        "variants": variants,
+        "default_variant": default_variant,
         "request_profile": normalize_request_profile(payload.get("request_profile")),
         "request_profiles": normalize_virtual_profiles(payload.get("request_profiles")),
         "launch_env": launch_env,

@@ -146,11 +146,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if path.startswith("/control/") or path == "/control/models":
             self.handle_control(path)
             return
-        if (
-            self.command == "GET"
-            and path == "/v1/models"
-            and self.service.api_model_switching
-        ):
+        if self.command == "GET" and path == "/v1/models":
             self.respond_json(HTTPStatus.OK, self.service.request_models())
             return
         self.forward_request()
@@ -200,16 +196,27 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.command == "POST" and body:
             try:
                 payload = json.loads(body.decode("utf-8"))
-                resolved = self.service.registry.resolve_request_profile(payload.get("model", ""))
-                if resolved:
-                    payload = apply_request_profile(path, payload, *resolved)
-                if self.service.api_model_switching and payload.get("model"):
-                    self.service.ensure_request_model(payload["model"])
-                payload = apply_request_defaults(payload, self.service.registry.request_profile(payload.get("model", "")))
+                requested_model = payload.get("model", "")
+                selector = self.service.registry.selector_for_request(requested_model)
+                resolved = self.service.registry.resolve_request_profile(requested_model)
                 try:
-                    record = self.service.registry.get_model(payload.get("model", ""))
+                    record = self.service.registry.get_model(selector)
                 except RegistryError:
                     record = {}
+                if not record:
+                    raise ValueError(f"unknown model selector '{requested_model}'")
+                if self.service.api_model_switching:
+                    self.service.ensure_request_model(selector)
+                else:
+                    active, _active_record = self.service.registry.current()
+                    if active != selector:
+                        raise self.service.model_not_loaded(selector)
+                if resolved:
+                    payload = apply_request_profile(path, payload, *resolved)
+                else:
+                    payload = dict(payload)
+                    payload["model"] = record["name"]
+                payload = apply_request_defaults(payload, self.service.registry.request_profile(payload.get("model", "")))
                 payload = apply_cpu_vision(payload, record)
                 body = json.dumps(payload).encode("utf-8")
                 headers["Content-Length"] = str(len(body))

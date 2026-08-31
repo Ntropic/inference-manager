@@ -171,37 +171,21 @@ def test_load_progress_omits_cache_incomplete_and_pid(capsys) -> None:
 def test_monitor_line_is_compact() -> None:
     line = (
         "INFO 08-21 12:21:31 [loggers.py:310] Engine 000: "
-        "Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 93.0 tokens/s, "
+        "Avg prompt throughput: 2048.5 tokens/s, Avg generation throughput: 93.0 tokens/s, "
         "Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 27.7%, "
-        "Prefix cache hit rate: 0.0%"
+        "Prefix cache hit rate: 81.2%"
     )
     assert CONTROL["format_monitor_line"](line) == (
-        "12:21:31 │          - │             93.0 │      1 │ "
-        "     0 │     27.7 │        -"
+        "12:21:31 │        2048.5 │             93.0 │      1 │ "
+        "     0 │          27.7 │         81.2 │            -"
     )
-    assert CONTROL["format_monitor_line"](line, 0.625, 2048) == (
-        "12:21:31 │       2048 │             93.0 │      1 │ "
-        "     0 │     27.7 │     62.5"
+    assert CONTROL["format_monitor_line"](line, 0.625) == (
+        "12:21:31 │        2048.5 │             93.0 │      1 │ "
+        "     0 │          27.7 │         81.2 │         62.5"
     )
     assert CONTROL["format_monitor_line"](
         line.replace("Waiting: 0 reqs,", "Waiting: 0 reqs, Deferred: 2 reqs,")
     )
-
-
-def test_monitor_reports_computed_prefill_token_delta() -> None:
-    metrics = "\n".join(
-        [
-            'vllm:prompt_tokens_by_source_total{source="local_compute"} 50000',
-            'vllm:prompt_tokens_by_source_total{source="local_cache_hit"} 30000',
-            'vllm:prompt_tokens_by_source_total{source="external_kv_transfer"} 20000',
-        ]
-    )
-    previous = CONTROL["monitor_prefill_sample"](
-        metrics.replace("50000", "45000").replace("30000", "28000")
-    )
-    current = CONTROL["monitor_prefill_sample"](metrics)
-
-    assert CONTROL["monitor_prefill_delta"](previous, current) == 5000.0
 
 
 def test_info_reports_gpu_and_cpu_kv_capacity_and_usage() -> None:
@@ -218,7 +202,6 @@ def test_info_reports_gpu_and_cpu_kv_capacity_and_usage() -> None:
     metrics = "\n".join(
         [
             'vllm:kv_cache_usage_perc{engine="0"} 0.25',
-            'vllm:kv_offload_cpu_cache_occupancy_perc{engine="0"} 0.5',
             'vllm:kv_offload_cpu_cache_usage_perc{engine="0"} 0.125',
             'vllm:kv_offload_cpu_cache_read_usage_perc{engine="0"} 0.05',
             'vllm:kv_offload_cpu_cache_write_usage_perc{engine="0"} 0.075',
@@ -231,8 +214,9 @@ def test_info_reports_gpu_and_cpu_kv_capacity_and_usage() -> None:
     assert CONTROL["format_info"](payload, metrics) == [
         "Model: qwen",
         "Backend: ready (running)",
-        "GPU KV cache: 2.00/8.00 GiB occupied (25.0%); capacity 400,000 tokens",
-        "CPU KV offload: 8.00/16.00 GiB occupied (50.0%); capacity ~800,000 tokens",
+        "GPU KV cache: 2.00/8.00 GiB active (25.0%); capacity 400,000 tokens",
+        "CPU KV offload: 16.00 GiB configured (resident occupancy unavailable); "
+        "capacity ~800,000 tokens",
         "CPU transfer pressure: 2.00 GiB pinned (12.5%; read 5.0%, write 7.5%)",
         "KV transferred: 2.0GiB GPU→CPU, 1.0GiB CPU→GPU",
     ]
@@ -383,20 +367,7 @@ def test_crash_watch_keeps_service_log_when_authentication_fails(
 
 def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> None:
     requests = []
-    watcher_commands = []
-
-    class Watcher:
-        returncode = None
-
-        def poll(self):
-            return self.returncode
-
-        def wait(self):
-            self.returncode = 0
-            return 0
-
-        def terminate(self):
-            self.returncode = -15
+    watcher_args = []
 
     def fake_request(method, path, payload=None):
         requests.append((method, path, payload))
@@ -404,18 +375,17 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
             return {"id": "job1", "status": "complete"}
         return {"id": "job1", "status": "starting"}
 
-    def fake_watcher(command):
+    def fake_watcher(args):
         assert requests[-1] == ("GET", "/control/jobs/job1", None)
-        watcher_commands.append(command)
-        return Watcher()
+        watcher_args.append(args)
+        return 0
 
     monkeypatch.setitem(CONTROL["cmd_load"].__globals__, "request", fake_request)
-    monkeypatch.setattr(
-        CONTROL["subprocess"],
-        "Popen",
+    monkeypatch.setitem(
+        CONTROL["cmd_load"].__globals__,
+        "cmd_crash_watch",
         fake_watcher,
     )
-    monkeypatch.setattr(CONTROL["time"], "sleep", lambda _: None)
     assert (
         CONTROL["main"](
             [
@@ -476,13 +446,8 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
         ("GET", "/control/jobs/job1", None),
     ]
     assert '"status": "complete"' in capsys.readouterr().out
-    assert watcher_commands == [
-        [
-            CONTROL["sys"].executable,
-            str(CONTROL["ROOT"] / "llm-control"),
-            "crash-watch",
-        ]
-    ]
+    assert len(watcher_args) == 1
+    assert vars(watcher_args[0]) == {"before": 5, "after": 3, "output": None}
 
 
 def test_sanitize_kernel_requires_sanitize_cuda(monkeypatch) -> None:

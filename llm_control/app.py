@@ -20,6 +20,7 @@ from .config import (
     find_config_dir,
     resolve_huggingface_token,
     resolve_path,
+    sync_managed_patches,
 )
 from .downloader import Downloader
 from .proxy import ProxyHandler
@@ -107,7 +108,7 @@ def apply_load_overrides(
 
 class ControlService:
     def __init__(self) -> None:
-        config_dir = find_config_dir()
+        config_dir = sync_managed_patches(find_config_dir())
         env = config_environment(config_dir)
         root = resolve_path(
             config_dir,
@@ -154,7 +155,9 @@ class ControlService:
                 runtime_env[key] = str(resolve_path(config_dir, runtime_env[key]))
         self.backend_api_key = env.get("LLM_CONTROL_BACKEND_API_KEY", "")
         self.public_api_key = env.get("LLM_CONTROL_PUBLIC_API_KEY", "")
-        self.api_model_switching = env.get("LLM_CONTROL_API_MODEL_SWITCHING", "0") == "1"
+        settings = self.registry.load()
+        self.api_model_switching = bool(settings.get("api_model_switching", False))
+        self.pull_on_load = bool(settings.get("pull_on_load", True))
         if not self.backend_api_key:
             raise RuntimeError(
                 "LLM_CONTROL_BACKEND_API_KEY is required; run llm-control install"
@@ -202,10 +205,7 @@ class ControlService:
     def list_models(self) -> dict[str, Any]:
         payload = self.registry.response_payload()
         selected_name = payload.get("active_model")
-        selected_record = next(
-            (record for record in payload["models"] if record["name"] == selected_name),
-            None,
-        )
+        _active, selected_record = self.registry.current()
         loaded_name = self._loaded_model(selected_name, selected_record)
         payload.update(
             selected_model=selected_name,
@@ -233,6 +233,12 @@ class ControlService:
         }
 
     def request_models(self) -> dict[str, Any]:
+        active, record = self.registry.current()
+        names = self.registry.request_model_names() if self.api_model_switching else (
+            [active, *[f"{active}:{name}" for name in sorted((record or {}).get("request_profiles") or {})]]
+            if active and record
+            else []
+        )
         return {
             "object": "list",
             "data": [
@@ -242,7 +248,7 @@ class ControlService:
                     "created": 0,
                     "owned_by": "llm-control",
                 }
-                for name in self.registry.request_model_names()
+                for name in names
             ],
         }
 
@@ -326,16 +332,52 @@ class ControlService:
             raise HttpError(HTTPStatus.NOT_FOUND, str(exc)) from exc
         try:
             record = apply_load_overrides(record, payload)
-            return normalize_model_payload(dict(record, name=name))
+            normalized = normalize_model_payload(dict(record, name=name))
+            # Normalization deliberately returns only persisted schema fields;
+            # keep selector resolution needed to refresh managed dependencies.
+            return {
+                **normalized,
+                **{
+                    key: record[key]
+                    for key in ("selector", "variant", "resolved_dependencies", "dependency_args")
+                    if key in record
+                },
+            }
         except ValueError as exc:
             raise HttpError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
 
+    def _cache_entries(self, record: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        entries = [("model", record)]
+        entries.extend((name, dependency) for name, dependency in (record.get("dependencies") or {}).items())
+        return entries
+
+    def _missing_cache_entries(self, record: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        return [(name, item) for name, item in self._cache_entries(record) if not cache_summary(self.cache_root, item)["complete"]]
+
+    def _ensure_cached(self, record: dict[str, Any], *, allow_pull: bool | None = None) -> None:
+        missing = self._missing_cache_entries(record)
+        if not missing:
+            return
+        local_missing = [name for name, item in missing if is_local_model(item)]
+        if local_missing:
+            raise BackendError("missing local model path: " + ", ".join(local_missing))
+        if allow_pull is None:
+            allow_pull = self.pull_on_load
+        if not allow_pull:
+            raise BackendError("missing cache content; run llm-control pull first")
+        for _name, item in missing:
+            self.downloader.download(item)
+        # Re-resolve only after the manifest is present; launch must never hand
+        # a remote dependency ID to vLLM after llm-control downloaded it.
+        refreshed = self.registry.get_model(record["selector"])
+        record.update(refreshed)
+
     def _load_model(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         record = self._record_with_overrides(name, payload)
-        if not cache_summary(self.cache_root, record)["complete"]:
-            raise HttpError(
-                HTTPStatus.CONFLICT, f"model '{name}' is missing cache content"
-            )
+        try:
+            self._ensure_cached(record)
+        except BackendError as exc:
+            raise HttpError(HTTPStatus.CONFLICT, str(exc)) from exc
         if self.backend.is_ready(record):
             self.registry.set_active(name)
             return {
@@ -384,6 +426,13 @@ class ControlService:
             if active_name == name and self._loaded_model(active_name, active_record):
                 return
             self._load_model(name, {"name": name})
+
+    @staticmethod
+    def model_not_loaded(name: str) -> HttpError:
+        return HttpError(
+            HTTPStatus.CONFLICT,
+            f"model '{name}' is not loaded; enable api_model_switching or load it explicitly",
+        )
 
     def start_load_model(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = payload.get("name")
@@ -438,19 +487,13 @@ class ControlService:
             raise HttpError(HTTPStatus.NOT_FOUND, str(exc)) from exc
 
         job_id = uuid.uuid4().hex
-        if (
-            is_local_model(record)
-            and not cache_summary(self.cache_root, record)["complete"]
-        ):
+        if any(is_local_model(item) and not cache_summary(self.cache_root, item)["complete"] for _name, item in self._cache_entries(record)):
             raise HttpError(
                 HTTPStatus.BAD_REQUEST, f"local model path is missing for '{name}'"
             )
         total_bytes = self._download_total_bytes(record)
         cache = cache_summary(self.cache_root, record)
-        cached_enough = cache["complete"]
-        if cached_enough and (
-            not total_bytes or cache["bytes"] >= int(total_bytes * 0.99)
-        ):
+        if not self._missing_cache_entries(record):
             cached_record = dict(record)
             job = {
                 "id": job_id,
@@ -514,16 +557,17 @@ class ControlService:
         )
 
     def _download_total_bytes(self, record: dict[str, Any]) -> int:
-        if is_local_model(record):
-            return 0
-        try:
-            api = HfApi(token=self.downloader.token or None)
-            info = api.model_info(repo_id_for_record(record), files_metadata=True)
-            return sum(
-                (getattr(sibling, "size", None) or 0) for sibling in info.siblings
-            )
-        except Exception:
-            return 0
+        total = 0
+        for _name, item in self._cache_entries(record):
+            if is_local_model(item):
+                continue
+            try:
+                api = HfApi(token=self.downloader.token or None)
+                info = api.model_info(repo_id_for_record(item), files_metadata=True)
+                total += sum((getattr(sibling, "size", None) or 0) for sibling in info.siblings)
+            except Exception:
+                pass
+        return total
 
     def _run_load_job(
         self, job_id: str, name: str, override_record: dict[str, Any] | None = None
@@ -532,8 +576,7 @@ class ControlService:
         try:
             with self.mutation_lock:
                 record = override_record or self.registry.get_model(name)
-                if not cache_summary(self.cache_root, record)["complete"]:
-                    raise BackendError(f"model '{name}' is missing cache content")
+                self._ensure_cached(record)
                 self._update_job(
                     job_id,
                     status="starting",
@@ -746,7 +789,8 @@ class ControlService:
 
             def download() -> None:
                 try:
-                    result["record"] = self.downloader.download(record)
+                    self._ensure_cached(record, allow_pull=True)
+                    result["record"] = record
                 except BaseException as exc:  # noqa: BLE001
                     error.append(exc)
 

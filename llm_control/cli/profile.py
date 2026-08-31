@@ -54,12 +54,15 @@ RESULT_FIELDS = [
     "generation_tokens",
     "weights_gib",
     "kv_gib",
+    "kv_tokens",
     "cuda_graph_gib",
     "gpu_used_gib",
+    "gpu_total_gib",
     "drafts",
     "draft_tokens",
     "accepted_tokens",
     "accept_rate",
+    "avg_accepted",
     "mean_accept_len",
 ]
 RESULT_TABLE_STATUS_INDEX = 5
@@ -71,6 +74,16 @@ RESULT_LOAD_OPTIONS = {
     "kv-cache-dtype": "kv_cache_dtype",
     "kv-cache-layout": "kv_cache_layout",
 }
+MEASURE_FIELDS = {
+    "kv-gib": ("kv_gib", "KV GiB"),
+    "kv-tokens": ("kv_tokens", "KV tokens"),
+    "weights-gib": ("weights_gib", "weights GiB"),
+    "cuda-graph-gib": ("cuda_graph_gib", "graph GiB"),
+    "gpu-gib": ("gpu_used_gib", "GPU GiB used/total"),
+    "acceptance": ("avg_accepted", "avg accepted"),
+}
+DEFAULT_MEASURES = list(MEASURE_FIELDS)
+STOP_ON_FAILURE_OPTIONS = ("speculative-config", "gpu-memory-utilization")
 
 
 def log(message: str) -> None:
@@ -83,7 +96,9 @@ def clear_progress_line() -> None:
     global ACTIVE_PROGRESS_WIDTH
     if ACTIVE_PROGRESS_WIDTH <= 0:
         return
-    print("\r" + " " * ACTIVE_PROGRESS_WIDTH + "\r", file=sys.stderr, end="", flush=True)
+    print(
+        "\r" + " " * ACTIVE_PROGRESS_WIDTH + "\r", file=sys.stderr, end="", flush=True
+    )
     ACTIVE_PROGRESS_WIDTH = 0
 
 
@@ -168,7 +183,9 @@ def configured_model_record(model: str) -> dict[str, Any]:
     model_record = models.get(model) if isinstance(models, dict) else {}
     record = dict(model_record) if isinstance(model_record, dict) else {}
     backend = record.get("backend")
-    defaults = backend_defaults.get(backend, {}) if isinstance(backend_defaults, dict) else {}
+    defaults = (
+        backend_defaults.get(backend, {}) if isinstance(backend_defaults, dict) else {}
+    )
     return merge_backend_defaults(defaults, record)
 
 
@@ -186,11 +203,15 @@ def wait_for_control(base_url: str, timeout: float) -> None:
                 return
             last_error = response_error_message(response)
             if 400 <= response.status_code < 500:
-                raise RuntimeError(f"control endpoint rejected readiness check: {last_error}")
+                raise RuntimeError(
+                    f"control endpoint rejected readiness check: {last_error}"
+                )
         except requests.RequestException as exc:
             last_error = str(exc)
         time.sleep(1)
-    raise RuntimeError(f"control endpoint is unavailable after {timeout:.0f}s: {last_error}")
+    raise RuntimeError(
+        f"control endpoint is unavailable after {timeout:.0f}s: {last_error}"
+    )
 
 
 def response_error_message(response: requests.Response) -> str:
@@ -219,13 +240,26 @@ def backend_status_summary() -> str:
         return ""
 
     parts = []
-    for key in ("state", "stage", "load_target", "fatal_error", "root_cause_log", "last_log"):
+    for key in (
+        "state",
+        "stage",
+        "load_target",
+        "fatal_error",
+        "root_cause_log",
+        "last_log",
+    ):
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(f"{key}={value.strip()[:300]}")
     gpu = payload.get("gpu_memory")
-    if isinstance(gpu, dict) and gpu.get("used_gib") is not None and gpu.get("total_gib") is not None:
-        parts.append(f"gpu={float(gpu['used_gib']):.2f}/{float(gpu['total_gib']):.2f} GiB")
+    if (
+        isinstance(gpu, dict)
+        and gpu.get("used_gib") is not None
+        and gpu.get("total_gib") is not None
+    ):
+        parts.append(
+            f"gpu={float(gpu['used_gib']):.2f}/{float(gpu['total_gib']):.2f} GiB"
+        )
     if not parts:
         return ""
     return "backend status: " + "; ".join(parts)
@@ -265,7 +299,9 @@ def normalize_label_value(value: str) -> str:
         return value
 
 
-def metric_value(text: str, metric: str, model: str | None = None, **required_labels: str) -> float:
+def metric_value(
+    text: str, metric: str, model: str | None = None, **required_labels: str
+) -> float:
     total = 0.0
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -306,10 +342,18 @@ def metric_delta(
 
 def phase_metrics(before: str, after: str, model: str) -> dict[str, float]:
     if "llamacpp:prompt_tokens_total" in before + after:
-        prefill_tokens = metric_delta(before, after, "llamacpp:prompt_tokens_total", model)
-        prefill_seconds = metric_delta(before, after, "llamacpp:prompt_seconds_total", model)
-        generation_tokens = metric_delta(before, after, "llamacpp:tokens_predicted_total", model)
-        decode_seconds = metric_delta(before, after, "llamacpp:tokens_predicted_seconds_total", model)
+        prefill_tokens = metric_delta(
+            before, after, "llamacpp:prompt_tokens_total", model
+        )
+        prefill_seconds = metric_delta(
+            before, after, "llamacpp:prompt_seconds_total", model
+        )
+        generation_tokens = metric_delta(
+            before, after, "llamacpp:tokens_predicted_total", model
+        )
+        decode_seconds = metric_delta(
+            before, after, "llamacpp:tokens_predicted_seconds_total", model
+        )
         return {
             "prefill_tokens": prefill_tokens,
             "prefill_seconds": prefill_seconds,
@@ -363,7 +407,9 @@ def phase_metrics(before: str, after: str, model: str) -> dict[str, float]:
     }
 
 
-def metric_label_values(text: str, metric: str, label: str, model: str | None = None) -> set[str]:
+def metric_label_values(
+    text: str, metric: str, label: str, model: str | None = None
+) -> set[str]:
     values: set[str] = set()
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -390,8 +436,14 @@ def speculative_metrics(
     model: str,
     mtp_tokens: int = 0,
 ) -> dict[str, float]:
-    prefix = "llamacpp" if "llamacpp:spec_decode_num_drafts_total" in before + after else "vllm"
-    drafts = metric_delta(before, after, f"{prefix}:spec_decode_num_drafts_total", model)
+    prefix = (
+        "llamacpp"
+        if "llamacpp:spec_decode_num_drafts_total" in before + after
+        else "vllm"
+    )
+    drafts = metric_delta(
+        before, after, f"{prefix}:spec_decode_num_drafts_total", model
+    )
     draft_tokens = metric_delta(
         before,
         after,
@@ -422,7 +474,9 @@ def speculative_metrics(
             observed_positions.add(int(value))
         except ValueError:
             continue
-    position_count = max([mtp_tokens, *(position + 1 for position in observed_positions)], default=0)
+    position_count = max(
+        [mtp_tokens, *(position + 1 for position in observed_positions)], default=0
+    )
     position_rates = {
         f"pos{position}_rate": position_rate(position)
         for position in range(position_count)
@@ -433,6 +487,7 @@ def speculative_metrics(
         "draft_tokens": draft_tokens,
         "accepted": accepted,
         "accept_rate": accepted / draft_tokens if draft_tokens > 0 else 0.0,
+        "avg_accepted": accepted / drafts if drafts > 0 else 0.0,
         "mean_accept_len": 1 + accepted / drafts if drafts > 0 else 0.0,
         **position_rates,
     }
@@ -442,11 +497,7 @@ def make_prompt(mode: str, case_name: str, run: int, target_tokens: int) -> str:
     _ = case_name
     if mode == "pp":
         body = " ".join(["benchmark"] * max(1, target_tokens - 8))
-        return (
-            f"nonce-{mode}-{run}\n"
-            f"{body}\n"
-            "Summarize the context in one sentence."
-        )
+        return f"nonce-{mode}-{run}\n{body}\nSummarize the context in one sentence."
     return (
         f"nonce-{mode}-{run}\n"
         "Write a long dense technical explanation of speculative decoding, "
@@ -516,7 +567,9 @@ def run_request_mode(
                 errors.append(f"{type(exc).__name__}: {exc}")
                 continue
             runs_ok += 1
-            usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+            usage = (
+                payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+            )
             prompt_tokens += int(usage.get("prompt_tokens") or 0)
             generation_tokens += int(usage.get("completion_tokens") or 0)
     wall_seconds = time.perf_counter() - started
@@ -543,15 +596,37 @@ def case_slug(
 
 def build_load_cases(
     load_matrix: dict[str, list[str]],
+    last_options: list[str] | None = None,
 ) -> list[dict[str, str]]:
     if not load_matrix:
         return [{}]
-    options = list(load_matrix)
+    last = [option for option in (last_options or []) if option in load_matrix]
+    options = [option for option in load_matrix if option not in last] + last
     values = [load_matrix[option] for option in options]
     return [
         dict(zip(options, combination, strict=True))
         for combination in itertools.product(*values)
     ]
+
+
+def higher_failed_branch(
+    candidate: dict[str, str],
+    failed_cases: list[dict[str, str]],
+    load_matrix: dict[str, list[str]],
+    stop_options: list[str],
+) -> bool:
+    for failed in failed_cases:
+        for option in stop_options:
+            if any(
+                candidate.get(other) != failed.get(other)
+                for other in load_matrix
+                if other != option
+            ):
+                continue
+            values = load_matrix[option]
+            if values.index(candidate[option]) > values.index(failed[option]):
+                return True
+    return False
 
 
 def failure_reason(text: str) -> str:
@@ -671,8 +746,17 @@ def restore_active_model(model: str | None, timeout: float) -> None:
         completed = load_model(model, timeout=timeout, stream_output=True)
         target = f"model {model}"
     if completed.returncode:
-        reason = failure_reason(completed.stdout) or f"exit status {completed.returncode}"
+        reason = (
+            failure_reason(completed.stdout) or f"exit status {completed.returncode}"
+        )
         raise RuntimeError(f"failed to restore {target}: {reason}")
+
+
+def running_model(current: dict[str, Any]) -> str | None:
+    model = current.get("loaded_model") or current.get("active_model")
+    if not model and current.get("backend_status") == "ready":
+        model = current.get("selected_model")
+    return str(model) if model else None
 
 
 def memory_values(current: dict[str, Any]) -> dict[str, float]:
@@ -701,7 +785,9 @@ def memory_values(current: dict[str, Any]) -> dict[str, float]:
             pid = str(launch["pid"])
             gpu_used_gib = sum(
                 float(memory.strip()) / 1024
-                for process, memory in (line.split(",", 1) for line in output.splitlines() if "," in line)
+                for process, memory in (
+                    line.split(",", 1) for line in output.splitlines() if "," in line
+                )
                 if process.strip() == pid
             )
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -710,12 +796,25 @@ def memory_values(current: dict[str, Any]) -> dict[str, float]:
     return {
         "weights_gib": number(memory.get("weights_gib")),
         "kv_gib": number(
-            memory.get("allocated_kv_cache_gib")
-            or memory.get("available_kv_cache_gib")
+            memory.get("allocated_kv_cache_gib") or memory.get("available_kv_cache_gib")
         ),
         "cuda_graph_gib": number(memory.get("cuda_graph_gib")),
         "gpu_used_gib": gpu_used_gib,
     }
+
+
+def live_gpu_memory_gib() -> tuple[float, float]:
+    output = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+        timeout=5,
+    )
+    used, total = map(float, output.splitlines()[0].split(","))
+    return used / 1024, total / 1024
 
 
 def current_record_value(current: dict[str, Any], key: str) -> str:
@@ -799,11 +898,17 @@ def run_case(
     base_url: str,
     load_args: dict[str, str],
     output_root: Path,
+    checkpoint=None,
+    existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     name = case_slug(load_args)
     log(f"profiling {name}: {load_args or 'model defaults'}")
-    configured_spec = (configured_model_record(args.model).get("args") or {}).get("speculative-config")
-    mtp_tokens = speculative_tokens(load_args.get("speculative-config", configured_spec))
+    configured_spec = (configured_model_record(args.model).get("args") or {}).get(
+        "speculative-config"
+    )
+    mtp_tokens = speculative_tokens(
+        load_args.get("speculative-config", configured_spec)
+    )
     try:
         loaded = load_model(
             args.model,
@@ -826,10 +931,7 @@ def run_case(
             load_args.get("kv-cache-layout", ""),
         )
         result.update(
-            {
-                result_key_for_load_option(key): value
-                for key, value in load_args.items()
-            }
+            {result_key_for_load_option(key): value for key, value in load_args.items()}
         )
         return result
 
@@ -849,99 +951,187 @@ def run_case(
             load_args.get("kv-cache-layout", ""),
         )
         result.update(
-            {
-                result_key_for_load_option(key): value
-                for key, value in load_args.items()
-            }
+            {result_key_for_load_option(key): value for key, value in load_args.items()}
         )
         return result
 
+    pp_tokens = args.pp_tokens if isinstance(args.pp_tokens, list) else [args.pp_tokens]
+    tg_tokens = args.tg_tokens if isinstance(args.tg_tokens, list) else [args.tg_tokens]
+    configured_concurrency = getattr(args, "concurrent", 1)
+    concurrencies = (
+        configured_concurrency
+        if isinstance(configured_concurrency, list)
+        else [configured_concurrency]
+    )
     current = get_json(base_url, "/control/models/current")
-    effective_kv_cache_dtype = current_record_value(current, "kv-cache-dtype")
-    effective_kv_cache_layout = current_record_value(current, "kv-cache-layout")
-    try:
-        warmup_prompt = make_prompt("tg", name, 0, args.pp_tokens)
-        send_completion(
-            base_url,
-            args.model,
-            warmup_prompt,
-            min(64, args.tg_tokens),
-            args.temperature,
-        )
-    except Exception:
-        pass
-    pp = run_request_mode(
-        base_url,
-        args.model,
-        name,
-        "pp",
-        args.runs,
-        args.pp_tokens,
-        args.tg_tokens,
-        args.temperature,
-        mtp_tokens,
-        getattr(args, "concurrent", 1),
-    )
-    tg = run_request_mode(
-        base_url,
-        args.model,
-        name,
-        "tg",
-        args.runs,
-        args.pp_tokens,
-        args.tg_tokens,
-        args.temperature,
-        mtp_tokens,
-        getattr(args, "concurrent", 1),
-    )
     memory = memory_values(current)
-    spec = tg["speculative"]
-    status = "ok"
-    if pp["runs_ok"] == 0 or tg["runs_ok"] == 0:
-        status = "request_failed"
-    elif pp["runs_ok"] != args.runs or tg["runs_ok"] != args.runs:
-        status = "partial"
-    errors = [*pp["errors"], *tg["errors"]]
-    return {
+    memory["gpu_used_gib"] = ""
+    result = {
         "case": name,
         "model": args.model,
         "attention_backend": load_args.get("attention-backend", ""),
         "moe_backend": load_args.get("moe-backend", ""),
         "mtp_tokens": mtp_tokens,
         "mtp_moe_backend": "",
-        "kv_cache_dtype": effective_kv_cache_dtype or load_args.get("kv-cache-dtype", ""),
-        "kv_cache_layout": effective_kv_cache_layout or load_args.get("kv-cache-layout", ""),
-        "status": status,
-        "failure_reason": errors[-1] if errors else "",
+        "kv_cache_dtype": current_record_value(current, "kv-cache-dtype")
+        or load_args.get("kv-cache-dtype", ""),
+        "kv_cache_layout": current_record_value(current, "kv-cache-layout")
+        or load_args.get("kv-cache-layout", ""),
+        "status": "running",
+        "failure_reason": "",
         "exception": "",
-        "pp_runs_ok": pp["runs_ok"],
-        "tg_runs_ok": tg["runs_ok"],
-        "pp_computed_tokens": pp["phases"]["prefill_tokens"],
-        "pp_seconds": pp["phases"]["prefill_seconds"],
-        "pp_tps": pp["phases"]["pp_tps"],
-        "tg_decode_tokens": tg["phases"]["decode_tokens"],
-        "tg_seconds": tg["phases"]["decode_seconds"],
-        "tg_tps": tg["phases"]["tg_tps"],
-        "pp_wall_seconds": pp["wall_seconds"],
-        "tg_wall_seconds": tg["wall_seconds"],
-        "prompt_tokens": pp["prompt_tokens"] + tg["prompt_tokens"],
-        "generation_tokens": pp["generation_tokens"] + tg["generation_tokens"],
+        **{
+            field: 0
+            for field in RESULT_FIELDS
+            if field
+            not in {
+                "case",
+                "model",
+                "attention_backend",
+                "moe_backend",
+                "mtp_moe_backend",
+                "mtp_tokens",
+                "kv_cache_dtype",
+                "kv_cache_layout",
+                "status",
+                "failure_reason",
+                "exception",
+            }
+        },
         **memory,
-        "drafts": spec["drafts"],
-        "draft_tokens": spec["draft_tokens"],
-        "accepted_tokens": spec["accepted"],
-        "accept_rate": spec["accept_rate"],
-        "mean_accept_len": spec["mean_accept_len"],
-        **{
-            result_key_for_load_option(key): value
-            for key, value in load_args.items()
-        },
-        **{
-            key: value
-            for key, value in spec.items()
-            if re.fullmatch(r"pos\d+_rate", key)
-        },
+        "kv_tokens": 0,
+        **{result_key_for_load_option(key): value for key, value in load_args.items()},
     }
+    if existing:
+        result.update(existing)
+        result["status"] = "running"
+        result["failure_reason"] = ""
+        result["exception"] = ""
+        result["gpu_used_gib"] = ""
+    if not result.get("drafts"):
+        result["avg_accepted"] = ""
+    try:
+        metrics = get_text(base_url, "/metrics")
+        result["kv_tokens"] = max(
+            map(
+                int,
+                metric_label_values(
+                    metrics,
+                    "vllm:cache_config_info",
+                    "kv_cache_size_tokens",
+                    args.model,
+                ),
+            ),
+            default=0,
+        )
+    except Exception:
+        pass
+    if checkpoint:
+        checkpoint(result)
+
+    default_pp_tokens = pp_tokens[0] if pp_tokens else 512
+    if pp_tokens or tg_tokens:
+        try:
+            warmup_prompt = make_prompt("tg", name, 0, default_pp_tokens)
+            send_completion(
+                base_url,
+                args.model,
+                warmup_prompt,
+                min(64, tg_tokens[0] if tg_tokens else 1),
+                args.temperature,
+            )
+        except Exception:
+            pass
+
+    failures: list[str] = []
+    partial = False
+    measured_any = False
+    first_pp = first_tg = True
+    for mode, sizes in (("pp", pp_tokens), ("tg", tg_tokens)):
+        for tokens in sizes:
+            for concurrent in concurrencies:
+                field = f"{mode}{tokens}_c{concurrent}_tps"
+                if result.get(field) not in (None, ""):
+                    continue
+                result[field] = ""
+                runs = max(args.runs, concurrent)
+                try:
+                    measured = run_request_mode(
+                        base_url,
+                        args.model,
+                        name,
+                        mode,
+                        runs,
+                        tokens if mode == "pp" else default_pp_tokens,
+                        tokens if mode == "tg" else tg_tokens[0],
+                        args.temperature,
+                        mtp_tokens,
+                        concurrent,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(f"{type(exc).__name__}: {exc}")
+                    if checkpoint:
+                        checkpoint(result)
+                    continue
+                phases = measured["phases"]
+                runs_ok = measured["runs_ok"]
+                failures.extend(measured["errors"])
+                if runs_ok:
+                    measured_any = True
+                    result[field] = phases[f"{mode}_tps"]
+                    result[f"{field}_total"] = (
+                        phases["prefill_tokens" if mode == "pp" else "decode_tokens"]
+                        / measured["wall_seconds"]
+                        if measured["wall_seconds"] > 0
+                        else 0
+                    )
+                    result[f"{mode}_runs_ok"] += runs_ok
+                    result["prompt_tokens"] += measured["prompt_tokens"]
+                    result["generation_tokens"] += measured["generation_tokens"]
+                    if mode == "pp" and first_pp:
+                        result.update(
+                            pp_computed_tokens=phases["prefill_tokens"],
+                            pp_seconds=phases["prefill_seconds"],
+                            pp_tps=phases["pp_tps"],
+                            pp_wall_seconds=measured["wall_seconds"],
+                        )
+                        first_pp = False
+                    elif mode == "tg" and first_tg:
+                        spec = measured["speculative"]
+                        result.update(
+                            tg_decode_tokens=phases["decode_tokens"],
+                            tg_seconds=phases["decode_seconds"],
+                            tg_tps=phases["tg_tps"],
+                            tg_wall_seconds=measured["wall_seconds"],
+                            drafts=spec["drafts"],
+                            draft_tokens=spec["draft_tokens"],
+                            accepted_tokens=spec["accepted"],
+                            accept_rate=spec["accept_rate"],
+                            avg_accepted=spec["avg_accepted"],
+                            mean_accept_len=spec["mean_accept_len"],
+                        )
+                        result.update(
+                            {
+                                key: value
+                                for key, value in spec.items()
+                                if re.fullmatch(r"pos\d+_rate", key)
+                            }
+                        )
+                        first_tg = False
+                if runs_ok != runs:
+                    partial = partial or runs_ok > 0
+                if checkpoint:
+                    checkpoint(result)
+    result["failure_reason"] = failures[-1] if failures else ""
+    try:
+        result["gpu_used_gib"], result["gpu_total_gib"] = live_gpu_memory_gib()
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        result["gpu_used_gib"] = ""
+    if failures:
+        result["status"] = "partial" if partial or measured_any else "request_failed"
+    else:
+        result["status"] = "ok"
+    return result
 
 
 def result_position_fields(results: list[dict[str, Any]]) -> list[str]:
@@ -953,17 +1143,27 @@ def result_position_fields(results: list[dict[str, Any]]) -> list[str]:
         match = re.fullmatch(r"pos(\d+)_rate", field)
         if match:
             positions.add(int(match.group(1)))
-    max_mtp_tokens = max((int(result.get("mtp_tokens") or 0) for result in results), default=0)
+    max_mtp_tokens = max(
+        (int(result.get("mtp_tokens") or 0) for result in results), default=0
+    )
     positions.update(range(max_mtp_tokens))
     return [f"pos{position}_rate" for position in sorted(positions)]
 
 
-def result_extra_fields(results: list[dict[str, Any]]) -> list[str]:
+def result_extra_fields(
+    results: list[dict[str, Any]],
+    include_measurements: bool = False,
+) -> list[str]:
     fields: list[str] = []
     for result in results:
         for key in result:
             field = str(key)
+            measurement = field in {
+                value[0] for value in MEASURE_FIELDS.values()
+            } or re.fullmatch(r"(?:pp|tg)\d+_c\d+_tps(?:_total)?", field)
             if field in RESULT_FIELDS or re.fullmatch(r"pos\d+_rate", field):
+                continue
+            if measurement and not include_measurements:
                 continue
             if field not in fields:
                 fields.append(field)
@@ -974,7 +1174,7 @@ def write_results(path: Path, results: list[dict[str, Any]]) -> None:
     results = [result for result in results if result.get("status") != "skipped"]
     fieldnames = [
         *RESULT_FIELDS,
-        *result_extra_fields(results),
+        *result_extra_fields(results, include_measurements=True),
         *[
             field
             for field in result_position_fields(results)
@@ -1008,6 +1208,8 @@ def result_is_resumable(result: dict[str, Any], retry_failed: bool = False) -> b
     if status == "ok":
         return True
     if status == "skipped":
+        return False
+    if status == "running":
         return False
     return bool(status) and not retry_failed
 
@@ -1071,9 +1273,11 @@ def result_table_row(
         str(result["kv_cache_dtype"] or "-"),
         str(result["status"]),
         *[str(result.get(field) or "-") for field in extra_fields or []],
-        f"{float(result['pp_tps']):.2f}",
-        f"{float(result['tg_tps']):.2f}",
-        f"{100 * float(result['accept_rate']):.1f}%",
+        f"{float(result['pp_tps']):.2f}" if result.get("pp_tps") else "-",
+        f"{float(result['tg_tps']):.2f}" if result.get("tg_tps") else "-",
+        f"{100 * float(result['accept_rate']):.1f}%"
+        if result.get("accept_rate")
+        else "-",
     ]
     for position in range(accept_positions):
         if position >= mtp_tokens:
@@ -1084,48 +1288,117 @@ def result_table_row(
     return row
 
 
+def measurement_columns(
+    measures: list[str] | None,
+    pp_tokens: int | list[int] | None,
+    tg_tokens: int | list[int] | None,
+    concurrencies: int | list[int] = 1,
+) -> list[tuple[str, str, str]]:
+    pp = [pp_tokens] if isinstance(pp_tokens, int) else list(pp_tokens or [])
+    tg = [tg_tokens] if isinstance(tg_tokens, int) else list(tg_tokens or [])
+    concurrent = [concurrencies] if isinstance(concurrencies, int) else concurrencies
+    columns = [(*MEASURE_FIELDS[measure], measure) for measure in (measures or [])]
+    columns.extend(
+        (f"pp{tokens}_c{count}_tps", f"pp{tokens}-c{count}", "throughput")
+        for tokens in pp
+        for count in concurrent
+    )
+    columns.extend(
+        (f"tg{tokens}_c{count}_tps", f"tg{tokens}-c{count}", "throughput")
+        for tokens in tg
+        for count in concurrent
+    )
+    return columns
+
+
+def format_measurement(result: dict[str, Any], field: str, kind: str) -> str:
+    value = result.get(field)
+    if kind == "acceptance" and (value in (None, "") or not float(value)):
+        drafts = float(result.get("drafts") or 0)
+        if drafts:
+            value = float(result.get("accepted_tokens") or 0) / drafts
+    if value in (None, "") or (
+        not float(value) and result.get("status") not in {"ok", "partial", "running"}
+    ):
+        return "-"
+    if kind == "acceptance":
+        return f"{float(value):.2f}"
+    if kind == "kv-tokens":
+        return str(int(float(value))) if float(value) else "-"
+    if kind == "gpu-gib":
+        total = float(result.get("gpu_total_gib") or 0)
+        return f"{float(value):.2f}/{total:.2f}" if total else f"{float(value):.2f}"
+    if kind == "throughput":
+        match = re.fullmatch(r"(?:pp|tg)\d+_c(\d+)_tps", field)
+        concurrent = int(match.group(1)) if match else 1
+        each = float(value)
+        if concurrent > 1:
+            total = float(result.get(f"{field}_total") or each * concurrent)
+            return f"{total:.1f} ({each:.1f}×{concurrent})"
+        return f"{each:.1f}"
+    return f"{float(value):.2f}" if float(value) else "-"
+
+
+def row_column(option: str) -> tuple[str, str]:
+    if option == "speculative-config":
+        return "mtp_tokens", "MTP"
+    if option == "gpu-memory-utilization":
+        return "gpu_memory_utilization", "GPU util"
+    return result_key_for_load_option(option), option
+
+
 def render_results_table(
     results: list[dict[str, Any]],
-    pp_tokens: int | None = None,
-    tg_tokens: int | None = None,
+    pp_tokens: int | list[int] | None = None,
+    tg_tokens: int | list[int] | None = None,
+    measures: list[str] | None = None,
+    concurrencies: int | list[int] = 1,
+    table_format: str = "markdown",
+    row_options: list[str] | None = None,
 ) -> str:
     results = [result for result in results if result.get("status") != "skipped"]
-    pp_label = f"pp{pp_tokens} tok/s" if pp_tokens is not None else "pp tok/s"
-    tg_label = f"tg{tg_tokens} tok/s" if tg_tokens is not None else "tg tok/s"
-    accept_positions = max((int(result.get("mtp_tokens") or 0) for result in results), default=0)
     extra_fields = result_extra_fields(results)
+    columns = measurement_columns(
+        measures if measures is not None else ["acceptance", "gpu-gib"],
+        pp_tokens,
+        tg_tokens,
+        concurrencies,
+    )
+    configured_columns = (
+        [row_column(option) for option in row_options]
+        if row_options is not None
+        else [
+            ("attention_backend", "attention"),
+            ("moe_backend", "moe"),
+            ("mtp_moe_backend", "mtp moe"),
+            ("mtp_tokens", "mtp"),
+            ("kv_cache_dtype", "kv"),
+            *[(field, field) for field in extra_fields],
+        ]
+    )
     headers = [
-        "attention",
-        "moe",
-        "mtp moe",
-        "mtp",
-        "kv",
+        *[label for _, label in configured_columns],
         "status",
-        *extra_fields,
-        pp_label,
-        tg_label,
-        "accept",
-        *[f"acc{position + 1}" for position in range(accept_positions)],
-        "GPU GiB",
+        *[label for _, label, _ in columns],
     ]
-    rows = [
-        result_table_row(result, accept_positions, extra_fields)
-        for result in results
-    ]
-    widths = [
-        max(len(headers[index]), *(len(row[index]) for row in rows))
-        for index in range(len(headers))
-    ]
+    rows = []
+    for result in results:
+        row = [
+            *[str(result.get(field) or "-") for field, _ in configured_columns],
+            str(result.get("status") or "-"),
+            *[format_measurement(result, field, kind) for field, _, kind in columns],
+        ]
+        rows.append(row)
+    if table_format == "tsv":
+        return "\n".join("\t".join(row) for row in [headers, *rows]) + "\n"
     lines = [
-        "  ".join(
-            headers[index].ljust(widths[index]) for index in range(len(headers))
-        ),
-        "  ".join("-" * widths[index] for index in range(len(headers))),
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
     ]
-    for row in rows:
-        lines.append(
-            "  ".join(row[index].ljust(widths[index]) for index in range(len(headers)))
-        )
+    lines.extend(
+        "| " + " | ".join(value.replace("|", "\\|") for value in row) + " |"
+        for row in rows
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -1133,10 +1406,22 @@ def write_results_table(
     path: Path,
     results: list[dict[str, Any]],
     pp_tokens: int | None = None,
-    tg_tokens: int | None = None,
+    tg_tokens: int | list[int] | None = None,
+    measures: list[str] | None = None,
+    concurrencies: int | list[int] = 1,
+    table_format: str = "markdown",
+    row_options: list[str] | None = None,
 ) -> None:
     path.write_text(
-        render_results_table(results, pp_tokens, tg_tokens),
+        render_results_table(
+            results,
+            pp_tokens,
+            tg_tokens,
+            measures,
+            concurrencies,
+            table_format,
+            row_options,
+        ),
         encoding="utf-8",
     )
 
@@ -1144,9 +1429,24 @@ def write_results_table(
 def print_results(
     results: list[dict[str, Any]],
     pp_tokens: int | None = None,
-    tg_tokens: int | None = None,
+    tg_tokens: int | list[int] | None = None,
+    measures: list[str] | None = None,
+    concurrencies: int | list[int] = 1,
+    table_format: str = "markdown",
+    row_options: list[str] | None = None,
 ) -> None:
-    print(render_results_table(results, pp_tokens, tg_tokens), end="")
+    print(
+        render_results_table(
+            results,
+            pp_tokens,
+            tg_tokens,
+            measures,
+            concurrencies,
+            table_format,
+            row_options,
+        ),
+        end="",
+    )
 
 
 def model_slug(model: str) -> str:
@@ -1159,11 +1459,16 @@ def default_output_dir(model: str) -> Path:
     return PROFILE_ROOT / name
 
 
-def result_paths(output_root: Path, model: str) -> dict[str, Path]:
+def result_paths(
+    output_root: Path,
+    model: str,
+    table_format: str = "markdown",
+) -> dict[str, Path]:
     prefix = model_slug(model)
     return {
         "results": output_root / f"{prefix}-results.tsv",
-        "table": output_root / f"{prefix}-table.txt",
+        "table": output_root
+        / f"{prefix}-table.{'md' if table_format == 'markdown' else 'tsv'}",
         "exceptions": output_root / f"{prefix}-exceptions.tsv",
     }
 
@@ -1219,6 +1524,14 @@ def parse_profiler_args(
     argv: list[str] | None = None,
 ) -> argparse.Namespace:
     args, load_matrix_tokens = parser.parse_known_args(argv)
+    if args.measure is None and args.pp_tokens is None and args.tg_tokens is None:
+        args.measure = list(DEFAULT_MEASURES)
+        args.pp_tokens = [512]
+        args.tg_tokens = [128]
+    else:
+        args.measure = args.measure or []
+        args.pp_tokens = args.pp_tokens or []
+        args.tg_tokens = args.tg_tokens or []
     args.load_matrix = parse_load_matrix_args(parser, load_matrix_tokens)
     return args
 
@@ -1229,7 +1542,7 @@ def split_leading_models(argv: list[str]) -> tuple[list[str], list[str]]:
         if token.startswith("-"):
             break
         models.append(token)
-    return models, argv[len(models):]
+    return models, argv[len(models) :]
 
 
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
@@ -1239,18 +1552,69 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         epilog=(
             "Any unknown llm-control load option becomes a matrix dimension. "
             "For example: --attention-backend FLASHINFER TRITON_ATTN "
-            "--kv-cache-dtype fp8_e4m3."
+            "--kv-cache-dtype fp8_e4m3. Higher speculative-config and "
+            "gpu-memory-utilization values are pruned after a branch failure."
         ),
     )
-    parser.add_argument("model", metavar="model [model ...]", help="configured model name, for example qwen3.8:27b")
-    parser.add_argument("--pp-tokens", type=positive_int, default=512, help="prompt-prefill tokens per run")
-    parser.add_argument("--tg-tokens", type=positive_int, default=128, help="generated tokens per run")
-    parser.add_argument("--runs", type=positive_int, default=3, help="runs per matrix case")
-    parser.add_argument("--concurrent", type=positive_int, default=1, help="parallel requests")
-    parser.add_argument("--temperature", type=float, default=0, help="sampling temperature")
-    parser.add_argument("--load-timeout", type=float, default=1200, help="model-load timeout in seconds")
-    parser.add_argument("--startup-timeout", type=float, default=120, help="backend startup timeout in seconds")
-    parser.add_argument("--output", type=Path, help="TSV results path")
+    parser.add_argument(
+        "model",
+        metavar="model [model ...]",
+        help="configured model name, for example qwen3.8:27b",
+    )
+    parser.add_argument(
+        "--pp",
+        "--pp-tokens",
+        dest="pp_tokens",
+        type=positive_int,
+        nargs="+",
+        default=None,
+        help="prompt-prefill token measurements",
+    )
+    parser.add_argument(
+        "--tg",
+        "--tg-tokens",
+        dest="tg_tokens",
+        type=positive_int,
+        nargs="+",
+        default=None,
+        help="generated-token measurements",
+    )
+    parser.add_argument(
+        "--runs", type=positive_int, default=3, help="runs per matrix case"
+    )
+    parser.add_argument(
+        "--concurrent",
+        type=positive_int,
+        nargs="+",
+        default=[1],
+        help="parallel-request measurements",
+    )
+    parser.add_argument(
+        "--measure",
+        nargs="+",
+        choices=tuple(MEASURE_FIELDS),
+        default=None,
+        help="non-throughput columns",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("markdown", "tsv"),
+        default="markdown",
+        help="human-readable table format",
+    )
+    parser.add_argument(
+        "--temperature", type=float, default=0, help="sampling temperature"
+    )
+    parser.add_argument(
+        "--load-timeout", type=float, default=1200, help="model-load timeout in seconds"
+    )
+    parser.add_argument(
+        "--startup-timeout",
+        type=float,
+        default=120,
+        help="backend startup timeout in seconds",
+    )
+    parser.add_argument("--output", type=Path, help="result directory")
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -1304,10 +1668,7 @@ def skipped_load_result(
         kv_cache_layout=load_args.get("kv-cache-layout", ""),
     )
     result.update(
-        {
-            result_key_for_load_option(key): value
-            for key, value in load_args.items()
-        }
+        {result_key_for_load_option(key): value for key, value in load_args.items()}
     )
     return result
 
@@ -1323,7 +1684,10 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
 
     parser = build_parser(prog)
     args = parse_profiler_args(parser, raw_argv)
-    selected_cases = build_load_cases(args.load_matrix)
+    stop_options = [
+        option for option in STOP_ON_FAILURE_OPTIONS if option in args.load_matrix
+    ]
+    selected_cases = build_load_cases(args.load_matrix, stop_options)
     output_root = (args.output or default_output_dir(args.model)).resolve()
     save_artifacts = not args.no_save
     if args.no_save and args.output:
@@ -1332,18 +1696,25 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         parser.error("--no-save cannot be combined with --resume")
     if save_artifacts:
         output_root.mkdir(parents=True, exist_ok=True)
-    artifacts = result_paths(output_root, args.model)
+    artifacts = result_paths(output_root, args.model, args.format)
     base_url = control_url()
     if args.retry_failed and not args.resume:
         parser.error("--retry-failed requires --resume")
     if args.resume:
+        saved_results = read_results(artifacts["results"])
         results, resumed_by_case = resume_results(
             artifacts["results"],
             retry_failed=args.retry_failed,
         )
+        partial_by_case = {
+            str(result["case"]): result
+            for result in saved_results
+            if result.get("status") == "running"
+        }
     else:
         results = []
         resumed_by_case: dict[str, dict[str, Any]] = {}
+        partial_by_case: dict[str, dict[str, Any]] = {}
     original_active: str | None = None
     original_state_captured = False
     restore_error: str | None = None
@@ -1351,6 +1722,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     total_cases = len(selected_cases)
     progress_started_at = time.monotonic()
     failed_mtp_skip_keys: set[tuple[tuple[str, str], ...]] = set()
+    failed_stop_cases: list[dict[str, str]] = []
     skipped_count = 0
     succeeded_count = 0
     failed_count = 0
@@ -1365,7 +1737,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
 
     try:
         wait_for_service(base_url, args.startup_timeout)
-        original_active = get_json(base_url, "/control/models/current").get("active_model")
+        original_active = running_model(get_json(base_url, "/control/models/current"))
         original_state_captured = True
         log(f"running {total_cases} backend combinations")
         for case_index, load_args in enumerate(selected_cases, start=1):
@@ -1404,6 +1776,14 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 if resumed["status"] != "ok":
                     exit_code = 1
                 continue
+            if higher_failed_branch(
+                load_args,
+                failed_stop_cases,
+                args.load_matrix,
+                stop_options,
+            ):
+                skipped_count += 1
+                continue
             if mtp_tokens > 0 and mtp_skip_key(load_args) in failed_mtp_skip_keys:
                 result = skipped_load_result(
                     name,
@@ -1414,7 +1794,32 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 skipped_count += 1
             else:
                 try:
-                    result = run_case(args, base_url, load_args, output_root)
+
+                    def checkpoint(partial_result):
+                        if not save_artifacts:
+                            return
+                        staged = [*results, dict(partial_result)]
+                        write_results(artifacts["results"], staged)
+                        write_results_table(
+                            artifacts["table"],
+                            staged,
+                            args.pp_tokens,
+                            args.tg_tokens,
+                            args.measure,
+                            args.concurrent,
+                            args.format,
+                            list(args.load_matrix),
+                        )
+                        write_exceptions(artifacts["exceptions"], staged)
+
+                    result = run_case(
+                        args,
+                        base_url,
+                        load_args,
+                        output_root,
+                        checkpoint=checkpoint,
+                        existing=partial_by_case.get(name),
+                    )
                 except Exception as exc:  # noqa: BLE001
                     reason = f"{type(exc).__name__}: {exc}"
                     result = failed_result(
@@ -1444,6 +1849,10 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                         results,
                         args.pp_tokens,
                         args.tg_tokens,
+                        args.measure,
+                        args.concurrent,
+                        args.format,
+                        list(args.load_matrix),
                     )
                     write_exceptions(artifacts["exceptions"], results)
                 log(f"status: {result_table_row(result)[RESULT_TABLE_STATUS_INDEX]}")
@@ -1464,12 +1873,16 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
             )
             if result["status"] not in ("ok", "skipped"):
                 exit_code = 1
+                if stop_options:
+                    failed_stop_cases.append(load_args)
     finally:
         if original_state_captured:
             try:
                 restore_active_model(original_active, args.load_timeout)
             except Exception as exc:  # noqa: BLE001
-                restore_error = f"profiler restoration failed: {type(exc).__name__}: {exc}"
+                restore_error = (
+                    f"profiler restoration failed: {type(exc).__name__}: {exc}"
+                )
                 log(restore_error)
 
     if restore_error:
@@ -1477,13 +1890,18 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
 
     clear_progress_line()
     if results:
-        print_results(results, args.pp_tokens, args.tg_tokens)
+        print_results(
+            results,
+            args.pp_tokens,
+            args.tg_tokens,
+            args.measure,
+            args.concurrent,
+            args.format,
+            list(args.load_matrix),
+        )
         failures = sum(result["status"] != "ok" for result in results)
         if failures and save_artifacts:
-            print(
-                f"\n{failures} failed case(s); details: "
-                f"{artifacts['exceptions']}"
-            )
+            print(f"\n{failures} failed case(s); details: {artifacts['exceptions']}")
         if save_artifacts:
             print(f"table: {artifacts['table']}")
     if save_artifacts:

@@ -30,6 +30,16 @@ def managed_load_target(cache_root: Path, record: dict[str, Any]) -> str:
     return str(selected) if selected is not None else record["load_target"]
 
 
+def managed_snapshot_target(cache_root: Path, record: dict[str, Any]) -> str:
+    """Return a verified local snapshot directory for a managed HF artifact."""
+    if is_local_model(record):
+        return record["load_target"]
+    _manifest, snapshot = read_checkpoint_manifest(
+        repo_dir_for_record(cache_root, record) / MANIFEST_NAME
+    )
+    return str(snapshot) if snapshot is not None else record["load_target"]
+
+
 def cache_summary(cache_root: Path, record: dict[str, Any]) -> dict[str, Any]:
     local_target = Path(record["load_target"])
     is_local = is_local_model(record)

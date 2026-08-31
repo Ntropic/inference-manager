@@ -107,5 +107,5 @@ def encode_image(model_path: str, url: str) -> dict[str, str]:
             )
     return {
         "image_embeds": _encode_tensor(output.pooler_output),
-        "image_grid_thw": _encode_tensor(inputs["image_grid_thw"]),
+        "image_grid_thw": _encode_tensor(inputs["image_grid_thw"].squeeze(0)),
     }

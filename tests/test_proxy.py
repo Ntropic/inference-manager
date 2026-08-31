@@ -186,10 +186,8 @@ def test_v1_models_catalog_follows_switching_setting(enabled: bool) -> None:
 
     handler.handle_request()
 
-    assert [(int(status), payload) for status, payload in responses] == (
-        [(200, catalog)] if enabled else []
-    )
-    assert forwarded == ([] if enabled else [True])
+    assert [(int(status), payload) for status, payload in responses] == [(200, catalog)]
+    assert forwarded == []
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -199,16 +197,19 @@ def test_proxy_switches_virtual_model_then_forwards_base(
     switched = []
     forwarded = {}
     registry = types.SimpleNamespace(
+        selector_for_request=lambda _name: "qwen",
         resolve_request_profile=lambda name: ("qwen", PROFILE)
         if name == "qwen:fim"
         else None,
         request_profile=lambda _name: {},
-        get_model=lambda _name: {},
+        get_model=lambda _name: {"name": "qwen"},
+        current=lambda: ("qwen", {}),
     )
     service = types.SimpleNamespace(
         api_model_switching=enabled,
         registry=registry,
         ensure_request_model=lambda name: switched.append(name),
+        model_not_loaded=lambda name: HttpError(409, f"{name} is not loaded"),
         backend_url=lambda: "http://127.0.0.1:8001",
         backend_headers=lambda: {},
     )
@@ -237,7 +238,11 @@ def test_proxy_switches_virtual_model_then_forwards_base(
 
 
 def test_proxy_preserves_model_switch_error_status(monkeypatch) -> None:
-    registry = types.SimpleNamespace(resolve_request_profile=lambda _name: None)
+    registry = types.SimpleNamespace(
+        selector_for_request=lambda name: name,
+        resolve_request_profile=lambda _name: None,
+        get_model=lambda _name: {"name": "missing"},
+    )
 
     def fail_switch(_name):
         raise HttpError(409, "model is missing cache content")

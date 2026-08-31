@@ -109,7 +109,6 @@ def cmd_current(_: argparse.Namespace) -> int:
 
 
 GPU_KV_USAGE_METRIC = "vllm:kv_cache_usage_perc"
-CPU_KV_OCCUPANCY_METRIC = "vllm:kv_offload_cpu_cache_occupancy_perc"
 CPU_KV_BUSY_METRIC = "vllm:kv_offload_cpu_cache_usage_perc"
 CPU_KV_READ_METRIC = "vllm:kv_offload_cpu_cache_read_usage_perc"
 CPU_KV_WRITE_METRIC = "vllm:kv_offload_cpu_cache_write_usage_perc"
@@ -183,14 +182,14 @@ def format_info(payload: dict, metrics: str) -> list[str]:
     if gpu_total is not None and gpu_usage is not None:
         gpu_line = (
             f"GPU KV cache: {gpu_total * gpu_usage:.2f}/{gpu_total:.2f} GiB "
-            f"occupied ({gpu_usage * 100:.1f}%)"
+            f"active ({gpu_usage * 100:.1f}%)"
         )
     elif gpu_total is not None:
         gpu_line = (
             f"GPU KV cache: {gpu_total:.2f} GiB total (live occupancy unavailable)"
         )
     elif gpu_usage is not None:
-        gpu_line = f"GPU KV cache: {gpu_usage * 100:.1f}% occupied (total unavailable)"
+        gpu_line = f"GPU KV cache: {gpu_usage * 100:.1f}% active (total unavailable)"
     else:
         gpu_line = "GPU KV cache: unavailable"
     if gpu_tokens is not None:
@@ -206,14 +205,10 @@ def format_info(payload: dict, metrics: str) -> list[str]:
         if gpu_tokens is not None and gpu_total is not None and gpu_total > 0
         else None
     )
-    cpu_usage = prometheus_value(metrics, CPU_KV_OCCUPANCY_METRIC)
-    if cpu_usage is None:
-        cpu_line = f"CPU KV offload: {cpu_total:.2f} GiB configured (live occupancy unavailable)"
-    else:
-        cpu_line = (
-            f"CPU KV offload: {cpu_total * cpu_usage:.2f}/{cpu_total:.2f} GiB "
-            f"occupied ({cpu_usage * 100:.1f}%)"
-        )
+    cpu_line = (
+        f"CPU KV offload: {cpu_total:.2f} GiB configured "
+        "(resident occupancy unavailable)"
+    )
     if cpu_tokens is not None:
         cpu_line += f"; capacity ~{cpu_tokens:,} tokens"
     lines.append(cpu_line)
@@ -245,12 +240,12 @@ def cmd_info(_: argparse.Namespace) -> int:
 
 MONITOR_RE = re.compile(
     r"INFO \S+ (?P<time>\d\d:\d\d:\d\d).*"
-    r"Avg prompt throughput: [\d.]+ tokens/s, "
+    r"Avg prompt throughput: (?P<prefill>[\d.]+) tokens/s, "
     r"Avg generation throughput: (?P<generation>[\d.]+) tokens/s, "
     r"Running: (?P<active>\d+) reqs, Waiting: (?P<queued>\d+) reqs, "
     r"(?:Deferred: \d+ reqs, )?"
-    r"GPU KV cache usage: (?P<kv>[\d.]+)%, "
-    r"Prefix cache hit rate: [\d.]+%"
+    r"GPU KV cache usage: (?P<gpu_kv_usage>[\d.]+)%, "
+    r"Prefix cache hit rate: (?P<prefix_hit>[\d.]+)%"
 )
 
 KERNEL_RELEVANT_RE = re.compile(
@@ -267,46 +262,31 @@ SERVICE_FAILURE_RE = re.compile(
 KERNEL_NUMBER_RE = re.compile(r"(?<![A-Za-z_])(?:0x[0-9a-fA-F]+|-?\d+)(?![A-Za-z_])")
 
 
-def monitor_prefill_sample(metrics: str) -> float:
-    from llm_control.cli.profile import metric_value
-
-    return metric_value(
-        metrics,
-        "vllm:prompt_tokens_by_source_total",
-        source="local_compute",
-    )
-
-
-def monitor_prefill_delta(previous: float | None, current: float) -> float | None:
-    if previous is None:
-        return None
-    return current - previous if current >= previous else current
-
-
 def format_monitor_line(
     line: str,
-    cpu_kv_usage: float | None = None,
-    prefill_tokens: float | None = None,
+    cpu_pin_usage: float | None = None,
 ) -> str | None:
     match = MONITOR_RE.search(line)
     if not match:
         return None
     values = match.groupdict()
-    cpu_kv = f"{cpu_kv_usage * 100:8.1f}" if cpu_kv_usage is not None else f"{'-':>8}"
-    prefill = f"{int(prefill_tokens):>10}" if prefill_tokens is not None else f"{'-':>10}"
+    cpu_pin = (
+        f"{cpu_pin_usage * 100:12.1f}" if cpu_pin_usage is not None else f"{'-':>12}"
+    )
     return (
-        f"{values['time']:<8} │ {prefill} │ "
+        f"{values['time']:<8} │ {float(values['prefill']):13.1f} │ "
         f"{float(values['generation']):16.1f} │ {values['active']:>6} │ "
-        f"{values['queued']:>6} │ {float(values['kv']):8.1f} │ "
-        f"{cpu_kv}"
+        f"{values['queued']:>6} │ {float(values['gpu_kv_usage']):13.1f} │ "
+        f"{float(values['prefix_hit']):12.1f} │ {cpu_pin}"
     )
 
 
 def cmd_monitor(_: argparse.Namespace) -> int:
     print(
-        f"{'TIME':<8} │ {'PREFILL':>10} │ "
+        f"{'TIME':<8} │ {'PREFILL tok/s':>13} │ "
         f"{'GENERATION tok/s':>16} │ "
-        f"{'ACTIVE':>6} │ {'QUEUED':>6} │ {'GPU KV %':>8} │ {'CPU KV %':>8}",
+        f"{'ACTIVE':>6} │ {'QUEUED':>6} │ {'GPU KV USED %':>13} │ "
+        f"{'PREFIX HIT %':>12} │ {'CPU KV PIN %':>12}",
         flush=True,
     )
     process = subprocess.Popen(
@@ -324,18 +304,14 @@ def cmd_monitor(_: argparse.Namespace) -> int:
         stdout=subprocess.PIPE,
         text=True,
     )
-    previous_prefill = None
     try:
         assert process.stdout is not None
         for line in process.stdout:
             if not MONITOR_RE.search(line):
                 continue
             metrics = read_backend_metrics()
-            cpu_kv_usage = prometheus_value(metrics, CPU_KV_OCCUPANCY_METRIC)
-            current_prefill = monitor_prefill_sample(metrics)
-            prefill = monitor_prefill_delta(previous_prefill, current_prefill)
-            previous_prefill = current_prefill
-            if formatted := format_monitor_line(line, cpu_kv_usage, prefill):
+            cpu_pin_usage = prometheus_value(metrics, CPU_KV_BUSY_METRIC)
+            if formatted := format_monitor_line(line, cpu_pin_usage):
                 print(formatted, flush=True)
     except KeyboardInterrupt:
         return 0
@@ -1110,30 +1086,30 @@ def validate_models_file(path: Path) -> None:
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
         raise ValueError("top level must be a YAML mapping")
-    unknown = set(data) - {"default_model", "backend_defaults", "models"}
+    unknown = set(data) - {"default_model", "backend_defaults", "models", "api_model_switching", "pull_on_load"}
     if unknown:
         raise ValueError(f"unknown top-level keys: {', '.join(sorted(unknown))}")
     defaults = normalize_backend_defaults(data.get("backend_defaults"))
     models = data.get("models") or {}
     if not isinstance(models, dict):
         raise ValueError("models must be a YAML mapping")
-    targets: dict[str, str] = {}
     for name, record in models.items():
         if not isinstance(name, str) or not isinstance(record, dict):
             raise ValueError("each model must have a string name and mapping value")
         backend = record.get("backend")
-        normalized = normalize_model_payload(
+        normalize_model_payload(
             merge_backend_defaults(defaults.get(backend, {}), {**record, "name": name})
         )
-        target = normalized["load_target"]
-        if target in targets:
-            raise ValueError(
-                f"models '{targets[target]}' and '{name}' share load_target '{target}'"
-            )
-        targets[target] = name
     default = data.get("default_model")
-    if default is not None and default not in models:
-        raise ValueError(f"default_model '{default}' is not in models")
+    if default is not None:
+        from llm_control.registry import Registry, RegistryError
+        try:
+            Registry(path, Path("/nonexistent-cache")).get_model(default)
+        except RegistryError as exc:
+            raise ValueError(f"unknown default_model '{default}'") from exc
+    for key in ("api_model_switching", "pull_on_load"):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError(f"{key} must be true or false")
 
 
 def run_editor(path: Path) -> None:
@@ -1185,7 +1161,6 @@ def cmd_load(args: argparse.Namespace) -> int:
         payload["extra_args"] = parse_forwarded_args(args.load_args)
     if args.sanitize_kernel and not args.sanitize_cuda:
         raise SystemExit("--sanitize-kernel requires --sanitize-cuda")
-    watcher = None
     diagnostics = args.debug_cuda or args.sanitize_cuda
     if args.debug_cuda:
         payload["debug_cuda"] = True
@@ -1201,22 +1176,16 @@ def cmd_load(args: argparse.Namespace) -> int:
             else print_load_progress(job, args.interval, args.json)
         )
         if diagnostics and result == 0:
-            watcher_command = [sys.executable, str(ROOT / "llm-control"), "crash-watch"]
-            watcher = subprocess.Popen(watcher_command)
-            time.sleep(0.25)
             print(
                 "diagnostic load active; waiting for a crash (Ctrl-C to stop)",
                 flush=True,
             )
-            watcher_result = watcher.wait()
-            return result or watcher_result
+            return cmd_crash_watch(
+                argparse.Namespace(before=5, after=3, output=None)
+            )
         return result
     except KeyboardInterrupt:
         return 130
-    finally:
-        if watcher and watcher.poll() is None:
-            watcher.terminate()
-            watcher.wait()
 
 
 def parse_forwarded_args(tokens: list[str]) -> dict[str, object]:
@@ -2155,7 +2124,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="""Command groups:
   Setup:                    install, completion
   Models:                   ls, current, edit, load, unload, pull, rm
-  Monitoring/Diagnostics:  info, monitor, overhead, cleanup, crash-logs, crash-watch
+  Monitoring/Diagnostics:  info, monitor, overhead, cleanup, crash-logs
   Profiling/Benchmarking:   profile, benchmark, eval""",
     )
     parser.add_argument(
@@ -2198,17 +2167,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     crash_logs.add_argument("--output", type=Path, help="write report to this path")
     crash_logs.set_defaults(func=cmd_crash_logs)
-    crash_watch = subparsers.add_parser(
-        "crash-watch", help="keep a bounded crash window and add privileged kernel logs"
-    )
-    crash_watch.add_argument(
-        "--before", type=float, default=5, help="Seconds retained before the crash"
-    )
-    crash_watch.add_argument(
-        "--after", type=float, default=3, help="Seconds retained after the crash"
-    )
-    crash_watch.add_argument("--output", type=Path, help="write report to this path")
-    crash_watch.set_defaults(func=cmd_crash_watch)
     completion = subparsers.add_parser(
         "completion", help="print shell completion setup"
     )

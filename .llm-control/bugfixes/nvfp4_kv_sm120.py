@@ -1,116 +1,119 @@
-# Source port: https://github.com/hikarioyama/vllm-nvfp4-kv-sm120/commit/f6156ee3b22b24885a52c02bdafb34a9c201fe86 with routing from PR https://github.com/vllm-project/vllm/pull/50288; deviations: retains vLLM's swizzled V scales and de-swizzles them in an isolated FlashInfer overlay, requires HND, and uses FA2 for both prefill and decode.
-"""SM120 NVFP4 KV via FlashInfer FA2 prefill and decode.
+# Writer-side SM120 port of https://github.com/vllm-project/vllm/pull/46329.
+"""Route SM120 NVFP4 KV through a pinned FlashInfer FA2 backport.
 
-Runtime adaptation of https://github.com/hikarioyama/vllm-nvfp4-kv-sm120
-(commit f6156ee), with the phase routing from
-https://github.com/vllm-project/vllm/pull/50288. Installed vLLM and
-FlashInfer files are never modified.
+Requires the matching vLLM cache-writer binary, which stores V scales linearly
+on SM120. The paged-prefill backport combines the relevant header changes from
+FlashInfer PRs 4346 and 2720; unrelated files from those PRs are not changed.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import inspect
 import os
 import shutil
+import subprocess
 import tempfile
 import textwrap
 from functools import wraps
+from importlib.util import find_spec
+from importlib.metadata import version
 from pathlib import Path
 
 
-_OLD_KERNEL = """      const size_t sf_gmem_offset =
-          static_cast<size_t>(packed_block_iter < packed_kv_bound ? indices[page_iter] : 0) *
-              sf_stride_page +
-          kv_head_idx * sf_stride_h + entry_idx * sf_stride_n + sf_smem_col;
-
-      // V SF must zero-fill out-of-bounds entries: compute_sfm_v reads SF for all CTA_TILE_KV rows
-      // including padding, and 0 (softmax weight) * NaN (uninitialized SF) = NaN (IEEE 754).
-      // K SF can use kNoFill since NaN K scores are replaced by -inf via logits_mask before
-      // update_mdo_states, so they never reach the accumulator.
-      constexpr auto fill_mode =
-          produce_v ? cp_async::SharedMemFillMode::kFillZero : cp_async::SharedMemFillMode::kNoFill;
-      cp_async::pred_load_32b<fill_mode>(reinterpret_cast<uint32_t*>(sf_smem + flat_byte),
-                                         reinterpret_cast<const uint32_t*>(sf_ptr + sf_gmem_offset),
-                                         in_bounds);"""
-
-_NEW_KERNEL = """      // B2: K scales are linear. vLLM writes V scales in TRT-LLM's
-      // four-token swizzle, so gather and de-swizzle them directly into smem.
-      const size_t page_head_base =
-          static_cast<size_t>(packed_block_iter < packed_kv_bound ? indices[page_iter] : 0) *
-              sf_stride_page +
-          kv_head_idx * sf_stride_h;
-
-      if constexpr (produce_v) {
-        static_assert(SF_COLS % 4 == 0,
-                      "B2 V-SF de-swizzle requires HEAD_DIM_VO divisible by 64");
-        uint32_t packed = 0;
-        if (in_bounds) {
-          constexpr uint32_t SF_GROUPS = SF_COLS / 4;
-          const uint32_t a4 = entry_idx & ~3u;
-          const uint32_t e = entry_idx & 3u;
-          uint8_t* pb = reinterpret_cast<uint8_t*>(&packed);
-#pragma unroll
-          for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t dcol = sf_smem_col + j;
-            const uint32_t swz_entry = a4 + dcol / SF_GROUPS;
-            const uint32_t swz_sd = (dcol % SF_GROUPS) * 4 + e;
-            pb[j] = sf_ptr[page_head_base + static_cast<size_t>(swz_entry) * sf_stride_n + swz_sd];
-          }
-        }
-        *reinterpret_cast<uint32_t*>(sf_smem + flat_byte) = packed;
-      } else {
-        const size_t sf_gmem_offset =
-            page_head_base + entry_idx * sf_stride_n + sf_smem_col;
-        cp_async::pred_load_32b<cp_async::SharedMemFillMode::kNoFill>(
-            reinterpret_cast<uint32_t*>(sf_smem + flat_byte),
-            reinterpret_cast<const uint32_t*>(sf_ptr + sf_gmem_offset), in_bounds);
-      }"""
+_VLLM_VERSION = "0.27.1"
+_VLLM_COMMIT = "g6e448d0ea"
+_FLASHINFER_VERSION = "0.6.16.post3"
+_WRITER_SHA256 = "d80c8204c84b98cfb3faf71f4fcdba4e7aba12d9d522dc4f840698bf6b7b1319"
+_FLASHINFER_PREFILL_BEFORE_SHA256 = (
+    "2e5927bdc0d36ddb393cb4fab68c2e958d65d5b4b0085c969f7cfa777ecdfb5b"
+)
+_FLASHINFER_PREFILL_AFTER_SHA256 = (
+    "f57b25d292c146a809d0faa3c19cb075a9ab003639b3896493e35c9ecd8f06de"
+)
+_FLASHINFER_BACKPORT_SHA256 = (
+    "7cfb3a77ce2d58a856556b84c8cd3ef9bc5a9be822c8a9cd37a8761c507b2463"
+)
+_FLASHINFER_PREFILL = Path("include/flashinfer/attention/prefill.cuh")
 
 
-def _patch_kernel(source: str) -> str:
-    count = source.count(_OLD_KERNEL)
-    if count != 1:
-        raise RuntimeError(
-            "NVFP4 B2 patch does not support this FlashInfer source: "
-            f"expected one kernel pattern, found {count}"
+def _digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _writer_digest() -> str:
+    import vllm
+
+    library = Path(vllm.__file__).with_name("_C_stable_libtorch.abi3.so")
+    return _digest(library)
+
+
+def _install_flashinfer_backport(header: Path | None = None) -> None:
+    patch = Path(__file__).with_name("flashinfer_sm120_prefill.patch")
+    if _digest(patch) != _FLASHINFER_BACKPORT_SHA256:
+        raise RuntimeError(f"unexpected FlashInfer backport: {patch}")
+    if header is None:
+        package = find_spec("flashinfer")
+        if package is None or package.submodule_search_locations is None:
+            raise ModuleNotFoundError("flashinfer")
+        header = (
+            Path(next(iter(package.submodule_search_locations)))
+            / "data"
+            / _FLASHINFER_PREFILL
         )
-    return source.replace(_OLD_KERNEL, _NEW_KERNEL)
+
+    # Both the API server and engine worker apply managed patches. Serialize
+    # their one-time source update and publish it atomically before JIT import.
+    with header.with_name(f".{header.name}.llm-control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        found = _digest(header)
+        if found == _FLASHINFER_PREFILL_AFTER_SHA256:
+            return
+        if found != _FLASHINFER_PREFILL_BEFORE_SHA256:
+            raise RuntimeError(
+                "SM120 NVFP4 prefill backport requires FlashInfer header "
+                f"{_FLASHINFER_PREFILL_BEFORE_SHA256}, found {found}"
+            )
+        with tempfile.TemporaryDirectory(dir=header.parent) as directory:
+            staged = Path(directory) / _FLASHINFER_PREFILL
+            staged.parent.mkdir(parents=True)
+            shutil.copy2(header, staged)
+            subprocess.run(
+                [
+                    "patch",
+                    "--batch",
+                    "--forward",
+                    "--strip=1",
+                    f"--directory={directory}",
+                    f"--input={patch}",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            found = _digest(staged)
+            if found != _FLASHINFER_PREFILL_AFTER_SHA256:
+                raise RuntimeError(
+                    f"SM120 NVFP4 prefill backport produced unexpected header {found}"
+                )
+            os.replace(staged, header)
 
 
-def _install_flashinfer_overlay() -> None:
-    import flashinfer.jit.env as jit_env
+def _validate_runtime() -> None:
+    from vllm._version import __commit_id__
 
-    include = Path(jit_env.FLASHINFER_INCLUDE_DIR)
-    header = include / "flashinfer/attention/prefill.cuh"
-    source = header.read_text()
-    patched = _patch_kernel(source)
-    key = hashlib.sha256((source + _NEW_KERNEL).encode()).hexdigest()[:12]
-    root = Path(__file__).resolve().parents[2] / "run" / f"flashinfer-nvfp4-b2-{key}"
-    overlay = root / "include"
-    target = overlay / "flashinfer/attention/prefill.cuh"
-
-    if not target.exists():
-        root.parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
-        try:
-            shutil.copytree(include, temporary / "include")
-            (temporary / "include/flashinfer/attention/prefill.cuh").write_text(patched)
-            try:
-                os.replace(temporary, root)
-            except FileExistsError:
-                pass
-        finally:
-            if temporary.exists():
-                shutil.rmtree(temporary)
-
-    # A separate cache makes the modified header part of a reproducible JIT build
-    # without poisoning FlashInfer's normal cache.
-    workspace = root / "jit"
-    jit_env.FLASHINFER_INCLUDE_DIR = overlay
-    jit_env.FLASHINFER_WORKSPACE_DIR = workspace
-    jit_env.FLASHINFER_JIT_DIR = workspace / "cached_ops"
-    jit_env.FLASHINFER_GEN_SRC_DIR = workspace / "generated"
+    found = (version("vllm"), __commit_id__, version("flashinfer-python"))
+    expected = (_VLLM_VERSION, _VLLM_COMMIT, _FLASHINFER_VERSION)
+    if found != expected:
+        raise RuntimeError(f"SM120 NVFP4 patch requires {expected}, found {found}")
+    digest = _writer_digest()
+    if digest != _WRITER_SHA256:
+        raise RuntimeError(
+            "SM120 NVFP4 patch requires the linear-scale cache writer "
+            f"{_WRITER_SHA256}, found {digest}"
+        )
 
 
 def _rewrite(function, replacements):
@@ -121,7 +124,7 @@ def _rewrite(function, replacements):
         count = source.count(old)
         if count != expected:
             raise RuntimeError(
-                "NVFP4 B2 patch does not support this vLLM source: "
+                "SM120 NVFP4 patch does not support this vLLM source: "
                 f"expected {expected} occurrence(s), found {count}: {old!r}"
             )
         source = source.replace(old, new)
@@ -134,15 +137,21 @@ def _rewrite(function, replacements):
     return replacement
 
 
-def _required_kv_cache_layout(is_sm120: bool, original) -> str | None:
-    return "HND" if is_sm120 else original()
+def _required_kv_cache_layout(enabled: bool, original) -> str | None:
+    return "HND" if enabled else original()
+
+
+def _filter_explicit_b12x_backend(backend, kernels, b12x_kernel, original):
+    if backend == "flashinfer_b12x":
+        return [b12x_kernel]
+    return original(backend, kernels)
 
 
 def _install_vllm_wiring(module, fi_utils) -> None:
     backend = module.FlashInferBackend
     builder = module.FlashInferMetadataBuilder
     impl = module.FlashInferImpl
-    if getattr(impl, "_llm_control_nvfp4_b2", False):
+    if getattr(impl, "_llm_control_nvfp4_native", False):
         return
 
     def is_sm120() -> bool:
@@ -162,13 +171,30 @@ def _install_vllm_wiring(module, fi_utils) -> None:
     @wraps(original_trtllm)
     def supports_trtllm_attention(is_prefill: bool = False) -> bool:
         # NVFP4 on SM120 is served entirely by FA2. XQA/trtllm-gen cannot
-        # consume this patched paged-cache representation.
+        # consume this paged-cache representation.
         return False if enabled() else original_trtllm(is_prefill=is_prefill)
 
     fi_utils.supports_trtllm_attention = supports_trtllm_attention
     module.supports_trtllm_attention = supports_trtllm_attention
     module.can_use_trtllm_attention = fi_utils.can_use_trtllm_attention
     module.use_trtllm_attention = fi_utils.use_trtllm_attention
+
+    # vLLM intentionally omits B12x from automatic NVFP4 selection, but its
+    # generic filter also makes the documented explicit backend unreachable.
+    import vllm.model_executor.kernels.linear as linear
+    from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+        FlashInferB12xNvFp4LinearKernel,
+    )
+
+    original_filter = linear._filter_kernels_by_backend
+
+    @wraps(original_filter)
+    def filter_kernels_by_backend(backend, kernels):
+        return _filter_explicit_b12x_backend(
+            backend, kernels, FlashInferB12xNvFp4LinearKernel, original_filter
+        )
+
+    linear._filter_kernels_by_backend = filter_kernels_by_backend
 
     original_dtype = backend.supports_kv_cache_dtype
     original_layout = backend.get_required_kv_cache_layout
@@ -179,7 +205,7 @@ def _install_vllm_wiring(module, fi_utils) -> None:
 
     @classmethod
     def get_required_kv_cache_layout(cls):
-        return _required_kv_cache_layout(is_sm120(), original_layout)
+        return _required_kv_cache_layout(enabled(), original_layout)
 
     backend.supports_kv_cache_dtype = supports_kv_cache_dtype
     backend.get_required_kv_cache_layout = get_required_kv_cache_layout
@@ -189,13 +215,15 @@ def _install_vllm_wiring(module, fi_utils) -> None:
     @wraps(original_init)
     def builder_init(self, *args, **kwargs):
         old = module.supports_trtllm_attention
-        if is_sm120():
+        if enabled():
             module.supports_trtllm_attention = lambda is_prefill=False: True
         try:
             original_init(self, *args, **kwargs)
         finally:
             module.supports_trtllm_attention = old
         if is_sm120() and self.is_kvcache_nvfp4:
+            if module.get_kv_cache_layout() != "HND":
+                raise RuntimeError("SM120 NVFP4 KV cache requires HND layout")
             self.kv_cache_dtype = module.torch.uint8
             self.use_trtllm_decode_attention = False
             self.flashinfer_trtllm_api_decode_kernel = None
@@ -298,17 +326,14 @@ def _install_vllm_wiring(module, fi_utils) -> None:
             ),
         ],
     )
-    # Deliberately retain upstream do_kv_cache_update: B2 consumes its swizzled V scales.
-    impl._llm_control_nvfp4_b2 = True
+    # The rebuilt cache writer stores linear V scales for the FA2 kernel.
+    impl._llm_control_nvfp4_native = True
 
 
 def apply() -> None:
-    _install_flashinfer_overlay()
+    _validate_runtime()
+    _install_flashinfer_backport()
     import vllm.utils.flashinfer as fi_utils
     import vllm.v1.attention.backends.flashinfer as module
 
     _install_vllm_wiring(module, fi_utils)
-
-
-if __name__ == "__main__":
-    assert _NEW_KERNEL in _patch_kernel("before\n" + _OLD_KERNEL + "\nafter")
