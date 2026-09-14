@@ -1,0 +1,6 @@
+# Manager defaults. Backend catalogs and native settings live under backends/.
+default_model: null
+api_model_switching: true
+autoload: false
+pull_on_load: true
+parked_model_limit: 0

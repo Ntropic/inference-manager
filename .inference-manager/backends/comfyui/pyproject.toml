@@ -1,0 +1,30 @@
+[project]
+name = "inference-manager-comfyui-runtime"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["pip>=25", "comfy-cli==1.20.0"]
+
+[dependency-groups]
+# Installed by the plugin with the selected PyTorch accelerator and native
+# custom-node requirements. The lock supplies constraints for that resolution.
+comfyui = [
+  "comfyui-frontend-package==1.51.10",
+  "comfyui-workflow-templates==0.11.57",
+  "comfyui-embedded-docs==0.5.11",
+  "torch==2.11.0", "torchsde", "torchvision==0.26.0", "torchaudio==2.11.0",
+  "numpy>=1.25.0", "einops", "transformers>=4.50.3", "tokenizers>=0.13.3",
+  "sentencepiece", "safetensors>=0.4.2", "aiohttp>=3.11.8", "yarl>=1.18.0",
+  "pyyaml", "Pillow", "scipy", "tqdm", "psutil", "alembic", "SQLAlchemy>=2.0.0",
+  "filelock", "av>=17.0.0", "comfy-kitchen==0.2.33", "comfy-aimdo==0.5.3",
+  "requests", "simpleeval>=1.0.0", "blake3", "kornia>=0.7.1", "spandrel",
+  "pydantic~=2.0", "pydantic-settings~=2.0", "PyOpenGL>=3.1.8", "comfy-angle",
+  "comfyui-manager==4.2.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.inference-manager]
+package = "comfyui"
+repository = "https://github.com/Comfy-Org/ComfyUI.git"
+tag-prefix = "v"

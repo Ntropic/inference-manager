@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import os
 import runpy
 import subprocess
+import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = (ROOT / "install-vllm", ROOT / "install-llama-cpp")
+SCRIPTS = (
+    ROOT / ".inference-manager" / "backends" / "vllm" / "install.sh",
+    ROOT / ".inference-manager" / "backends" / "llama_cpp" / "install.sh",
+)
 
 
 @pytest.mark.parametrize("script", SCRIPTS)
@@ -26,16 +29,20 @@ def test_installer_shell_syntax_and_help(script: Path) -> None:
 
 
 def test_pytorch_index_is_scoped_to_pytorch_packages() -> None:
-    installer = (ROOT / "install-vllm").read_text(encoding="utf-8")
-
-    assert "--torch-backend" in installer
-    assert "--extra-index-url" not in installer
+    project = tomllib.loads(
+        (SCRIPTS[0].parent / "recipes/sm120/pyproject.toml").read_text()
+    )
+    index = project["tool"]["uv"]["index"][0]
+    assert index["explicit"] is True
+    assert project["tool"]["uv"]["sources"]["torch"] == {"index": index["name"]}
 
 
 def test_vllm_installer_pins_cuda_build_toolchain() -> None:
-    installer = (ROOT / "install-vllm").read_text(encoding="utf-8")
-    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    env = (ROOT / ".llm-control" / ".env.example").read_text(encoding="utf-8")
+    installer = SCRIPTS[0].read_text(encoding="utf-8")
+    project = (SCRIPTS[0].parent / "recipes/sm120/pyproject.toml").read_text(
+        encoding="utf-8"
+    )
+    env = (ROOT / ".inference-manager" / ".env.example").read_text(encoding="utf-8")
 
     for package in (
         "nvidia-cuda-runtime",
@@ -46,30 +53,12 @@ def test_vllm_installer_pins_cuda_build_toolchain() -> None:
     ):
         assert f'"{package}==13.0.' in project
         assert package.upper().replace("-", "_") not in env
-    assert "--group vllm" in installer
-    assert "vllm-cuda-version" in installer
-
-
-def test_llama_installer_validates_release_cuda_recipe() -> None:
-    installer = (ROOT / "install-llama-cpp").read_text(encoding="utf-8")
-    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-
-    assert 'vllm-cuda-version = "13.0"' in project
-    assert 'llama-cpp-cuda-version = "13.3"' in project
-    assert 'cuda-architecture = "120"' in project
-    assert '[[ "$NVCC_VERSION" == "$CUDA_VERSION" ]]' in installer
-    assert "LLM_CONTROL_LLAMA_CPP_CUDA_ARCHITECTURES" not in installer
-
-
-@pytest.mark.parametrize("script", SCRIPTS)
-def test_backend_rebuilds_install_dependency_group(script: Path) -> None:
-    text = script.read_text(encoding="utf-8")
-
-    assert "--group " in text
+    assert "INFERENCE_MANAGER_VLLM_RECIPE=sm120" in installer
+    assert "nvidia-cuda-nvcc" not in (SCRIPTS[0].parent / "pyproject.toml").read_text()
 
 
 def test_systemd_template_has_only_renderable_paths() -> None:
-    template = (ROOT / "systemd" / "llm-control.service").read_text(encoding="utf-8")
+    template = (ROOT / "systemd" / "inference-manager.service").read_text(encoding="utf-8")
     values = {
         "root": "/tmp/checkout",
         "python": "/tmp/checkout/.venv/bin/python",
@@ -87,43 +76,110 @@ def test_systemd_template_has_only_renderable_paths() -> None:
     assert ".venv" + "-pr" not in template
     assert "WorkingDirectory=/tmp/checkout" in rendered
     assert "EnvironmentFile=/tmp/config/.env" in rendered
-    assert 'ExecStart="/tmp/checkout/.venv/bin/python" -m llm_control.app' in rendered
+    assert 'ExecStart="/tmp/checkout/.venv/bin/python" -m inference_manager.app' in rendered
+    assert "CUDA_HOME" not in rendered
+    assert "CUDA_PATH" not in rendered
+    assert "/tmp/cuda" not in rendered
 
 
-@pytest.mark.parametrize("venv_exists", [False, True])
-def test_install_bootstrap_uses_managed_venv(
-    tmp_path, monkeypatch, venv_exists
+def test_vllm_toolkit_is_backend_specific_and_respects_overrides(
+    tmp_path: Path, monkeypatch
 ) -> None:
-    launcher = runpy.run_path(str(ROOT / "llm-control"))
-    globals_ = launcher["bootstrap_installer"].__globals__
-    runtime = tmp_path / ".venv"
-    python = runtime / "bin" / "python"
-    if venv_exists:
-        python.parent.mkdir(parents=True)
-        python.touch()
-    config = tmp_path / ".llm-control"
-    config.mkdir()
-    (config / "models.yaml").write_text("models: {}\n", encoding="utf-8")
-    (config / ".env").write_text("LLM_CONTROL_HOST=127.0.0.1\n", encoding="utf-8")
+    from inference_manager.backends import vllm
+    from inference_manager.start_vllm import child_env_for_backend
+
+    runtime = tmp_path / "vllm runtime"
+    env = {"PATH": "/usr/bin", "INFERENCE_MANAGER_VLLM_RUNTIME_DIR": str(runtime)}
+    assert "CUDA_HOME" not in vllm.prepare_environment(env)
+    bundled = runtime / "lib/python3.12/site-packages/nvidia/cu13"
+    (bundled / "bin").mkdir(parents=True)
+    (bundled / "bin/nvcc").touch()
+
+    generic = child_env_for_backend(env)
+    assert "CUDA_HOME" not in generic
+    prepared = vllm.prepare_environment(generic)
+    assert prepared["CUDA_HOME"] == prepared["CUDA_PATH"] == str(bundled)
+    assert prepared["PATH"] == f"{bundled}/bin:/usr/bin"
+    assert vllm.prepare_environment(prepared)["PATH"] == prepared["PATH"]
+
+    custom = vllm.prepare_environment({**env, "CUDA_HOME": "/custom/cuda"})
+    assert custom["CUDA_HOME"] == "/custom/cuda"
+    configured = vllm.prepare_environment(
+        {
+            **env,
+            "INFERENCE_MANAGER_CONFIG_DIR": str(tmp_path),
+            "INFERENCE_MANAGER_CUDA_HOME": "toolkit",
+            "CUDA_HOME": "/inherited/cuda",
+        }
+    )
+    assert configured["CUDA_HOME"] == str(tmp_path / "toolkit")
+
+
+def test_checkout_bootstrap_uses_an_isolated_uv_tool(monkeypatch) -> None:
+    import builtins
+
+    launcher = runpy.run_path(str(ROOT / "inference-manager"))
+    globals_ = launcher["run"].__globals__
     calls = []
+    original_import = builtins.__import__
 
-    def fake_run(command, **_kwargs):
+    def import_without_dependencies(name, *args, **kwargs):
+        if name == "inference_manager.cli.main":
+            raise ModuleNotFoundError(name="yaml")
+        return original_import(name, *args, **kwargs)
+
+    def execute(_program, command, _env):
         calls.append(command)
-        is_probe = command[0] == str(python)
-        return SimpleNamespace(returncode=0 if is_probe and venv_exists else 1)
+        raise SystemExit(0)
 
-    monkeypatch.setenv("LLM_CONTROL_CONFIG_DIR", str(config))
-    monkeypatch.setitem(globals_, "RUNTIME_VENV", runtime)
-    monkeypatch.setitem(globals_, "RUNTIME_PYTHON", python)
+    monkeypatch.setattr(builtins, "__import__", import_without_dependencies)
     monkeypatch.setattr(globals_["shutil"], "which", lambda _: "/usr/bin/uv")
-    monkeypatch.setattr(globals_["subprocess"], "run", fake_run)
+    monkeypatch.setattr(globals_["os"], "execvpe", execute)
+    monkeypatch.setattr(globals_["sys"], "argv", ["inference-manager", "install", "vllm"])
+    with pytest.raises(SystemExit) as result:
+        launcher["run"]()
+    assert result.value.code == 0
+    assert calls == [["/usr/bin/uv", "tool", "run", "--python", "3.12", "--from", str(ROOT), "inference-manager", "install", "vllm"]]
 
-    launcher["bootstrap_installer"]()
 
-    uv_calls = [command for command in calls if command[0] == "/usr/bin/uv"]
-    if not venv_exists:
-        assert uv_calls[0][:2] == ["/usr/bin/uv", "venv"]
-    install_call = uv_calls[-1]
-    assert install_call[:4] == ["/usr/bin/uv", "pip", "install", "--python"]
-    assert install_call[-2:] == ["--group", "core"]
-    assert all("run" not in command[:2] for command in uv_calls)
+@pytest.mark.parametrize(
+    "arguments,action",
+    [([], "install"), (["--rebuild"], "install"), (["--rollback"], "rollback")],
+)
+@pytest.mark.parametrize("script,backend", list(zip(SCRIPTS, ("vllm", "llama.cpp"))))
+def test_legacy_installers_delegate_without_touching_shared_runtime(
+    tmp_path, arguments, action, script, backend
+):
+    command = [action, backend, *(["--rebuild"] if arguments == ["--rebuild"] else [])]
+    interpreter = tmp_path / "fake python"
+    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    previous = tmp_path / ".venv.previous"
+    previous.mkdir()
+    sentinel = previous / "keep"
+    sentinel.write_text("existing runtime", encoding="utf-8")
+    result = subprocess.run(
+        [script, *arguments],
+        env={**os.environ, "INFERENCE_MANAGER_PYTHON": str(interpreter)},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["-m", "inference_manager.cli.main", *command]
+    assert sentinel.read_text() == "existing runtime"
+    assert not (tmp_path / ".venv").exists()
+
+
+def test_obsolete_vllm_accept_flag_keeps_previous_runtimes(tmp_path):
+    backup = tmp_path / ".venv.previous"
+    backup.mkdir()
+    result = subprocess.run(
+        [SCRIPTS[0], "--accept-upgrade"],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "retained" in result.stdout
+    assert backup.is_dir()

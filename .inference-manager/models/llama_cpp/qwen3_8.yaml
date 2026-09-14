@@ -1,0 +1,53 @@
+# Qwen3.8 GGUF configurations. Local pruned weights need matching paths.
+models:
+  qwen3.8:27b-gguf-q4-xl:
+    backend: llama.cpp
+    source_model: unsloth/Qwen3.8-27B-GGUF
+    quant_variant: Q4_K_XL
+    args:
+      ctx-size: 262144
+      parallel: 4
+      batch-size: 2048
+      cache-type-k: q8_0
+      cache-type-v: q8_0
+      spec-type: draft-mtp
+      spec-draft-n-max: 3
+      metrics: true
+      kv-unified: true
+      no-kv-offload: true
+      min-p: 0.0
+    request_profile: &qwen38_request_profile
+      parameters:
+        temperature: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repetition_penalty: 1.0
+      subprofiles:
+        - conditions:
+            reasoning_effort: none
+          parameters: &qwen38_instruct_parameters
+            temperature: 0.7
+            top_p: 0.8
+            presence_penalty: 1.5
+        - conditions:
+            chat_template_kwargs.enable_thinking: false
+          parameters: *qwen38_instruct_parameters
+
+  qwen3.8:27b-gguf-q4-xl-pruned:
+    backend: llama.cpp
+    load_target: /models/pruned/Qwen3.8-27B-GGUF-latin-all/Qwen3.8-27B-UD-Q4_K_XL-latin-all.gguf
+    args:
+      ctx-size: 262144
+      parallel: 4
+      batch-size: 2048
+      cache-type-k: q8_0
+      cache-type-v: q8_0
+      spec-type: draft-mtp
+      spec-draft-n-max: 3
+      metrics: true
+      kv-unified: true
+      no-kv-offload: true
+      min-p: 0.0
+    request_profile: *qwen38_request_profile

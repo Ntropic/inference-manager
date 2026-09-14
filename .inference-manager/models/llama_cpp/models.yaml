@@ -1,0 +1,5 @@
+backend_defaults:
+  llama.cpp:
+    args:
+      gpu-layers: auto
+      flash-attn: auto

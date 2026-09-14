@@ -4,12 +4,14 @@ import json
 
 import pytest
 
-from llm_control import downloader
-from llm_control.checkpoint_manifest import MANIFEST_NAME
-from llm_control.downloader import DownloadError, Downloader
+from inference_manager import downloader
+from inference_manager.checkpoint_manifest import MANIFEST_NAME
+from inference_manager.downloader import DownloadError, Downloader
 
 
-def test_download_writes_neutral_verified_checkpoint_manifest(tmp_path, monkeypatch) -> None:
+def test_download_writes_neutral_verified_checkpoint_manifest(
+    tmp_path, monkeypatch
+) -> None:
     cache_root = tmp_path / "hf-cache"
     repo = cache_root / "models--org--model"
     snapshot = repo / "snapshots" / "abc"
@@ -126,6 +128,22 @@ def test_purge_removes_repo_cache_directory(tmp_path) -> None:
     assert not repo.exists()
 
 
+def test_purge_accepts_resolved_managed_snapshot(tmp_path) -> None:
+    cache_root = tmp_path / "hf-cache"
+    snapshot = cache_root / "models--org--model" / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+
+    removed = Downloader(cache_root, "").purge(
+        {
+            "source_model": "org/model",
+            "load_target": str(snapshot),
+            "_managed_artifact": True,
+        }
+    )
+
+    assert removed == ["models--org--model"]
+
+
 @pytest.mark.parametrize("load_target", ["/tmp/outside", "../../outside"])
 def test_purge_never_uses_caller_supplied_paths(tmp_path, load_target) -> None:
     cache_root = tmp_path / "hf-cache"
@@ -149,3 +167,19 @@ def test_purge_refuses_symlinked_managed_repo(tmp_path) -> None:
         Downloader(cache_root, "").purge({"load_target": "org/model"})
 
     assert outside.exists()
+
+
+def test_model_less_service_download_and_purge_leave_storage_untouched(
+    tmp_path, monkeypatch
+) -> None:
+    def unexpected(*args, **kwargs):
+        raise AssertionError("services must not contact Hugging Face")
+
+    monkeypatch.setattr(downloader, "snapshot_download", unexpected)
+    monkeypatch.setattr(downloader, "HfApi", unexpected)
+    cache = tmp_path / "cache"
+    worker = Downloader(cache, None)
+    record = {"load_target": "", "_model_less": True}
+    assert worker.download(record) == record
+    assert worker.purge(record) == []
+    assert not cache.exists()

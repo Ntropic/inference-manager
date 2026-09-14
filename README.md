@@ -1,185 +1,197 @@
-# llm-control
+# Inference Manager
 
-**Manage and serve local LLMs. One API. Multiple backends.**
+Local inference management for **vLLM, llama.cpp and ComfyUI**.
 
-- **Lifecycle** — register, pull, validate, load, switch, unload, remove
-- **Backends** — vLLM and llama.cpp; one OpenAI-compatible `/v1/*` API
-- **Control API** — model switching, downloads, jobs, status, overhead
-- **Supervision** — backend processes, ports, credentials, runtime state
-- **SM120 NVFP4** — writer-side vLLM cache integration; pinned FlashInfer prefill fix
-- **GPU memory** — CPU vision encoding; compact NVFP4 KV cache
-- **Performance** — live monitoring, benchmarks, profiling, evals
-- **Debugging** — cleanup, crash capture, focused runtime diagnostics
+- Serve language models through an OpenAI-compatible API and ComfyUI through its browser, native API and WebSockets.
+- Keep multiple models resident, queue requests and offload or stop idle backends when GPU memory is needed.
+- Assign one or more GPUs per configuration; learn VRAM requirements during a short calibration period.
+- Install each backend in an isolated environment, with modular model catalogs and selectable monkey patches.
 
-> ### Example: Qwen3.8-27B Quasar Pruned - NVFP4 - MTP3
->
-> Settings shipped in default config.
->
-> | Capability | Result | Capability | Result |
-> | --- | ---: | --- | ---: |
-> | Full context | **262,144 tok** | GPU KV cache | **487,879 tok (1.86× ctx)** |
-> | Single stream | **103–104 tok/s** | 4-stream aggregate | **409–410 tok/s** |
-> | Prompt processing | **13.4K–13.6K tok/s** | Concurrent sequences | **4** |
-> | CPU KV offload | **Disabled** | Vision encoding | **CPU** |
+> [!TIP]
+> **RTX 5090 · Qwen3.8-27B NVFP4:** up to **103 output tokens/s** for one request,
+> **425 tokens/s** aggregate at 16 concurrent requests, and a **713,758-token GPU KV pool**.
+> Throughput and capacity are separate results. See [Benchmarks](#benchmarks).
 
-Ships with SM120 NVFP4 KV-cache and Qwen MTP patches, plus ready-to-run Qwen3.8
-profiles for base, Quasar, pruned, and GGUF variants.
+Optional vLLM monkey patches adapt **unmerged upstream PRs** for NVFP4 stability
+and functionality, especially **NVFP4 KV cache on consumer Blackwell**
+([#46329](https://github.com/vllm-project/vllm/pull/46329),
+[#50288](https://github.com/vllm-project/vllm/pull/50288)). Additional modifications
+address quantized drafts, cache handling and FlashInfer workspace synchronization.
+See [attribution and upstream status](THIRD_PARTY_NOTICES.md).
 
-## Install
+## Installation
 
-Requires Linux with Bash, Python 3.12, `uv`, an NVIDIA driver, and a CUDA
-toolchain. The systemd user service is optional.
+Requires Python 3.12 and [uv 0.12.3 or newer](https://docs.astral.sh/uv/getting-started/installation/).
+Clone the repository into the `inference-manager` directory, then install the
+command:
 
 ```bash
-git clone <repository-url> llm-control
-cd llm-control
-./llm-control install
+git clone <repository-url> inference-manager
+cd inference-manager
+uv tool install .
+inference-manager install
+inference-manager serve
 ```
 
-Installer:
+Add a repository containing backends, monkey patches or model catalogs with
+`inference-manager plugin install https://github.com/OWNER/REPOSITORY`.
+Use `inference-manager plugin update URL` to update one, or `inference-manager plugin update` to update all installed repositories.
+Bundles go to the home configuration when present; see [plugin installation](docs/plugins.md#github-bundles).
 
-- copies config to `~/.llm-control/`
-- creates/reuses one `.venv`
-- installs selected vLLM and/or llama.cpp backends
-- offers `~/.local/bin/llm-control`
-- offers generated systemd user service
-- shows installed versions before changes
-- aborts non-interactive runs; no guessed answers
+The installer selects backends, a default GPU and public ports. For a specific
+backend, use `inference-manager install vllm`, `inference-manager install llama.cpp` or
+`inference-manager install comfyui`. Foreground operation needs no systemd; Linux user
+service integration is optional.
 
-Package pins: `pyproject.toml`. Deployment settings and secrets: `.env`.
+The manager supports Linux, Windows and macOS without Torch or CUDA. Backend
+support depends on the platform. Linux has NVIDIA and AMD discovery and VRAM
+accounting, with separate CUDA/ROCm backend choices. Windows/macOS native support
+depends on the backend. See [accelerator setup and limits](docs/configuration.md#amd-and-nvidia).
 
-## CLI
+Each backend has its own uv environment and dependency lock, including llama.cpp's
+CMake/Ninja build tools. Its inference server remains a native executable.
+Native libraries and executable paths are set per child process; the GPU driver
+is shared. Building llama.cpp with CUDA requires a compatible local toolkit.
+**SM120 is optional:** only the vLLM SM120 recipe and matching model settings
+select it. The manager does not enforce a GPU architecture.
 
-```text
-llm-control COMMAND [ARGUMENT ...]
+Configuration and active backend plugins live in `~/.inference-manager/`.
+The repository's `.inference-manager/` supplies the same layout: each backend owns
+its code, dependency files, models and patches. Managed runtimes and native source
+checkouts stay separate; existing installations and model caches can be reused. See [installation and configuration](docs/configuration.md).
+
+Previously named `llm-control`: the command is now `inference-manager` and Python
+imports use `inference_manager`. Existing configuration and installed runtimes
+remain supported; see [rename compatibility](docs/configuration.md#rename-compatibility).
+
+## Usage
+
+Start `inference-manager serve`, then use another terminal. The bundled `example` uses vLLM:
+
+```bash
+inference-manager ls
+inference-manager load example
+inference-manager info --watch
+inference-manager memory
+inference-manager unload example
 ```
 
-| Command | Purpose |
-| --- | --- |
-| `ls` | model list |
-| `current` | current model |
-| `install` | setup |
-| `info` | cache usage |
-| `monitor` | live metrics |
-| `crash-logs` | crash report |
-| `unload` | stop model |
-| `edit` | edit config |
-| `load MODEL` | load model |
-| `pull MODEL [MODEL ...]` | download models |
-| `rm MODEL` | remove model |
-| `overhead` | memory overhead |
-| `cleanup` | stale entries |
-| `eval livecodebench [MODEL ...]` | code eval |
-| `eval terminal-bench [MODEL ...]` | terminal eval |
-| `profile MODEL [MODEL ...]` | settings sweep |
-| `benchmark MODEL [MODEL ...]` | speed/quality |
+Fresh configurations allow a request's `model` field to select and load an entry,
+but do not load anything at startup. Use `MODEL@VARIANT:REQUEST_PROFILE` to select
+a variant and request defaults. Native launch options can be forwarded with
+`inference-manager load example --max-model-len 4096`.
 
-Run `COMMAND --help` for options. Benchmark details: [BENCHMARKS.md](BENCHMARKS.md).
+Add YAML files anywhere under `models/`; each entry declares its `backend`.
+Use `backend_defaults` for defaults keyed by backend ID. Patch selections name
+files or directories relative to the sibling `monkey_patches/`. The bundled Qwen3.8 fragment keeps its optional SM120/NVFP4
+settings scoped to those entries. Manager settings belong in `config.yaml`; machine-specific paths,
+GPU defaults and ports belong in `.env`. Existing catalogs can be converted with
+`inference-manager migrate-config`, which backs up and validates the result before activation.
 
-## Config
+By default, memory calibration covers startup and the first three successful
+operations, then stops sampling. Configuration, checkpoint, installation or patch changes
+invalidate the profile. Explicit estimates take precedence; sharing adds a
+configurable 2 GiB margin per resident on a shared GPU. Unknown requirements run
+exclusively. ComfyUI needs an explicit service budget to share a GPU because each
+graph may load different models. These budgets guide admission, not hard VRAM limits.
 
-First directory containing `models.yaml` wins:
+Offloading is configured per backend or entry. vLLM exposes `sleep-1` and
+`sleep-2`; ComfyUI exposes native memory release. If an idle backend cannot release
+enough memory, the manager stops it and reloads it when needed. Active inference
+and unfinished native jobs retain their reservations. GPU selection does not
+configure tensor parallelism; use the backend's native arguments for that.
 
-1. process `LLM_CONTROL_CONFIG_DIR`
-2. `~/.llm-control/`
-3. repository `.llm-control/`
+ComfyUI is a named service, such as `images`, without a fixed model. Open its
+backend gateway for the normal browser UI, or submit an inline graph or saved
+workflow name through the shared API. Graphs use ComfyUI's normal save mechanism.
 
-Value precedence:
+## Documentation
 
-```text
-selected .env > process environment > built-in defaults
+- [Configuration](docs/configuration.md): catalogs, patches, GPU scheduling,
+  storage, runtime versions, and migration.
+- [API](docs/api.md): authentication, LLM and ComfyUI routes, management calls,
+  and CLI equivalents.
+- [Backend plugins](docs/plugins.md): plugin layout, installation contracts,
+  lifecycle hooks, and validation.
+- [Architecture](ARCHITECTURE.md): component ownership and request flow.
+- [Benchmarks](BENCHMARKS.md): measurement entry points and published results.
+
+## Benchmarks
+
+Qwen3.8-27B, NVFP4 weights and KV cache, one 32 GB RTX 5090. Values below are
+mean output tokens/s. MTP and DFlash2 use the best measured draft length for each
+model. Speculative decoding varies with the prompt; throughput is not a quality score.
+
+| Weights | Plain, one request | Best MTP, one request | Best DFlash2, one request | Plain, 16 requests total |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen | 58 | 81 | 90 | 325 |
+| Qwen pruned | 60 | **103** | — | 342 |
+| Quasar | 67 | 87 | **102** | 412 |
+| Quasar pruned | **71** | 102 | 96 | **425** |
+
+Quasar pruned with MTP reaches 102 tokens/s for a single request, **44% above
+plain decoding**. Plain decoding provides the highest aggregate throughput at
+16 concurrent requests across these models. A dash means no available result.
+
+| Weights | Configured context limit | Plain GPU KV pool | MTP3 GPU KV pool | DFlash5 GPU KV pool |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen | 128,000 | 438,153 | 313,600 | 203,590 |
+| Qwen pruned | 262,144 | 539,860 | 424,770 | 301,880 |
+| Quasar | 262,144 | 609,939 | 475,742 | 338,059 |
+| Quasar pruned | 262,144 | **713,758** | **565,551** | **419,311** |
+
+KV pools are shared across requests and exclude CPU offload. A pool size or
+configured context limit does not establish successful generation at that length.
+
+## API reference
+
+The shared API defaults to `http://127.0.0.1:8000`. Backend gateways use the ports
+saved during installation. Set `INFERENCE_MANAGER_PUBLIC_API_KEY` in `.env` to require
+`Authorization: Bearer KEY`; the browser gateway provides a session login.
+
+### Language models
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"example","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Key presence wins. Empty `.env` value still overrides process environment.
-`LLM_CONTROL_CONFIG_DIR` stays process-only: it selects `.env`.
+Use `"stream": true` for streaming. `/v1/models` lists available language-model
+selectors when request-selected loading is enabled. Completions, tool calling,
+vision and embeddings depend on the selected backend and model.
 
-### Model paths
+### ComfyUI
 
-- `org/model` — Hugging Face repo; `pull` downloads it
-- `/absolute/path` — local checkpoint or GGUF
-- `./path`, `../path` — relative to selected config directory
-- `~/path` — home-relative local path
-
-Hugging Face auth: `hf auth login`, `HF_TOKEN`, or
-`HUGGING_FACE_HUB_TOKEN`. systemd does not read `.bashrc`; use Hugging Face
-credential storage or service `.env`.
-
-Managed cache:
-
-- `hf_checkpoint_manifest.json` beside model data
-- relative snapshot/weight paths and sizes
-- manifest = completeness source of truth
-- `pull` never rewrites `models.yaml`
-- purge rejects traversal and symlink escape
-
-Minimal model:
-
-```yaml
-models:
-  example:
-    backend: vllm
-    load_target: org/example
-    args:
-      max-model-len: 32768
+```bash
+curl http://127.0.0.1:8000/backends/images/prompt \
+  -H 'Content-Type: application/json' \
+  -d '{"workflow":"portrait.json"}'
 ```
 
-Argument merge order:
+Send exactly one of `workflow` or native `prompt`. Saved workflows are resolved
+from that service's ComfyUI workflow store and copied when the request is accepted.
+Native options and responses are preserved. A returned `prompt_id` acknowledges
+submission; queue/history tracking retains the workload until execution finishes,
+even if the browser disconnects.
 
-```text
-backend_defaults < model args < temporary load overrides
-```
+### Management
 
-Backend `args` use native option names without `--`. `vllm_patches` selects
-files from `bugfixes/`; bugfixes apply only to that launch.
-
-The shipped vLLM config reuses its startup memory plan when the model, launch
-settings, environment, and patches are unchanged. Any change invalidates it.
-
-## API and auth
-
-- public inference: `/v1/*`
-- public management: `/control/*`
-- private backend: separate loopback port
-- installer-generated backend key: mode-`0600` `.env`
-- proxy replaces caller authorization with backend credential
-
-Optional public auth:
-
-```dotenv
-LLM_CONTROL_PUBLIC_API_KEY=change-me
-```
-
-Set: bearer auth required for every `/v1/*` and `/control/*` request. Unset:
-no public auth. Do not expose an unauthenticated non-loopback bind to an
-untrusted network.
-
-Inference-request model switching is off by default. Enable it in `.env` with:
-
-```dotenv
-LLM_CONTROL_API_MODEL_SWITCHING=1
-```
-
-When enabled, `GET /v1/models` lists every model in `models.yaml` plus each
-`MODEL:PROFILE` submodel under `request_profiles`. An inference request naming a
-different entry loads its base model before forwarding the request. When
-disabled, inference requests do not switch models and `/v1/models` describes
-only the active backend.
-
-| Method | Route | Purpose |
+| Method | Route | Purpose / body |
 | --- | --- | --- |
-| `GET` | `/control/models` | Models and cache state |
-| `GET` | `/control/models/current` | Active model and backend |
-| `POST` | `/control/models/load` | Synchronous load |
-| `POST` | `/control/models/load-async` | Asynchronous load |
-| `POST` | `/control/models/unload` | Stop backend |
-| `POST` | `/control/models/pull` | Download model |
-| `GET` | `/control/jobs/{id}` | Job status |
-| `GET` | `/control/overhead` | Runtime overhead |
+| `GET` | `/control/status` | Residents, GPUs, running requests, queue reasons and calibration |
+| `GET` | `/control/models` | Catalog and selected entry |
+| `POST` | `/control/models/load` | Load and select: `{"name":"example"}` |
+| `POST` | `/control/models/load-async` | Same request; returns a management job |
+| `POST` | `/control/models/offload` | `{"name":"example","mode":"sleep-1"}` |
+| `POST` | `/control/models/unload` | Stop an idle entry: `{"name":"example"}` |
+| `GET` | `/control/memory` | GPU inventory and saved state estimates |
+| `POST` | `/control/memory/recalibrate` | Reset learned measurements: `{"name":"example"}` |
+| `GET` | `/control/jobs/{id}` | Management job status |
+| `GET` | `/backends/images/workflows` | Saved ComfyUI workflows |
 
-Control API never edits `models.yaml`. Use `edit` and `rm`.
+Load requests accept `extra_args` for temporary native launch overrides.
+See the [API documentation](docs/api.md) for routing, authentication, streaming,
+uploads, job completion and error behavior.
 
-Process and trust boundaries: [ARCHITECTURE.md](ARCHITECTURE.md).
-
-## License
-
-GPL-3.0-only. Patch provenance: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+GPL-3.0-only. See [LICENSE](LICENSE).

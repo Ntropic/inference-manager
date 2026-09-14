@@ -1,0 +1,212 @@
+# Optional Qwen3.8 NVFP4 settings for one NVIDIA RTX 5090 (SM120).
+# These settings apply only to the entries in this file.
+# Patch attribution is retained in their source headers.
+models:
+  qwen3.8:27b:
+    backend: vllm
+    <<: &sm120_nvfp4
+      vision_device: cpu
+      launch_env:
+        VLLM_KV_CACHE_LAYOUT: HND
+        VLLM_USE_FLASHINFER_SAMPLER: "0"
+      monkey_patches:
+        - sm120/nvfp4_kv_sm120                 # PRs #46329/#50288 plus our FI writer route
+        - qwen/qwen_mtp_shared_weights        # PR #44644
+        - qwen/qwen_gdn_mtp_bounds            # PRs #50021/#51508
+        - nvfp4/flashinfer_plan_workspace_fence # ours; keep last
+      args: &sm120_args
+        linear-backend: flashinfer_b12x
+        kv-offloading-size: 16
+        kv-transfer-config:
+          kv_load_failure_policy: recompute
+        max-num-seqs: 4
+        # SM120 NVFP4: >2.5k prefill caused Xid 79; 2,048 passed 94k-prefix replay.
+        max-num-batched-tokens: 2048
+        gpu-memory-utilization: 0.94
+        enable-chunked-prefill: true
+        async-scheduling: true           # native vLLM; SPEEDUP_PLAN.md
+        kv-cache-dtype: nvfp4
+        attention-backend: FLASHINFER
+        compilation-config:
+          mode: 3
+          cudagraph_mode: PIECEWISE
+        enable-prefix-caching: true
+        reasoning-parser: qwen3
+        quantization: modelopt
+        language-model-only: true
+    load_target: unsloth/Qwen3.8-27B-NVFP4
+    args:
+      <<: *sm120_args
+      max-model-len: 128000
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      enable-auto-tool-choice: true
+    variants:
+      mtp3:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+      mtp4:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 4
+      dflash2:
+        monkey_patches:
+          - qwen/dflash2
+          - qwen/dflash_quantized_draft
+        dependencies:
+          dflash2:
+            source_model: josch15366/Qwen3.8-27B-DFlash2-FP8
+        args:
+          speculative-config:
+            method: dflash
+            model: ${dependency:dflash2}
+            linear_backend: auto
+            num_speculative_tokens: 8
+      # Optional experiments: runnable, but deliberately disabled by default.
+      # nvfp4-xqa-mtp4:
+      #   monkey_patches:
+      #     - nvfp4/nvfp4_xqa_decode
+      #   args:
+      #     speculative-config:
+      #       method: mtp
+      #       num_speculative_tokens: 4
+      # pp2-mtp2:
+      #   monkey_patches:
+      #     - qwen/qwen_mtp_pp2              # NVFP4-vLLM 8275b36b9, PP2 subset
+      #   launch_env:
+      #     VLLM_PP_LAYER_PARTITION: 38,26
+      #   args:
+      #     pipeline-parallel-size: 2
+      #     tensor-parallel-size: 1
+      #     async-scheduling: false
+      #     no-async-scheduling: true
+      #     speculative-config:
+      #       method: mtp
+      #       num_speculative_tokens: 2
+    request_profile: &qwen38_request_profile
+      parameters:
+        temperature: 1.0
+        top_p: 0.95
+        top_k: 20
+        min_p: 0.0
+        presence_penalty: 0.0
+        repetition_penalty: 1.0
+      subprofiles:
+        - conditions:
+            reasoning_effort: none
+          parameters: &qwen38_instruct_parameters
+            temperature: 0.7
+            top_p: 0.8
+            presence_penalty: 1.5
+        - conditions:
+            chat_template_kwargs.enable_thinking: false
+          parameters: *qwen38_instruct_parameters
+
+  qwen3.8:27b-quasar:
+    backend: vllm
+    <<: *sm120_nvfp4
+    load_target: /models/models/Qwen3.8-27B-QUASAR-NVFP4-MTP
+    args:
+      <<: *sm120_args
+      max-model-len: 262144
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      enable-auto-tool-choice: true
+    variants:
+      mtp3:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+      dflash2:
+        monkey_patches:
+          - qwen/dflash2
+          - qwen/dflash_quantized_draft
+        dependencies:
+          dflash2:
+            source_model: josch15366/Qwen3.8-27B-DFlash2-FP8
+        args:
+          speculative-config:
+            method: dflash
+            model: ${dependency:dflash2}
+            linear_backend: auto
+            num_speculative_tokens: 8
+    request_profile: *qwen38_request_profile
+
+  qwen3.8:27b-pruned:
+    backend: vllm
+    <<: *sm120_nvfp4
+    load_target: /models/pruned/Qwen3.8-27B-NVFP4-latin-all
+    args:
+      <<: *sm120_args
+      max-model-len: 262144
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      enable-auto-tool-choice: true
+    request_profile: *qwen38_request_profile
+    request_profiles:
+      fim:
+        endpoint: completions
+        fim: true
+    variants:
+      mtp3:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+      dflash2:
+        monkey_patches:
+          - qwen/dflash2
+          - qwen/dflash_quantized_draft
+        dependencies:
+          dflash2:
+            source_model: /models/pruned/Qwen3.8-27B-DFlash2-FP8-latin-all
+        args:
+          speculative-config:
+            method: dflash
+            model: ${dependency:dflash2}
+            linear_backend: auto
+            num_speculative_tokens: 8
+
+  qwen3.8:27b-quasar-pruned:
+    backend: vllm
+    <<: *sm120_nvfp4
+    load_target: /models/pruned/Qwen3.8-27B-QUASAR-NVFP4-MTP-latin-all
+    args:
+      <<: *sm120_args
+      max-model-len: 262144
+      quantization: compressed-tensors
+      tool-call-parser: qwen3_coder
+      language-model-only: false
+      enable-auto-tool-choice: true
+    request_profile: *qwen38_request_profile
+    request_profiles:
+      fim:
+        endpoint: completions
+        fim: true
+    variants:
+      mtp3:
+        args:
+          speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+      dflash2:
+        monkey_patches:
+          - qwen/dflash2                    # vLLM PRs #53977/#53978/#53979
+          - qwen/dflash_quantized_draft     # ours; quantized context-KV projection
+          - qwen/kv_offload_group_trimming  # vLLM PR #52771, lookup subset
+        dependencies:
+          dflash2:
+            source_model: /models/pruned/Qwen3.8-27B-DFlash2-FP8-latin-all
+        args:
+          speculative-config:
+            method: dflash
+            model: ${dependency:dflash2}
+            linear_backend: auto
+            num_speculative_tokens: 8

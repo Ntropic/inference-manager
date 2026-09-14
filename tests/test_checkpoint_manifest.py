@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from llm_control.checkpoint_manifest import (
+from inference_manager.checkpoint_manifest import (
     IncompleteCheckpoint,
     checkpoint_inventory,
     read_checkpoint_manifest,
@@ -29,8 +29,13 @@ def test_indexed_checkpoint_manifest_revalidates_files_and_sizes(tmp_path) -> No
         encoding="utf-8",
     )
 
-    manifest = write_checkpoint_manifest(tmp_path, model="org/model", snapshot_path=snapshot)
-    assert json.loads(manifest.read_text(encoding="utf-8"))["snapshot_path"] == "snapshots/abc"
+    manifest = write_checkpoint_manifest(
+        tmp_path, model="org/model", snapshot_path=snapshot
+    )
+    assert (
+        json.loads(manifest.read_text(encoding="utf-8"))["snapshot_path"]
+        == "snapshots/abc"
+    )
     payload, resolved = read_checkpoint_manifest(manifest)
     assert payload is not None
     assert resolved == snapshot.resolve()
@@ -44,13 +49,15 @@ def test_indexed_checkpoint_manifest_revalidates_files_and_sizes(tmp_path) -> No
 def test_manifest_rejects_snapshot_escape(tmp_path) -> None:
     manifest = tmp_path / "hf_checkpoint_manifest.json"
     manifest.write_text(
-        json.dumps({
-            "schema": 1,
-            "kind": "checkpoint",
-            "model": "bad",
-            "snapshot_path": "../outside",
-            "files": [],
-        }),
+        json.dumps(
+            {
+                "schema": 1,
+                "kind": "checkpoint",
+                "model": "bad",
+                "snapshot_path": "../outside",
+                "files": [],
+            }
+        ),
         encoding="utf-8",
     )
 

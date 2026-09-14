@@ -1,0 +1,16 @@
+[project]
+name = "inference-manager-vllm-runtime"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+  "vllm==0.28.0",
+  "packaging>=26.3", "pyyaml==6.0.3",
+  "requests==2.34.2",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
+
+[tool.inference-manager]
+package = "vllm"

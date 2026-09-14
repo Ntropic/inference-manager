@@ -1,30 +1,114 @@
 from __future__ import annotations
 
-import types
 import threading
+import types
 
 import pytest
 
-from llm_control.app import (
+from test_admission import service_harness
+
+
+from inference_manager.app import (
     ControlService,
+    _load_job_identity,
+    _record_overrides,
+    _refresh_record,
     apply_load_overrides,
     resolve_huggingface_token,
 )
+
+
+@pytest.fixture
+def standalone_service(tmp_path, monkeypatch):
+    admission = service_harness(tmp_path, monkeypatch)
+    service = ControlService.__new__(ControlService)
+    service.__dict__.update(vars(admission.service))
+    service.admission = admission
+    admission.service = service
+    service.cache_root = tmp_path
+    service.jobs_lock = threading.Lock()
+    service.jobs, service.inflight_jobs = {}, {}
+    service._record_with_overrides = lambda name, payload: {
+        **service.request_record(name), "args": payload.get("args", {})
+    }
+    monkeypatch.setattr("inference_manager.app.model_cache_summary", lambda *_: {"complete": True})
+    yield service
+    service.close()
+
+
+def test_sync_and_background_load_share_one_loop_and_resident(standalone_service):
+    service = standalone_service
+    payload = {"name": "text", "args": {"batch-size": 7}}
+    first = service.load_model(payload)
+    loop_thread = service.admission._loop_thread
+    completed = threading.Event()
+    update = service._update_job
+
+    def updated(job_id, **fields):
+        update(job_id, **fields)
+        if fields.get("status") in {"complete", "failed"}:
+            completed.set()
+
+    service._update_job = updated
+    job = service.start_load_model(payload)
+    assert completed.wait(3)
+    result = service.job_status(job["id"])
+    assert result["status"] == "complete", result
+    assert result["instance_id"] == first["instance_id"]
+    assert result["reused"] is True
+    assert service.backend.active_record()["args"] == payload["args"]
+    assert service.admission._loop_thread is loop_thread
+    service.close()
+    assert not loop_thread.is_alive()
+    assert not service.backend.residents
+
+
+def test_standalone_close_waits_for_actual_work_completion(standalone_service):
+    service = standalone_service
+    service.load_model({"name": "text"})
+    binding = service.admission.run_sync(service.admission.acquire("text"))
+    closed = threading.Event()
+
+    def close():
+        service.close()
+        closed.set()
+
+    thread = threading.Thread(target=close)
+    thread.start()
+    try:
+        assert not closed.wait(0.05)
+        service.admission.cancel_requested(binding)
+        assert not closed.wait(0.05)
+    finally:
+        service.admission.complete(binding)
+        thread.join(3)
+    assert closed.is_set()
+    assert not service.admission._loop_thread.is_alive()
+
+
+def test_standalone_sync_bridge_refuses_to_block_its_own_loop(standalone_service):
+    async def check():
+        with pytest.raises(RuntimeError, match="await admission directly"):
+            standalone_service.load_model({"name": "text"})
+
+    standalone_service.admission.run_sync(check())
 
 
 def test_control_service_defaults_runtime_state_under_config(
     tmp_path, monkeypatch
 ) -> None:
     root = tmp_path / "runtime"
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     root.mkdir()
     config_dir.mkdir()
     (config_dir / ".env").write_text(
-        "LLM_CONTROL_BACKEND_API_KEY=secret\n", encoding="utf-8"
+        "INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8"
     )
-    (config_dir / "models.yaml").write_text("models: {}\n", encoding="utf-8")
-    monkeypatch.setenv("LLM_CONTROL_ROOT", str(root))
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    (config_dir / "models.yaml").write_text(
+        "parked_model_limit: 1\nmodels: {}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("INFERENCE_MANAGER_ROOT", str(root))
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
 
     service = ControlService()
 
@@ -32,30 +116,30 @@ def test_control_service_defaults_runtime_state_under_config(
     assert service.registry.state_path == config_dir / "state" / "control-state.json"
     assert service.backend.status_path() == config_dir / "state" / "backend-status.json"
     assert service.api_model_switching is False
-    assert service.backend.runtime_env["VLLM_ENABLE_STARTUP_PLAN"] == "1"
+    assert service.backend.parked_model_limit == 1
 
 
 def test_selected_env_overrides_process_environment_by_key_presence(
     tmp_path, monkeypatch
 ) -> None:
     root = tmp_path / "runtime"
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     root.mkdir()
     config_dir.mkdir()
     (config_dir / ".env").write_text(
-        "LLM_CONTROL_BACKEND_PORT=9001\n"
-        "LLM_CONTROL_BACKEND_API_KEY=file-secret\n"
-        "LLM_CONTROL_PUBLIC_API_KEY=\n",
+        "INFERENCE_MANAGER_BACKEND_PORT=9001\n"
+        "INFERENCE_MANAGER_BACKEND_API_KEY=file-secret\n"
+        "INFERENCE_MANAGER_PUBLIC_API_KEY=\n",
         encoding="utf-8",
     )
     (config_dir / "models.yaml").write_text(
         "api_model_switching: true\nmodels: {}\n", encoding="utf-8"
     )
-    monkeypatch.setenv("LLM_CONTROL_ROOT", str(root))
-    monkeypatch.setenv("LLM_CONTROL_BACKEND_PORT", "9002")
-    monkeypatch.setenv("LLM_CONTROL_BACKEND_API_KEY", "process-secret")
-    monkeypatch.setenv("LLM_CONTROL_PUBLIC_API_KEY", "process-public")
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    monkeypatch.setenv("INFERENCE_MANAGER_ROOT", str(root))
+    monkeypatch.setenv("INFERENCE_MANAGER_BACKEND_PORT", "9002")
+    monkeypatch.setenv("INFERENCE_MANAGER_BACKEND_API_KEY", "process-secret")
+    monkeypatch.setenv("INFERENCE_MANAGER_PUBLIC_API_KEY", "process-public")
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
 
     service = ControlService()
 
@@ -65,35 +149,38 @@ def test_selected_env_overrides_process_environment_by_key_presence(
     assert service.api_model_switching is True
 
 
-def test_service_resolves_configured_tool_paths(tmp_path, monkeypatch) -> None:
-    config_dir = tmp_path / ".llm-control"
+def test_service_resolves_shared_paths_but_forwards_backend_tool_paths(
+    tmp_path, monkeypatch
+) -> None:
+    config_dir = tmp_path / ".inference-manager"
     config_dir.mkdir()
     (config_dir / ".env").write_text(
-        "LLM_CONTROL_BACKEND_API_KEY=secret\n"
-        "LLM_CONTROL_COMPUTE_SANITIZER_BIN=tools/compute-sanitizer\n"
-        "LLM_CONTROL_LOG_DIR=state/logs\n",
+        "INFERENCE_MANAGER_BACKEND_API_KEY=secret\n"
+        "INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN=tools/compute-sanitizer\n"
+        "INFERENCE_MANAGER_LOG_DIR=state/logs\n",
         encoding="utf-8",
     )
     (config_dir / "models.yaml").write_text("models: {}\n", encoding="utf-8")
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
 
     service = ControlService()
 
-    assert service.backend.runtime_env["LLM_CONTROL_COMPUTE_SANITIZER_BIN"] == str(
-        (config_dir / "tools" / "compute-sanitizer").resolve()
+    assert (
+        service.backend.runtime_env["INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN"]
+        == "tools/compute-sanitizer"
     )
-    assert service.backend.runtime_env["LLM_CONTROL_LOG_DIR"] == str(
+    assert service.backend.runtime_env["INFERENCE_MANAGER_LOG_DIR"] == str(
         (config_dir / "state" / "logs").resolve()
     )
 
 
 def test_service_refuses_missing_backend_key(tmp_path, monkeypatch) -> None:
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     config_dir.mkdir()
-    (config_dir / ".env").write_text("LLM_CONTROL_BACKEND_API_KEY=\n", encoding="utf-8")
+    (config_dir / ".env").write_text("INFERENCE_MANAGER_BACKEND_API_KEY=\n", encoding="utf-8")
     (config_dir / "models.yaml").write_text("models: {}\n", encoding="utf-8")
-    monkeypatch.setenv("LLM_CONTROL_BACKEND_API_KEY", "process-secret")
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    monkeypatch.setenv("INFERENCE_MANAGER_BACKEND_API_KEY", "process-secret")
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
 
     with pytest.raises(RuntimeError, match="BACKEND_API_KEY is required"):
         ControlService()
@@ -103,18 +190,18 @@ def test_selected_model_is_not_reported_loaded_when_backend_is_down(
     tmp_path, monkeypatch
 ) -> None:
     root = tmp_path / "runtime"
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     root.mkdir()
     config_dir.mkdir()
     (config_dir / ".env").write_text(
-        "LLM_CONTROL_BACKEND_API_KEY=secret\n", encoding="utf-8"
+        "INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8"
     )
     (config_dir / "models.yaml").write_text(
         "models:\n  example:\n    backend: vllm\n    load_target: org/example\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("LLM_CONTROL_ROOT", str(root))
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    monkeypatch.setenv("INFERENCE_MANAGER_ROOT", str(root))
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
     service = ControlService()
     service.registry.set_active("example")
     monkeypatch.setattr(service.backend, "launch_status", lambda: {"state": "stopping"})
@@ -141,60 +228,53 @@ def test_request_models_formats_registry_catalog() -> None:
                 "id": "example",
                 "object": "model",
                 "created": 0,
-                "owned_by": "llm-control",
+                "owned_by": "inference-manager",
             },
             {
                 "id": "example:fim",
                 "object": "model",
                 "created": 0,
-                "owned_by": "llm-control",
+                "owned_by": "inference-manager",
             },
         ],
     }
 
 
-def test_ensure_request_model_keeps_healthy_active_model() -> None:
+def test_switching_disabled_hides_selected_but_unloaded_model() -> None:
     service = ControlService.__new__(ControlService)
-    record = {"name": "example"}
-    service.mutation_lock = threading.Lock()
-    service.registry = types.SimpleNamespace(current=lambda: ("example", record))
-    service._loaded_model = lambda name, value: name if value is record else None
-    service._load_model = lambda *_args: pytest.fail("active model was reloaded")
+    service.api_model_switching = False
+    service.registry = types.SimpleNamespace(
+        current=lambda: (
+            "example",
+            {"name": "example", "request_profiles": {"fim": {}}},
+        )
+    )
+    service._loaded_model = lambda *_args: None
 
-    service.ensure_request_model("example")
-
-
-def test_ensure_request_model_loads_inactive_model() -> None:
-    service = ControlService.__new__(ControlService)
-    service.mutation_lock = threading.Lock()
-    service.registry = types.SimpleNamespace(current=lambda: ("old", {}))
-    service._loaded_model = lambda *_args: "old"
-    loads = []
-    service._load_model = lambda name, payload: loads.append((name, payload))
-
-    service.ensure_request_model("new")
-
-    assert loads == [("new", {"name": "new"})]
+    assert service.request_models() == {"object": "list", "data": []}
 
 
 def test_service_start_selects_configured_default_model(tmp_path, monkeypatch) -> None:
     root = tmp_path / "runtime"
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     root.mkdir()
     config_dir.mkdir()
     (config_dir / ".env").write_text(
-        "LLM_CONTROL_BACKEND_API_KEY=secret\n", encoding="utf-8"
+        "INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8"
     )
     (config_dir / "models.yaml").write_text(
         "default_model: example\n"
         "models:\n"
         "  example:\n"
         "    backend: vllm\n"
-        "    load_target: org/example\n",
+        "    load_target: org/example\n"
+        "  selected:\n"
+        "    backend: vllm\n"
+        "    load_target: org/selected\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("LLM_CONTROL_ROOT", str(root))
-    monkeypatch.setattr("llm_control.app.find_config_dir", lambda: config_dir)
+    monkeypatch.setenv("INFERENCE_MANAGER_ROOT", str(root))
+    monkeypatch.setattr("inference_manager.app.find_config_dir", lambda: config_dir)
     service = ControlService()
     loads = []
     monkeypatch.setattr(
@@ -206,7 +286,13 @@ def test_service_start_selects_configured_default_model(tmp_path, monkeypatch) -
     service.start()
 
     assert loads == [{"name": "example"}]
-    assert service.registry.current()[0] == "example"
+    assert service.registry.current()[0] is None
+
+    service.registry.set_active("selected")
+    loads.clear()
+    service.start()
+
+    assert loads == [{"name": "selected"}]
 
 
 def test_load_override_forwards_args_to_selected_backend() -> None:
@@ -220,10 +306,65 @@ def test_load_override_forwards_args_to_selected_backend() -> None:
     assert vllm["args"] == {"trust-remote-code": True, "max-num-seqs": "1"}
 
 
+def test_nested_load_override_updates_final_resolved_backend_args() -> None:
+    record = {
+        "backend": "vllm",
+        "args": {
+            "speculative-config": {
+                "method": "dflash",
+                "model": "/models/draft",
+                "linear_backend": "auto",
+                "num_speculative_tokens": 8,
+            }
+        },
+    }
+
+    result = apply_load_overrides(
+        record,
+        {"extra_args": {"speculative-config.num_speculative_tokens": "12"}},
+    )
+
+    assert result["args"]["speculative-config"] == {
+        "method": "dflash",
+        "model": "/models/draft",
+        "linear_backend": "auto",
+        "num_speculative_tokens": 12,
+    }
+
+
+def test_active_temporary_record_is_used_for_readiness_and_requests() -> None:
+    configured = {
+        "name": "model",
+        "selector": "model@draft",
+        "args": {"speculative-config": {"num_speculative_tokens": 8}},
+    }
+    effective = {
+        **configured,
+        "args": {"speculative-config": {"num_speculative_tokens": 12}},
+    }
+    service = ControlService.__new__(ControlService)
+    service.registry = types.SimpleNamespace(
+        current=lambda: ("model@draft", configured),
+        get_model=lambda _name: configured,
+        resolve_configuration=lambda record: {
+            "name": record["selector"], "args": record["args"], "environment": {},
+        },
+    )
+    service.backend = types.SimpleNamespace(
+        active_record=lambda: effective,
+        is_ready=lambda configuration: configuration == {
+            "name": "model@draft", "args": effective["args"], "environment": {},
+        },
+    )
+
+    assert service._loaded_model("model@draft", configured) == "model@draft"
+    assert service.request_record("model@draft") == effective
+
+
 def test_cuda_debugging_is_a_temporary_load_override() -> None:
     record = {"backend": "vllm", "args": {}, "launch_env": {}}
 
-    apply_load_overrides(record, {"debug_cuda": True})
+    record = apply_load_overrides(record, {"debug_cuda": True})
 
     assert record["launch_env"]["VLLM_LOGGING_LEVEL"] == "DEBUG"
     assert "VLLM_TRACE_FUNCTION" not in record["launch_env"]
@@ -234,7 +375,7 @@ def test_cuda_debugging_is_a_temporary_load_override() -> None:
 def test_cuda_sanitizer_is_temporary_and_nonblocking() -> None:
     record = {"backend": "vllm", "args": {}, "launch_env": {}}
 
-    apply_load_overrides(
+    record = apply_load_overrides(
         record,
         {
             "sanitize_cuda": True,
@@ -242,8 +383,8 @@ def test_cuda_sanitizer_is_temporary_and_nonblocking() -> None:
         },
     )
 
-    assert record["launch_env"]["LLM_CONTROL_COMPUTE_SANITIZER"] == "1"
-    assert record["launch_env"]["LLM_CONTROL_COMPUTE_SANITIZER_KERNELS"] == (
+    assert record["launch_env"]["INFERENCE_MANAGER_COMPUTE_SANITIZER"] == "1"
+    assert record["launch_env"]["INFERENCE_MANAGER_COMPUTE_SANITIZER_KERNELS"] == (
         '["triton_red_fused", "cutlass"]'
     )
     assert "CUDA_LAUNCH_BLOCKING" not in record["launch_env"]
@@ -264,67 +405,159 @@ def test_cuda_sanitizer_rejects_invalid_filters(payload: dict[str, object]) -> N
         apply_load_overrides({"backend": "vllm", "args": {}}, payload)
 
 
-def test_load_timeout_unloads_backend(tmp_path, monkeypatch) -> None:
+def test_pull_on_load_preserves_temporary_overrides(tmp_path) -> None:
     service = ControlService.__new__(ControlService)
     service.cache_root = tmp_path
-    service.mutation_lock = threading.Lock()
+    service.pull_on_load = True
     service.jobs_lock = threading.Lock()
-    service.jobs = {"job": {"pre_load": None}}
-    unloads = []
-    service.backend = types.SimpleNamespace(
-        is_ready=lambda _record: False,
-        launch_status=lambda: {},
-        launch=lambda _record: "launch-id",
-        unload=lambda: unloads.append(True),
+    service.download_locks = {}
+    downloaded = []
+    persisted = {
+        "selector": "example@draft",
+        "name": "example",
+        "backend": "vllm",
+        "load_target": "org/example",
+        "args": {
+            "gpu-memory-utilization": 0.9,
+            "speculative-config": {"model": "org/draft"},
+        },
+        "launch_env": {},
+    }
+    refreshed = {
+        **persisted,
+        "load_target": "/cache/example",
+        "args": {
+            **persisted["args"],
+            "speculative-config": {"model": "/cache/draft"},
+        },
+    }
+    service.registry = types.SimpleNamespace(
+        get_model=lambda _selector: refreshed if downloaded else persisted
     )
-    monkeypatch.setattr(
-        "llm_control.app.cache_summary", lambda *_args: {"complete": True}
+    service.downloader = types.SimpleNamespace(
+        download=lambda item: downloaded.append(item)
     )
-    times = iter((0, 0, 0, 3601, 3601))
-    monkeypatch.setattr("llm_control.app.time.time", lambda: next(times))
+    service._missing_cache_entries = lambda _record: [("model", persisted)]
+    record = {
+        **persisted,
+        "args": {**persisted["args"], "gpu-memory-utilization": 0.95},
+        "launch_env": {"CUDA_LAUNCH_BLOCKING": "1"},
+        "vision_device": "cpu",
+    }
 
-    service._run_load_job(
-        "job", "example", {"name": "example", "load_target": "org/example"}
+    service._ensure_cached(record)
+
+    assert record["load_target"] == "/cache/example"
+    assert record["args"]["speculative-config"]["model"] == "/cache/draft"
+    assert record["args"]["gpu-memory-utilization"] == 0.95
+    assert record["launch_env"] == {"CUDA_LAUNCH_BLOCKING": "1"}
+    assert record["vision_device"] == "cpu"
+
+
+def test_load_job_identity_includes_plugin_owned_overrides() -> None:
+    record = {
+        "name": "example",
+        "selector": "example",
+        "backend": "vllm",
+        "source_model": "org/example",
+        "load_target": "org/example",
+        "args": {},
+        "vision_device": None,
+    }
+
+    assert _load_job_identity(record) != _load_job_identity(
+        {**record, "vision_device": "cpu"}
     )
 
-    assert unloads == [True]
-    assert service.jobs["job"]["status"] == "failed"
+
+def test_refresh_replaces_native_dict_flag_instead_of_deep_merging() -> None:
+    persisted = {
+        "args": {"speculative-config": {"method": "mtp", "num_speculative_tokens": 3}},
+        "launch_env": {},
+    }
+    effective = {
+        **persisted,
+        "args": {"speculative-config": {"method": "dflash", "model": "/draft"}},
+    }
+    refreshed = {
+        **persisted,
+        "args": {"speculative-config": {"method": "mtp", "num_speculative_tokens": 4}},
+    }
+    record = {}
+
+    _refresh_record(record, refreshed, _record_overrides(persisted, effective))
+
+    assert record["args"]["speculative-config"] == {
+        "method": "dflash",
+        "model": "/draft",
+    }
 
 
-def test_load_job_reuses_identical_ready_backend(tmp_path, monkeypatch) -> None:
+def test_shared_artifact_download_is_serialized_across_selectors(
+    tmp_path, monkeypatch
+) -> None:
     service = ControlService.__new__(ControlService)
     service.cache_root = tmp_path
-    service.mutation_lock = threading.Lock()
+    service.pull_on_load = True
     service.jobs_lock = threading.Lock()
-    service.jobs = {"job": {"pre_load": None}}
-    active = []
-    service.registry = types.SimpleNamespace(set_active=active.append)
-    service.backend = types.SimpleNamespace(
-        is_ready=lambda _record: True,
-        model_names=lambda: ["example"],
-        launch_status=lambda: {"state": "running"},
-        launch=lambda _record: pytest.fail("ready backend was restarted"),
+    service.download_locks = {}
+    complete = threading.Event()
+    calls = []
+    service.downloader = types.SimpleNamespace(
+        download=lambda _record: (calls.append(True), complete.set())
+    )
+    service.registry = types.SimpleNamespace(
+        get_model=lambda selector: {
+            "name": selector,
+            "selector": selector,
+            "backend": "vllm",
+            "source_model": "org/shared",
+            "load_target": "/cache/shared" if complete.is_set() else "org/shared",
+            "args": {},
+            "launch_env": {},
+        }
     )
     monkeypatch.setattr(
-        "llm_control.app.cache_summary", lambda *_args: {"complete": True}
+        "inference_manager.app.cache_summary",
+        lambda *_args: {"complete": complete.is_set()},
     )
+    barrier = threading.Barrier(2)
+    records = [
+        {
+            "name": selector,
+            "selector": selector,
+            "backend": "vllm",
+            "source_model": "org/shared",
+            "load_target": "org/shared",
+            "args": {},
+            "launch_env": {},
+        }
+        for selector in ("one", "two")
+    ]
 
-    service._run_load_job(
-        "job",
-        "example",
-        {"name": "example", "backend": "vllm", "load_target": "org/example"},
-    )
+    workers = [
+        threading.Thread(
+            target=lambda record=record: (
+                barrier.wait(),
+                service._ensure_cached(record),
+            )
+        )
+        for record in records
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
 
-    assert active == ["example"]
-    assert service.jobs["job"]["status"] == "complete"
-    assert service.jobs["job"]["reused"] is True
+    assert calls == [True]
+    assert {record["load_target"] for record in records} == {"/cache/shared"}
 
 
 def test_load_snapshot_uses_shared_gpu_probe(monkeypatch) -> None:
     service = ControlService.__new__(ControlService)
-    service.mutation_lock = threading.Lock()
     service.jobs_lock = threading.Lock()
     service.jobs = {}
+    service.inflight_jobs = {}
     service.registry = types.SimpleNamespace(current=lambda: (None, None))
     service.backend = types.SimpleNamespace(status=lambda: {}, launch_status=lambda: {})
     service._record_with_overrides = lambda name, _payload: {
@@ -333,15 +566,81 @@ def test_load_snapshot_uses_shared_gpu_probe(monkeypatch) -> None:
         "load_target": name,
         "args": {},
     }
-    monkeypatch.setattr("llm_control.app.gpu_memory_snapshot", lambda: {"used_gib": 2})
+    monkeypatch.setattr("inference_manager.app.gpu_memory_snapshot", lambda: {"used_gib": 2})
     monkeypatch.setattr(
-        "llm_control.app.threading.Thread",
+        "inference_manager.app.threading.Thread",
         lambda **_kwargs: types.SimpleNamespace(start=lambda: None),
     )
 
     job = service.start_load_model({"name": "example"})
 
     assert service.jobs[job["id"]]["pre_load"]["gpu_memory"] == {"used_gib": 2}
+
+
+def test_simultaneous_pulls_join_one_job(tmp_path, monkeypatch) -> None:
+    service = ControlService.__new__(ControlService)
+    record = {
+        "name": "example",
+        "selector": "example",
+        "backend": "vllm",
+        "load_target": "org/example",
+    }
+    service.registry = types.SimpleNamespace(get_model=lambda _name: record)
+    service.cache_root = tmp_path
+    service.huggingface_token_source = "none"
+    service.jobs_lock = threading.Lock()
+    service.jobs = {}
+    service.inflight_jobs = {}
+    service._missing_cache_entries = lambda _record: [("model", record)]
+    barrier = threading.Barrier(2)
+    service._download_total_bytes = lambda _record: barrier.wait() or 0
+    started = threading.Event()
+    service._run_pull_job = lambda *_args: started.set()
+    monkeypatch.setattr(
+        "inference_manager.app.cache_summary",
+        lambda *_args: {"complete": False},
+    )
+    results = []
+
+    callers = [
+        threading.Thread(
+            target=lambda: results.append(service.start_pull_model({"name": "example"}))
+        )
+        for _ in range(2)
+    ]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+
+    assert len({job["id"] for job in results}) == 1
+    assert started.wait(1)
+
+
+def test_download_size_counts_shared_artifact_once(monkeypatch) -> None:
+    service = ControlService.__new__(ControlService)
+    service.downloader = types.SimpleNamespace(token="")
+    calls = []
+
+    class Api:
+        def __init__(self, **_kwargs):
+            pass
+
+        def model_info(self, repo_id, **_kwargs):
+            calls.append(repo_id)
+            return types.SimpleNamespace(siblings=[types.SimpleNamespace(size=7)])
+
+    monkeypatch.setattr("inference_manager.app.HfApi", Api)
+    record = {
+        "load_target": "org/shared",
+        "dependencies": {
+            "same": {"load_target": "org/shared"},
+            "other": {"load_target": "org/other"},
+        },
+    }
+
+    assert service._download_total_bytes(record) == 14
+    assert calls == ["org/shared", "org/other"]
 
 
 def test_pull_job_does_not_rewrite_models_yaml(tmp_path, monkeypatch) -> None:
@@ -358,7 +657,7 @@ def test_pull_job_does_not_rewrite_models_yaml(tmp_path, monkeypatch) -> None:
     service.jobs = {"job": {}}
     monkeypatch.setattr(service, "_download_total_bytes", lambda _record: 0)
     monkeypatch.setattr(
-        "llm_control.app.cache_summary",
+        "inference_manager.app.cache_summary",
         lambda *_args: {
             "exists": True,
             "complete": True,
@@ -413,3 +712,21 @@ def test_resolve_huggingface_token_falls_back_to_hf_token() -> None:
 
 def test_absent_huggingface_token_uses_credential_store() -> None:
     assert resolve_huggingface_token({}) is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"names": "model"},
+        {"names": [None]},
+        {"reserve_gib": -1},
+        {"reserve_gib": float("nan")},
+        {"reserve_gib": float("inf")},
+        {"reserve_gib": True},
+    ],
+)
+def test_memory_report_rejects_invalid_budgets(payload):
+    service = ControlService.__new__(ControlService)
+    with pytest.raises(ValueError):
+        service.memory_report(payload)

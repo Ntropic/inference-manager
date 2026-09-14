@@ -1,0 +1,32 @@
+[project]
+name = "inference-manager-vllm-sm120-runtime"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = [
+  "vllm==0.28.0",
+  "torch==2.13.0+cu130",
+  "flashinfer-python==0.6.16.post3",
+  "flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.16.post3/flashinfer_cubin-0.6.16.post3-py3-none-any.whl#sha256=c79fba990aee2a7c7ef64208bb65900e45fe23c3a223f3dfc21eef225f43cba2",
+  "nvidia-cuda-cccl==13.0.85",
+  "nvidia-cuda-crt==13.0.88",
+  "nvidia-cuda-nvcc==13.0.88",
+  "nvidia-cuda-runtime==13.0.96",
+  "nvidia-nvvm==13.0.88",
+  "packaging>=26.3", "pyyaml==6.0.3",
+  "requests==2.34.2",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[tool.inference-manager]
+package = "vllm"

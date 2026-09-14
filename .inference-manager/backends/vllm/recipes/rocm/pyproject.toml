@@ -1,0 +1,17 @@
+[project]
+name = "inference-manager-vllm-rocm-runtime"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = ["vllm==0.18.0+rocm700", "packaging>=26.3", "pyyaml==6.0.3", "requests==2.34.2"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# Official release index also supplies its matching ROCm Torch/Triton builds.
+[[tool.uv.index]]
+name = "vllm-rocm"
+url = "https://wheels.vllm.ai/rocm/0.18.0/rocm700"
+
+[tool.inference-manager]
+package = "vllm"

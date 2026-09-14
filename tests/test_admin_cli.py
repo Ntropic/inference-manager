@@ -10,17 +10,104 @@ from types import SimpleNamespace
 
 import pytest
 
-from llm_control.cli import benchmark as benchmark_cli
+from inference_manager.cli import benchmark as benchmark_cli
 
 
 ROOT = Path(__file__).resolve().parent.parent
-CONTROL = runpy.run_path(str(ROOT / "llm_control" / "cli" / "main.py"))
+CONTROL = runpy.run_path(str(ROOT / "inference_manager" / "cli" / "main.py"))
 CONTROL.update(vars(benchmark_cli))
 
 
 class TTY(io.StringIO):
     def isatty(self) -> bool:
         return True
+
+
+def test_generic_runtime_verification_does_not_import_gpu_packages(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from inference_manager import dependencies
+
+    run = subprocess.run
+    blocked_imports = """
+import sys
+class BlockGpuImports:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'torch', 'vllm', 'flashinfer'}:
+            raise ImportError('GPU packages unavailable')
+sys.meta_path.insert(0, BlockGpuImports())
+"""
+
+    def isolated_run(command, **kwargs):
+        return run(
+            [sys.executable, "-I", "-c", blocked_imports + command[2], *command[3:]],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(dependencies.subprocess, "run", isolated_run)
+    dependencies.verify_venv(tmp_path, {})
+    with pytest.raises(RuntimeError, match="GPU packages unavailable"):
+        dependencies.verify_venv(tmp_path, {}, imports=("torch",))
+
+
+def test_manager_runtime_pins_are_independent_of_backends(monkeypatch) -> None:
+    from inference_manager import backends, dependencies
+    from inference_manager.cli import context
+
+    monkeypatch.setattr(dependencies, "pinned_versions", lambda _group: {"core": "1"})
+    monkeypatch.setattr(
+        backends, "load_backends",
+        lambda: {
+            "first": SimpleNamespace(runtime_dependencies=lambda _root: {"first-package": "2"}),
+            "second": SimpleNamespace(runtime_dependencies=lambda _root: {"second-package": "3"}),
+        },
+    )
+    assert context.expected_runtime_versions() == {"core": "1"}
+    monkeypatch.setattr(
+        backends, "load_backends",
+        lambda: {"conflicting": SimpleNamespace(runtime_dependencies=lambda _root: {"core": "2"})},
+    )
+    assert context.expected_runtime_versions() == {"core": "1"}
+
+
+def test_manager_runtime_versions_exclude_backend_packages(
+    tmp_path, monkeypatch
+) -> None:
+    import os
+    import sys
+
+    from inference_manager import backends, dependencies
+    from inference_manager.cli import context
+
+    python = tmp_path / "runtime/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    distribution = tmp_path / "extra_package-1.dist-info"
+    distribution.mkdir()
+    (distribution / "METADATA").write_text("Name: extra-package\nVersion: 1\n")
+    monkeypatch.setattr(context, "RUNTIME_VENV", python.parent.parent)
+    monkeypatch.setattr(dependencies, "pinned_versions", lambda _group: {})
+    monkeypatch.setattr(
+        backends,
+        "load_backends",
+        lambda: {
+            "example": SimpleNamespace(
+                runtime_dependencies=lambda _root: {"extra-package": "1"}
+            )
+        },
+    )
+    run = subprocess.run
+    monkeypatch.setattr(
+        dependencies.subprocess,
+        "run",
+        lambda command, **kwargs: run(
+            [sys.executable, *command[1:]],
+            **{**kwargs, "env": {**os.environ, "PYTHONPATH": str(tmp_path)}},
+        ),
+    )
+    assert context.runtime_versions() == context.expected_runtime_versions() == {}
 
 
 def model_config(path: Path) -> bytes:
@@ -31,7 +118,7 @@ def model_config(path: Path) -> bytes:
 
 
 def test_edit_validates_and_backs_up(tmp_path, monkeypatch) -> None:
-    config = tmp_path / ".llm-control"
+    config = tmp_path / ".inference-manager"
     original = model_config(config)
     globals_ = CONTROL["cmd_edit"].__globals__
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
@@ -46,9 +133,42 @@ def test_edit_validates_and_backs_up(tmp_path, monkeypatch) -> None:
     assert (config / "models.yaml").read_text(encoding="utf-8") == "models: {}\n"
 
 
+def test_edit_named_entry_opens_its_fragment_and_preserves_other_files(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "config.yaml"
+    root.write_text("# manager settings\nautoload: false\n", encoding="utf-8")
+    directory = tmp_path / "backends/vllm"
+    directory.mkdir(parents=True)
+    fragment = directory / "one.yaml"
+    fragment.write_text(
+        "models: {one: {load_target: org/one, variants: {fast: {}}}}\n",
+        encoding="utf-8",
+    )
+    other = directory / "two.yaml"
+    other.write_text("# independent\nmodels: {}\n", encoding="utf-8")
+    originals = {path: path.read_bytes() for path in (root, fragment, other)}
+
+    def edit(path: Path) -> None:
+        assert path == fragment
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("org/one", "org/new"),
+            encoding="utf-8",
+        )
+
+    globals_ = CONTROL["cmd_edit"].__globals__
+    monkeypatch.setitem(globals_, "CONFIG_DIR", tmp_path)
+    monkeypatch.setitem(globals_, "run_editor", edit)
+    assert CONTROL["cmd_edit"](argparse.Namespace(name="one@fast")) == 0
+    assert fragment.with_suffix(".yaml.bak").read_bytes() == originals[fragment]
+    assert b"org/new" in fragment.read_bytes()
+    assert root.read_bytes() == originals[root]
+    assert other.read_bytes() == originals[other]
+
+
 @pytest.mark.parametrize("choice", ["r", "v"])
 def test_edit_redo_and_revert_then_reopen(choice, tmp_path, monkeypatch) -> None:
-    config = tmp_path / ".llm-control"
+    config = tmp_path / ".inference-manager"
     original = model_config(config)
     calls = 0
 
@@ -72,7 +192,7 @@ def test_edit_redo_and_revert_then_reopen(choice, tmp_path, monkeypatch) -> None
 
 
 def test_edit_abort_restores_original(tmp_path, monkeypatch) -> None:
-    config = tmp_path / ".llm-control"
+    config = tmp_path / ".inference-manager"
     original = model_config(config)
     globals_ = CONTROL["cmd_edit"].__globals__
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
@@ -99,8 +219,8 @@ def test_edit_abort_restores_original(tmp_path, monkeypatch) -> None:
 def test_rm_prompts_for_cache_and_yaml_independently(
     answers, expected, tmp_path, monkeypatch
 ) -> None:
-    import llm_control.downloader
-    import llm_control.registry
+    import inference_manager.downloader
+    import inference_manager.registry
 
     actions = []
 
@@ -124,8 +244,8 @@ def test_rm_prompts_for_cache_and_yaml_independently(
 
     values = iter(answers)
     globals_ = CONTROL["cmd_rm"].__globals__
-    monkeypatch.setattr(llm_control.registry, "Registry", Registry)
-    monkeypatch.setattr(llm_control.downloader, "Downloader", Downloader)
+    monkeypatch.setattr(inference_manager.registry, "Registry", Registry)
+    monkeypatch.setattr(inference_manager.downloader, "Downloader", Downloader)
     monkeypatch.setitem(globals_, "CONFIG_DIR", tmp_path)
     monkeypatch.setitem(globals_, "ENV", {})
     monkeypatch.setitem(
@@ -160,12 +280,12 @@ def test_rm_refuses_active_model_before_prompt(monkeypatch) -> None:
 def test_cleanup_only_removes_stale_yaml_interactively(
     interactive, tmp_path, monkeypatch
 ) -> None:
-    import llm_control.registry
+    import inference_manager.registry
 
-    config = tmp_path / ".llm-control"
+    config = tmp_path / ".inference-manager"
     model_config(config)
     env_file = config / ".env"
-    env_file.write_text("LLM_CONTROL_BACKEND_API_KEY=secret\n", encoding="utf-8")
+    env_file.write_text("INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8")
     env_file.chmod(0o600)
     cache = tmp_path / "cache"
     state = tmp_path / "state"
@@ -191,16 +311,16 @@ def test_cleanup_only_removes_stale_yaml_interactively(
             removed.append(name)
 
     globals_ = CONTROL["cmd_cleanup"].__globals__
-    monkeypatch.setattr(llm_control.registry, "Registry", Registry)
+    monkeypatch.setattr(inference_manager.registry, "Registry", Registry)
     monkeypatch.setitem(globals_, "CONFIG_DIR", config)
     monkeypatch.setitem(
         globals_,
         "ENV",
         {
-            "LLM_CONTROL_BACKEND_API_KEY": "secret",
-            "LLM_CONTROL_HOST": "127.0.0.1",
-            "LLM_CONTROL_HF_CACHE_DIR": str(cache),
-            "LLM_CONTROL_STATE_FILE": str(state / "control-state.json"),
+            "INFERENCE_MANAGER_BACKEND_API_KEY": "secret",
+            "INFERENCE_MANAGER_HOST": "127.0.0.1",
+            "INFERENCE_MANAGER_HF_CACHE_DIR": str(cache),
+            "INFERENCE_MANAGER_STATE_FILE": str(state / "control-state.json"),
         },
     )
     monkeypatch.setitem(globals_, "validate_models_file", lambda _path: None)
@@ -209,6 +329,7 @@ def test_cleanup_only_removes_stale_yaml_interactively(
     monkeypatch.setitem(
         globals_, "expected_runtime_versions", lambda: {"requests": "1"}
     )
+    monkeypatch.setitem(globals_, "load_backends", lambda: {})
     monkeypatch.setitem(globals_, "prompt_yes_no", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         CONTROL["subprocess"],
@@ -267,7 +388,7 @@ def test_bashrc_setup_is_idempotent(tmp_path) -> None:
 
     text = bashrc.read_text(encoding="utf-8")
     assert text.count(CONTROL["BASHRC_START"]) == 1
-    assert text.count("source <(llm-control completion bash)") == 1
+    assert text.count("source <(inference-manager completion bash)") == 1
     assert "export KEEP=yes" in text
     assert str(ROOT) not in text
 
@@ -279,30 +400,22 @@ def test_bashrc_completion_does_not_add_missing_path(tmp_path) -> None:
 
     text = bashrc.read_text(encoding="utf-8")
     assert ".local/bin" not in text
-    assert "llm-control completion bash" in text
+    assert "inference-manager completion bash" in text
 
 
 def test_install_selector_shows_status_and_validates_backends(
     tmp_path, monkeypatch
 ) -> None:
     checkout = tmp_path / "checkout"
-    runtime = checkout / ".venv"
-    (runtime / ".vllm-install").parent.mkdir(parents=True)
-    (runtime / ".vllm-install").touch()
-    llama = checkout / "run" / "backends" / "llama.cpp"
-    (llama / "bin").mkdir(parents=True)
-    (llama / "bin" / "llama-server").touch()
-    (llama / ".install").write_text(
-        "ref=b10451\ncommit=10bf611e533d81f739128304991c5e133c6aebd8\n",
-        encoding="utf-8",
-    )
+    config = tmp_path / ".inference-manager"
+    config.mkdir()
     home = tmp_path / "home"
     home.mkdir()
     (home / ".bashrc").write_text(
         'export PATH="$HOME/.local/bin:$PATH"\n',
         encoding="utf-8",
     )
-    unit = home / ".config" / "systemd" / "user" / "llm-control.service"
+    unit = home / ".config" / "systemd" / "user" / "inference-manager.service"
     unit.parent.mkdir(parents=True)
     unit.touch()
 
@@ -326,16 +439,6 @@ def test_install_selector_shows_status_and_validates_backends(
     globals_ = CONTROL["select_install_actions"].__globals__
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setitem(globals_, "ROOT", checkout)
-    monkeypatch.setitem(globals_, "RUNTIME_VENV", runtime)
-    monkeypatch.setitem(
-        globals_,
-        "runtime_versions",
-        lambda: {
-            "vllm": "0.27.1",
-            "torch": "2.13.0+cu130",
-            "flashinfer-python": "0.6.16.post3",
-        },
-    )
     monkeypatch.setitem(
         CONTROL["sys"].modules,
         "questionary",
@@ -346,7 +449,18 @@ def test_install_selector_shows_status_and_validates_backends(
         ),
     )
 
-    assert CONTROL["select_install_actions"]() == set(answer)
+    backends = {
+        "vllm": SimpleNamespace(
+            DISPLAY_NAME="vLLM",
+            install_status=lambda *_: "installed: vLLM 0.27.1, Torch 2.13.0+cu130",
+        ),
+        "llama.cpp": SimpleNamespace(
+            DISPLAY_NAME="llama.cpp",
+            install_status=lambda *_: "installed: b10451 (10bf611)",
+        ),
+    }
+
+    assert CONTROL["select_install_actions"](backends, config, {}) == set(answer)
     assert (indicators.INDICATOR_UNSELECTED, indicators.INDICATOR_SELECTED) == (
         "[ ]",
         "[x]",
@@ -356,7 +470,6 @@ def test_install_selector_shows_status_and_validates_backends(
     assert "path" not in choices
     assert "vLLM 0.27.1" in choices["vllm"].title
     assert "Torch 2.13.0+cu130" in choices["vllm"].title
-    assert "FlashInfer 0.6.16.post3" in choices["vllm"].title
     assert "b10451 (10bf611)" in choices["llama.cpp"].title
     assert "installed" in choices["service"].title
     assert captured["validate"]([]) == "Select at least one backend."
@@ -367,16 +480,16 @@ def test_install_selector_shows_status_and_validates_backends(
 def test_bash_completion_preserves_colon_model_prefix(tmp_path) -> None:
     trace = tmp_path / "args"
     script = f'''
-llm-control() {{
+inference-manager() {{
     printf '%s\\n' "$@" > "$TRACE"
     printf '%s\\n' qwen3.8:27b qwen3.8:72b
 }}
-source "{ROOT / "completions" / "llm-control.bash"}"
-COMP_LINE='llm-control load qwen3.8:'
+source "{ROOT / "completions" / "inference-manager.bash"}"
+COMP_LINE='inference-manager load qwen3.8:'
 COMP_POINT=${{#COMP_LINE}}
-COMP_WORDS=(llm-control load qwen3.8 :)
+COMP_WORDS=(inference-manager load qwen3.8 :)
 COMP_CWORD=3
-_llm_control
+_inference_manager
 printf '<%s>\\n' "${{COMPREPLY[@]}}"
 '''
     completed = subprocess.run(
@@ -395,42 +508,36 @@ printf '<%s>\\n' "${{COMPREPLY[@]}}"
     ]
 
 
-def test_public_request_uses_configured_bearer(monkeypatch) -> None:
+@pytest.mark.parametrize(("status", "token"), [(200, "public-secret"), (200, ""), (401, "public-secret")])
+def test_public_request_uses_configured_bearer(monkeypatch, status, token) -> None:
+    from inference_manager.cli import context
+
     seen = {}
-
-    class Response:
-        text = ""
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {}
-
     globals_ = CONTROL["request"].__globals__
-    monkeypatch.setitem(
-        CONTROL["public_headers"].__globals__,
-        "ENV",
-        {"LLM_CONTROL_PUBLIC_API_KEY": "public-secret"},
-    )
-    monkeypatch.setitem(globals_, "read_control_url", lambda: "http://proxy")
-    monkeypatch.setattr(
-        CONTROL["requests"],
-        "request",
-        lambda *args, **kwargs: seen.update(kwargs) or Response(),
-    )
-
-    assert CONTROL["request"]("GET", "/control/models") == {}
-    assert seen["headers"] == {"Authorization": "Bearer public-secret"}
+    monkeypatch.setitem(globals_, "ENV", {"INFERENCE_MANAGER_HOST": "proxy", "INFERENCE_MANAGER_PORT": "9000",
+                                         "INFERENCE_MANAGER_PUBLIC_API_KEY": token})
+    monkeypatch.setattr(context, "ENV", {"INFERENCE_MANAGER_PUBLIC_API_KEY": "inherited-secret"})
+    response = CONTROL["requests"].Response()
+    response.status_code = status
+    response._content = b'{"error": "denied"}' if status == 401 else b'{}'
+    monkeypatch.setattr(CONTROL["requests"], "request",
+                        lambda method, url, **kwargs: seen.update(method=method, url=url, **kwargs) or response)
+    if status == 401:
+        with pytest.raises(SystemExit, match='request failed: {"error": "denied"}'):
+            CONTROL["request"]("GET", "/control/models")
+    else:
+        assert CONTROL["request"]("GET", "/control/models") == {}
+    assert seen == {"method": "GET", "url": "http://proxy:9000/control/models", "json": None,
+                    "headers": {"Authorization": f"Bearer {token}"} if token else {}, "timeout": 300}
 
 
 def test_external_evals_use_public_bearer(monkeypatch) -> None:
     globals_ = CONTROL["eval_env"].__globals__
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-shell-key")
     monkeypatch.setitem(
-        globals_, "ENV", {"LLM_CONTROL_PUBLIC_API_KEY": "public-secret"}
+        globals_, "ENV", {"INFERENCE_MANAGER_PUBLIC_API_KEY": "public-secret"}
     )
-    monkeypatch.setitem(globals_, "read_control_url", lambda: "http://proxy")
+    monkeypatch.setitem(globals_, "read_control_url", lambda _env: "http://proxy")
 
     env = CONTROL["eval_env"]("model")
 

@@ -8,10 +8,56 @@ permissions:
   contents: read
 
 jobs:
+  core:
+    name: Core and configuration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      INFERENCE_MANAGER_CONFIG_DIR: ${{ github.workspace }}/.inference-manager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight test tools
+        run: python -m pip install pytest pyyaml requests questionary==2.1.1 huggingface-hub aiohttp uv setuptools ruff
+      - name: Install built manager
+        run: python -m pip install --no-build-isolation .
+      - name: Check installed manager outside checkout
+        working-directory: ${{ runner.temp }}
+        env:
+          INFERENCE_MANAGER_CONFIG_DIR: ${{ runner.temp }}/installed-config
+          INFERENCE_MANAGER_DATA_DIR: ${{ runner.temp }}/installed-data
+          INFERENCE_MANAGER_BACKEND_API_KEY: test-only
+        run: |
+          python -c "import importlib.util, os; from pathlib import Path; import inference_manager; assert not Path(inference_manager.__file__).is_relative_to(Path(os.environ['GITHUB_WORKSPACE'])); assert all(importlib.util.find_spec(name) is None for name in ('torch', 'vllm', 'flashinfer', 'triton'))"
+          python -m inference_manager.config --install
+          inference-manager --version
+          inference-manager --help
+          python -c "from inference_manager.app import ControlService; service = ControlService(); service.start(); service.close()"
+          python -m pytest -q "${{ github.workspace }}/tests/test_core_contracts.py::test_discovered_fake_backend_uses_existing_manager_lifecycle" "${{ github.workspace }}/tests/test_runtime.py::test_real_offline_uv_environment_remains_executable_after_activation"
+      - name: Check shared contracts
+        run: python -m ruff check inference_manager/contracts.py tests/test_core_contracts.py
+      - name: Test core without backend runtimes
+        run: >-
+          python -m pytest -q tests/test_core_contracts.py tests/test_profiler.py
+          tests/test_settings.py tests/test_catalog.py tests/test_registry_catalog.py
+          tests/test_migration.py tests/test_runtime.py tests/test_plugins.py
+          tests/test_backend.py tests/test_vllm_offload.py tests/test_comfy_lifecycle.py
+          tests/test_admission.py tests/test_transport.py tests/test_comfy_workflows.py
+          tests/test_gpu.py tests/test_amd_gpu.py tests/test_identity.py tests/test_memory.py
+          tests/test_memory_api.py tests/test_resources.py tests/test_scheduler.py
+          tests/test_scheduled_controls.py
+          tests/test_scheduling_integration.py
+          tests/test_packaging.py
+
   test:
     runs-on: ubuntu-latest
     env:
-      LLM_CONTROL_CONFIG_DIR: ${{ github.workspace }}/.llm-control
+      INFERENCE_MANAGER_CONFIG_DIR: ${{ github.workspace }}/.inference-manager
     steps:
       - uses: actions/checkout@v4
 
@@ -20,34 +66,37 @@ jobs:
           python-version: "3.12"
 
       - name: Install test tools
-        run: python -m pip install pytest pyyaml requests questionary==2.1.1 huggingface-hub ruff
+        run: python -m pip install pytest pyyaml requests questionary==2.1.1 huggingface-hub aiohttp uv setuptools ruff
 
       - name: Python checks
         run: |
-          python -m compileall -q llm_control tests llm-control
-          ruff check llm_control tests llm-control
-          python -m pytest -q tests
+          python -m compileall -q inference_manager .inference-manager/backends .inference-manager/monkey_patches tests inference-manager setup.py
+          ruff check inference_manager .inference-manager/backends .inference-manager/monkey_patches tests inference-manager setup.py
+          ruff check tools/audit_functions.py
+          python tools/audit_functions.py --check
+          # NVFP4 regressions require Torch and a pinned vLLM runtime.
+          python -m pytest -q tests --ignore=tests/test_nvfp4_patch_regressions.py
 
       - name: Shell checks
         run: |
-          bash -n install-vllm install-llama-cpp completions/llm-control.bash
-          shellcheck --severity=error install-vllm install-llama-cpp completions/llm-control.bash
+          bash -n install-vllm install-llama-cpp completions/inference-manager.bash
+          shellcheck --severity=error install-vllm install-llama-cpp completions/inference-manager.bash
 
       - name: CLI help and completion smoke tests
         run: |
           export PATH="$PWD:$PATH"
-          ./llm-control --version
-          commands="$(./llm-control __complete '' | grep -v '^-')"
+          ./inference-manager --version
+          commands="$(./inference-manager __complete '' | grep -v '^-')"
           test -n "$commands"
           for flag in -h --help; do
-            ./llm-control "$flag" >/dev/null
+            ./inference-manager "$flag" >/dev/null
             for command in $commands; do
-              ./llm-control "$command" "$flag" >/dev/null
+              ./inference-manager "$command" "$flag" >/dev/null
             done
-            ./llm-control eval livecodebench "$flag" >/dev/null
-            ./llm-control eval terminal-bench "$flag" >/dev/null
+            ./inference-manager eval livecodebench "$flag" >/dev/null
+            ./inference-manager eval terminal-bench "$flag" >/dev/null
           done
-          ./llm-control completion bash | bash -n
+          ./inference-manager completion bash | bash -n
 
       - name: Publication hygiene
         run: |
@@ -66,7 +115,7 @@ jobs:
             echo "private agent or spec file is tracked" >&2
             exit 1
           fi
-          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -Fvx '.llm-control/.env.example'; then
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -Fvx -e '.inference-manager/.env.example'; then
             echo "environment file containing possible secrets is tracked" >&2
             exit 1
           fi

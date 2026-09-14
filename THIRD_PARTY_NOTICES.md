@@ -1,29 +1,40 @@
 # Third-party notices
 
-llm-control is distributed under GPL-3.0-only. The files below contain adapted
+inference-manager is distributed under GPL-3.0-only. The files below contain adapted
 Apache-2.0 material; their upstream notices and license remain in force.
 
 The installer uses [Questionary 2.1.1](https://github.com/tmbo/questionary),
 distributed under the MIT License.
 
-## Runtime bugfixes
+## Runtime monkey patches
 
-- `.llm-control/bugfixes/nvfp4_kv_sm120.py` adapts
-  [hikarioyama/vllm-nvfp4-kv-sm120 at f6156ee3](https://github.com/hikarioyama/vllm-nvfp4-kv-sm120/commit/f6156ee3b22b24885a52c02bdafb34a9c201fe86)
-  and routing from [vLLM PR 50288](https://github.com/vllm-project/vllm/pull/50288).
-  This version retains vLLM's swizzled V scales, de-swizzles them in an isolated
-  FlashInfer overlay, requires HND, and uses FA2 for prefill and decode.
-- `.llm-control/bugfixes/qwen_gdn_mtp_bounds.py` backports the
-  Qwen-relevant FLA, causal-convolution, and Mamba-copy bounds from
-  [vLLM PR 50021](https://github.com/vllm-project/vllm/pull/50021) to vLLM
-  0.27.1; KDA and Mamba2 changes are omitted.
-- `.llm-control/bugfixes/qwen_mtp_shared_weights.py` adapts
-  [vLLM PR 44644](https://github.com/vllm-project/vllm/pull/44644) to vLLM
-  0.27.1 and a single pipeline stage using temporary module-global constructor
-  swaps.
+- `monkey_patches/sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py` adapts safe Python behavior from
+  [vLLM PR 46329](https://github.com/vllm-project/vllm/pull/46329) and
+  [PR 50288](https://github.com/vllm-project/vllm/pull/50288); this adaptation uses
+  FlashInfer's shipped registered NVFP4 writer instead of custom CUDA code.
+- `monkey_patches/qwen/qwen_mtp_shared_weights/patch_qwen_mtp_shared_weights.py` is a port of
+  [vLLM PR 44644](https://github.com/vllm-project/vllm/pull/44644).
+- `monkey_patches/qwen/qwen_gdn_mtp_bounds/patch_qwen_gdn_mtp_bounds.py` combines the relevant safety changes from
+  [vLLM PR 50021](https://github.com/vllm-project/vllm/pull/50021) and
+  [PR 51508](https://github.com/vllm-project/vllm/pull/51508).
+- `monkey_patches/qwen/dflash2/patch_dflash2.py` retains the follow-ups from
+  [vLLM PR 53977](https://github.com/vllm-project/vllm/pull/53977),
+  [PR 53978](https://github.com/vllm-project/vllm/pull/53978), and
+  [PR 53979](https://github.com/vllm-project/vllm/pull/53979); the core from
+  [PR 52816](https://github.com/vllm-project/vllm/pull/52816) ships in vLLM
+  0.28.0.
+- `monkey_patches/nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py` adapts the first change from
+  [vLLM PR 53543](https://github.com/vllm-project/vllm/pull/53543).
+- `monkey_patches/qwen/qwen_mtp_pp2/patch_qwen_mtp_pp2.py` is a cleaned synchronous subset of local NVFP4 branch
+  commit `c033bb797`.
 
 The source port, vLLM, and FlashInfer are Apache-2.0 projects. Patch files also
 carry source and modification notes in their headers.
+
+Upstream status checked on 2026-09-09: the linked adaptation PRs remain open
+and unmerged, except DFlash2 core PR 52816, merged on 2026-08-21.
+The two NVFP4 KV adaptation PRs (#46329 and #50288) were rechecked on
+2026-09-12 and remain open and unmerged.
 
 ## Apache License 2.0
 

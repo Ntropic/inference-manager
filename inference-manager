@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Checkout launcher; installed packages use the standard console entrypoint."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+
+# audit: purpose=cli.dispatch; effects=filesystem,network,process,state,terminal,unknown; role=entrypoint
+def run() -> int:
+    try:
+        from inference_manager.cli.main import main
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"requests", "yaml", "huggingface_hub", "questionary", "aiohttp"}:
+            raise
+        uv = shutil.which("uv")
+        if uv is None:
+            raise SystemExit("Install with: pip install .  (or install uv and retry)") from exc
+        os.execvpe(
+            uv,
+            [uv, "tool", "run", "--python", "3.12", "--from", str(Path(__file__).resolve().parent), "inference-manager", *sys.argv[1:]],
+            os.environ,
+        )
+    return main()
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

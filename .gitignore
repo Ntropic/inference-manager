@@ -7,13 +7,15 @@ SPEC.md
 # Secrets and local environment
 .env
 .env.*
-!.llm-control/.env.example
+!.inference-manager/.env.example
 *.key
 *.pem
 *.token
 *.secret
 secrets/
-.llm-control/*.bak
+.inference-manager/*.bak
+.inference-manager/backups/
+.inference-manager/.migration-*/
 
 # Python
 __pycache__/
@@ -30,6 +32,7 @@ build/
 dist/
 
 # Models, measurements, and runtime state
+.inference-manager/state/
 *.bin
 *.gguf
 *.safetensors
@@ -43,3 +46,9 @@ run/
 install_log
 *.log
 screenlog.*
+
+# Keep private state from pre-rename checkouts out of source control.
+.llm-control/
+
+# Generated function audit inventories and matrices
+/audit-output/

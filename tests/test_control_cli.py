@@ -11,28 +11,89 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from llm_control.cli import benchmark as benchmark_cli
-from llm_control.config import read_env
+from inference_manager.cli import benchmark as benchmark_cli
+from inference_manager.backends import native_args
+from inference_manager.backends import vllm as vllm_backend
+from inference_manager.config import read_env
 
 
 CONTROL = runpy.run_path(
-    str(Path(__file__).resolve().parent.parent / "llm_control" / "cli" / "main.py")
+    str(Path(__file__).resolve().parent.parent / "inference_manager" / "cli" / "main.py")
 )
 CONTROL.update(vars(benchmark_cli))
 
 
+@pytest.fixture
+def mock_install_configuration(monkeypatch):
+    monkeypatch.setitem(
+        CONTROL["cmd_install"].__globals__, "configure_installation",
+        lambda _config, _backends, env, _args: env,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "path", "payload"),
+    [
+        (["one", "two@small"], "/control/memory", {"names": ["one", "two@small"]}),
+        (["--recalibrate", "one"], "/control/memory/recalibrate", {"name": "one"}),
+    ],
+)
+def test_memory_cli_forwards_selectors_and_recalibration(
+    monkeypatch, capsys, arguments, path, payload
+) -> None:
+    calls = []
+    monkeypatch.setitem(
+        CONTROL["cmd_memory"].__globals__,
+        "request",
+        lambda method, path, payload: (
+            calls.append((method, path, payload))
+            or {
+                "fits": None,
+            }
+        ),
+    )
+    assert CONTROL["main"](["memory", *arguments]) == 0
+    assert calls == [("POST", path, payload)]
+    assert json.loads(capsys.readouterr().out) == {"fits": None}
+
+
+def test_memory_cli_rejects_ad_hoc_reserve_and_mixed_operations():
+    with pytest.raises(SystemExit):
+        CONTROL["main"](["memory", "--reserve-gib", "2"])
+    with pytest.raises(SystemExit, match="without comparison names"):
+        CONTROL["main"](["memory", "one", "--recalibrate", "two"])
+
+
+def test_backend_metrics_uses_public_auth(monkeypatch) -> None:
+    calls = []
+    globals_ = CONTROL["read_backend_metrics"].__globals__
+    monkeypatch.setitem(globals_, "ENV", {"INFERENCE_MANAGER_PUBLIC_API_KEY": "test"})
+    monkeypatch.setattr(globals_["requests"], "request", lambda method, url, **kwargs:
+                        calls.append((method, url, kwargs)) or SimpleNamespace(text="metrics", raise_for_status=lambda: None))
+    assert CONTROL["read_backend_metrics"]() == "metrics"
+    assert calls[0][0] == "GET"
+    assert calls[0][2]["headers"] == {"Authorization": "Bearer test"}
+    assert calls[0][2]["timeout"] == 5
+    def offline(*_args, **_kwargs):
+        raise globals_["requests"].ConnectionError("offline")
+
+    monkeypatch.setattr(globals_["requests"], "request", offline)
+    assert CONTROL["read_backend_metrics"]() == ""
+
+
 def test_completion_lists_local_model_names(tmp_path, monkeypatch, capsys) -> None:
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     config_dir.mkdir()
     (config_dir / "models.yaml").write_text(
-        "models:\n  model:a: {}\n  model:b: {}\n", encoding="utf-8"
+        "models:\n  model:a:\n    variants: {mtp3: {}}\n  model:b: {}\n",
+        encoding="utf-8",
     )
     monkeypatch.setitem(
         CONTROL["completion_candidates"].__globals__, "CONFIG_DIR", config_dir
     )
 
     assert CONTROL["main"](["__complete", "load", "model:"]) == 0
-    assert capsys.readouterr().out == "model:a\nmodel:b\n"
+    assert capsys.readouterr().out == "model:a\nmodel:a@mtp3\nmodel:b\n"
 
 
 def test_install_refuses_noninteractive_input(monkeypatch) -> None:
@@ -42,47 +103,114 @@ def test_install_refuses_noninteractive_input(monkeypatch) -> None:
     assert exc.value.code == 2
 
 
+def test_models_file_accepts_parked_limit_and_sleep_level(tmp_path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "parked_model_limit: 1\n"
+        "backend_defaults:\n"
+        "  vllm:\n"
+        "    sleep_level: 1\n"
+        "models:\n"
+        "  example:\n"
+        "    backend: vllm\n"
+        "    load_target: org/example\n"
+        "    variants:\n"
+        "      cold:\n"
+        "        sleep_level: 0\n",
+        encoding="utf-8",
+    )
+
+    CONTROL["validate_models_file"](path)
+
+
+def test_models_file_rejects_invalid_parked_limit(tmp_path) -> None:
+    path = tmp_path / "models.yaml"
+    path.write_text("parked_model_limit: true\nmodels: {}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="parked_model_limit"):
+        CONTROL["validate_models_file"](path)
+
+
 def test_install_interactively_dispatches_selected_backends(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mock_install_configuration
 ) -> None:
     class TTY(io.StringIO):
         def isatty(self) -> bool:
             return True
 
-    config = tmp_path / ".llm-control"
+    config = tmp_path / ".inference-manager"
     config.mkdir()
     (config / "models.yaml").write_text("models: {}\n", encoding="utf-8")
     (config / ".env").write_text(
-        "LLM_CONTROL_BACKEND_API_KEY=secret\n", encoding="utf-8"
+        "INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8"
     )
     env = {
-        "LLM_CONTROL_HOST": "127.0.0.1",
-        "LLM_CONTROL_BACKEND_API_KEY": "secret",
+        "INFERENCE_MANAGER_HOST": "127.0.0.1",
+        "INFERENCE_MANAGER_BACKEND_API_KEY": "secret",
     }
-    commands = []
+    calls = []
+    backends = {
+        name: SimpleNamespace(
+            DISPLAY_NAME=name,
+            install=lambda root, config_dir, selected_env, *, rebuild, name=name: (
+                calls.append((name, root, config_dir, selected_env, rebuild)) or 0
+            ),
+        )
+        for name in ("vllm", "llama.cpp", "third")
+    }
     globals_ = CONTROL["cmd_install"].__globals__
     monkeypatch.setattr(CONTROL["sys"], "stdin", TTY())
     monkeypatch.setitem(globals_, "install_config_dir", lambda: config)
-    monkeypatch.setitem(globals_, "validate_install_env", lambda _: env)
-    monkeypatch.setitem(globals_, "validate_models_file", lambda _: None)
+    monkeypatch.setitem(globals_, "load_backends", lambda: backends)
     monkeypatch.setitem(
-        globals_, "select_install_actions", lambda: {"vllm", "llama.cpp"}
+        globals_, "validate_install_env", lambda _config, _backends=None: env
+    )
+    monkeypatch.setitem(globals_, "validate_models_file", lambda _: None)
+    monkeypatch.setitem(globals_, "user_service_path", lambda: tmp_path / "no-service")
+    monkeypatch.setitem(
+        globals_,
+        "select_install_actions",
+        lambda *_args: {"vllm", "third"},
     )
     monkeypatch.setitem(
-        globals_, "read_env", lambda _: {"LLM_CONTROL_BACKEND_API_KEY": "secret"}
+        globals_, "read_env", lambda _: {"INFERENCE_MANAGER_BACKEND_API_KEY": "secret"}
     )
     monkeypatch.setitem(globals_, "config_environment", lambda _: env)
-    monkeypatch.setattr(
-        CONTROL["subprocess"],
-        "run",
-        lambda command, **_: commands.append(command) or SimpleNamespace(returncode=0),
+    assert CONTROL["main"](["install", "--rebuild"]) == 0
+    assert calls == [
+        ("vllm", CONTROL["ROOT"], config, env, True),
+        ("third", CONTROL["ROOT"], config, env, True),
+    ]
+
+
+def test_install_env_runs_only_selected_backend_validators(
+    tmp_path, monkeypatch
+) -> None:
+    config = tmp_path / ".inference-manager"
+    config.mkdir()
+    (config / ".env").write_text(
+        "INFERENCE_MANAGER_HOST=127.0.0.1\n"
+        "INFERENCE_MANAGER_PORT=8000\n"
+        "INFERENCE_MANAGER_BACKEND_PORT=8001\n"
+        "INFERENCE_MANAGER_HF_CACHE_DIR=/models\n"
+        "INFERENCE_MANAGER_STATUS_FILE=state.json\n",
+        encoding="utf-8",
+    )
+    called = []
+    plugin = SimpleNamespace(
+        validate_install_env=lambda root, config_dir, env: (
+            called.append((root, config_dir, env)) or []
+        )
+    )
+    globals_ = CONTROL["validate_install_env"].__globals__
+    monkeypatch.setitem(
+        globals_, "config_environment", lambda _: read_env(config / ".env")
     )
 
-    assert CONTROL["main"](["install", "--rebuild"]) == 0
-    assert commands == [
-        [str(CONTROL["ROOT"] / "install-vllm"), "--rebuild"],
-        [str(CONTROL["ROOT"] / "install-llama-cpp"), "--rebuild"],
-    ]
+    env = CONTROL["validate_install_env"](config, {"selected": plugin})
+
+    assert env["INFERENCE_MANAGER_PORT"] == "8000"
+    assert called == [(CONTROL["ROOT"], config, env)]
 
 
 def test_ls_distinguishes_selected_from_loaded(capsys, monkeypatch) -> None:
@@ -108,6 +236,50 @@ def test_ls_distinguishes_selected_from_loaded(capsys, monkeypatch) -> None:
     output = capsys.readouterr().out
     assert "SELECTED  LOADED" in output
     assert "*  yes               pruned" in output
+
+
+def test_ls_uses_plugin_context_argument(capsys, monkeypatch) -> None:
+    globals_ = CONTROL["cmd_ls"].__globals__
+    monkeypatch.setitem(
+        globals_, "load_backends",
+        lambda: {"example": SimpleNamespace(MAX_CONTEXT_ARG="window-size")},
+    )
+    monkeypatch.setitem(
+        globals_, "request",
+        lambda *_args: {
+            "models": [{
+                "name": "custom-model", "backend": "example",
+                "args": {"window-size": 131072, "max-model-len": 42, "ctx-size": 99},
+            }]
+        },
+    )
+    assert CONTROL["cmd_ls"](argparse.Namespace()) == 0
+    row = capsys.readouterr().out.splitlines()[1].split()
+    assert row == ["custom-model", "example", "131072", "missing"]
+
+
+def test_ls_marks_variant_selector_state(capsys, monkeypatch) -> None:
+    monkeypatch.setitem(
+        CONTROL["cmd_ls"].__globals__,
+        "request",
+        lambda *_: {
+            "default_model": "qwen@mtp3",
+            "selected_model": "qwen@mtp3",
+            "loaded_model": "qwen@mtp3",
+            "models": [
+                {
+                    "name": "qwen",
+                    "selector": "qwen@mtp3",
+                    "backend": "vllm",
+                    "args": {},
+                    "cache": {"exists": True, "complete": True, "bytes": 0},
+                }
+            ],
+        },
+    )
+
+    assert CONTROL["cmd_ls"](argparse.Namespace()) == 0
+    assert "*  yes       yes     qwen@mtp3" in capsys.readouterr().out
 
 
 def test_ls_distinguishes_invalid_manifest_from_partial(capsys, monkeypatch) -> None:
@@ -175,66 +347,20 @@ def test_monitor_line_is_compact() -> None:
         "Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 27.7%, "
         "Prefix cache hit rate: 81.2%"
     )
-    assert CONTROL["format_monitor_line"](line) == (
+    values = vllm_backend.monitor_line(line)
+    assert values is not None
+    assert CONTROL["format_monitor_line"](values) == (
         "12:21:31 │        2048.5 │             93.0 │      1 │ "
         "     0 │          27.7 │         81.2 │            -"
     )
-    assert CONTROL["format_monitor_line"](line, 0.625) == (
+    assert CONTROL["format_monitor_line"](values, 0.625) == (
         "12:21:31 │        2048.5 │             93.0 │      1 │ "
         "     0 │          27.7 │         81.2 │         62.5"
     )
-    assert CONTROL["format_monitor_line"](
+    deferred = vllm_backend.monitor_line(
         line.replace("Waiting: 0 reqs,", "Waiting: 0 reqs, Deferred: 2 reqs,")
     )
-
-
-def test_info_reports_gpu_and_cpu_kv_capacity_and_usage() -> None:
-    payload = {
-        "active_model": "qwen",
-        "backend_status": "ready",
-        "record": {"args": {"kv-offloading-size": 4}},
-        "backend_launch_status": {
-            "state": "running",
-            "args": {"kv-offloading-size": 16},
-            "memory_profile": {"allocated_kv_cache_gib": 8},
-        },
-    }
-    metrics = "\n".join(
-        [
-            'vllm:kv_cache_usage_perc{engine="0"} 0.25',
-            'vllm:kv_offload_cpu_cache_usage_perc{engine="0"} 0.125',
-            'vllm:kv_offload_cpu_cache_read_usage_perc{engine="0"} 0.05',
-            'vllm:kv_offload_cpu_cache_write_usage_perc{engine="0"} 0.075',
-            'vllm:kv_offload_store_bytes_total{engine="0"} 2147483648',
-            'vllm:kv_offload_load_bytes_total{engine="0"} 1073741824',
-            'vllm:cache_config_info{engine="0",kv_cache_size_tokens="400000"} 1',
-        ]
-    )
-
-    assert CONTROL["format_info"](payload, metrics) == [
-        "Model: qwen",
-        "Backend: ready (running)",
-        "GPU KV cache: 2.00/8.00 GiB active (25.0%); capacity 400,000 tokens",
-        "CPU KV offload: 16.00 GiB configured (resident occupancy unavailable); "
-        "capacity ~800,000 tokens",
-        "CPU transfer pressure: 2.00 GiB pinned (12.5%; read 5.0%, write 7.5%)",
-        "KV transferred: 2.0GiB GPU→CPU, 1.0GiB CPU→GPU",
-    ]
-
-
-def test_prometheus_value_distinguishes_missing_and_sums_counters() -> None:
-    metrics = "\n".join(
-        [
-            'vllm:sample{engine="0"} 0.25',
-            'vllm:sample{engine="1"} 0.5',
-            'vllm:counter_total{engine="0"} 10',
-            'vllm:counter_total{engine="1"} 20',
-        ]
-    )
-
-    assert CONTROL["prometheus_value"](metrics, "vllm:sample") == 0.5
-    assert CONTROL["prometheus_value"](metrics, "vllm:counter_total", total=True) == 30
-    assert CONTROL["prometheus_value"](metrics, "vllm:missing") is None
+    assert deferred and CONTROL["format_monitor_line"](deferred)
 
 
 def test_kernel_events_compact_repeated_numeric_variants() -> None:
@@ -383,6 +509,11 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
     monkeypatch.setitem(CONTROL["cmd_load"].__globals__, "request", fake_request)
     monkeypatch.setitem(
         CONTROL["cmd_load"].__globals__,
+        "backend_for_selector",
+        lambda _name: vllm_backend,
+    )
+    monkeypatch.setitem(
+        CONTROL["cmd_load"].__globals__,
         "cmd_crash_watch",
         fake_watcher,
     )
@@ -450,11 +581,41 @@ def test_load_command_sends_temporary_backend_overrides(capsys, monkeypatch) -> 
     assert vars(watcher_args[0]) == {"before": 5, "after": 3, "output": None}
 
 
+def test_forwarded_boolean_values_render_native_flags() -> None:
+    for disabled, enabled in [("true", "false"), ("false", "true")]:
+        parsed = CONTROL["parse_forwarded_args"](
+            ["--no-async-scheduling", disabled, f"--async-scheduling={enabled}"]
+        )
+        assert native_args({"no-async-scheduling": True, **parsed}) == [
+            "--no-async-scheduling" if disabled == "true" else "--async-scheduling"
+        ]
+
+    preserved = {
+        "max-num-seqs": "10",
+        "gpu-memory-utilization": "0.90",
+        "speculative-config": '{"method":"mtp","disable_padded_drafter_batch":false}',
+        "string-value": "False",
+        "another-string": "true-ish",
+        "null-value": "null",
+    }
+    tokens = [item for key, value in preserved.items() for item in (f"--{key}", value)]
+    parsed = CONTROL["parse_forwarded_args"](
+        [*tokens, "--repeat", "false", "--repeat", "text", "--repeat=true", "--bare"]
+    )
+    assert parsed == {**preserved, "repeat": [False, "text", True], "bare": True}
+    assert native_args(parsed) == [*tokens, "--repeat", "text", "--repeat", "--bare"]
+
+
 def test_sanitize_kernel_requires_sanitize_cuda(monkeypatch) -> None:
     monkeypatch.setitem(
         CONTROL["cmd_load"].__globals__,
         "request",
         lambda *_args, **_kwargs: pytest.fail("request should not be sent"),
+    )
+    monkeypatch.setitem(
+        CONTROL["cmd_load"].__globals__,
+        "backend_for_selector",
+        lambda _name: vllm_backend,
     )
 
     with pytest.raises(SystemExit, match="--sanitize-kernel requires --sanitize-cuda"):
@@ -485,6 +646,60 @@ def test_unload_command_calls_control_route(capsys) -> None:
     assert "previous target: org/example" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("arguments", "route", "payload"),
+    [
+        (["unload", "one"], "unload", {"name": "one"}),
+        (["unload", "--instance-id", "instance"], "unload", {"instance_id": "instance"}),
+        (["offload", "one", "--mode", "release"], "offload", {"name": "one", "mode": "release"}),
+        (["offload", "--instance-id", "instance"], "offload", {"instance_id": "instance"}),
+    ],
+)
+def test_resident_controls_forward_named_targets(monkeypatch, capsys, arguments, route, payload):
+    calls = []
+    monkeypatch.setitem(CONTROL["cmd_unload"].__globals__, "request", lambda method, path, body: (
+        calls.append((method, path, body)) or {"name": "one", "offload_mode": "release"}
+    ))
+    assert CONTROL["main"](arguments) == 0
+    assert calls == [("POST", f"/control/models/{route}", payload)]
+    assert capsys.readouterr().out
+
+
+def test_info_watch_uses_status_without_backend_metrics(monkeypatch, capsys):
+    calls = []
+    payload = {
+        "selected_model": "one",
+        "residents": [{"model": "one", "backend": "fake", "instance_id": "resident", "state": "offloaded",
+                       "offload_mode": "release", "gpu_ids": ["GPU-a"], "active_requests": 0,
+                       "current": {"gpu_gib": [["GPU-a", 1.5]]},
+                       "calibration": {"successful_operations": 1, "target_operations": 3, "sampling": False}}],
+        "running": [],
+        "waiting": [{"request_id": "request", "name": "two", "kind": "inference", "reason": "GPU occupied"}],
+    }
+    globals_ = CONTROL["cmd_info"].__globals__
+    monkeypatch.setitem(globals_, "request", lambda method, path: calls.append((method, path)) or payload)
+    monkeypatch.setitem(globals_, "read_backend_metrics", lambda: pytest.fail("status requested native metrics"))
+
+    def sleep(_interval):
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(globals_["time"], "sleep", sleep)
+    assert CONTROL["main"](["info", "--watch", "--interval", "0.1"]) == 0
+    assert calls == [("GET", "/control/status")] * 2
+    output = capsys.readouterr().out
+    assert "offloaded (release)" in output
+    assert "GPU-a (1.50 GiB)" in output
+    assert "1/3 operations, paused" in output
+    assert "GPU occupied" in output
+
+
+@pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
+def test_info_rejects_invalid_watch_interval(interval):
+    with pytest.raises(SystemExit, match="positive finite"):
+        CONTROL["main"](["info", "--watch", "--interval", interval])
+
+
 def test_load_failure_message_includes_backend_error(monkeypatch) -> None:
     monkeypatch.setitem(
         CONTROL["load_failure_message"].__globals__,
@@ -510,7 +725,7 @@ def test_load_failure_message_includes_backend_error(monkeypatch) -> None:
 
 
 def test_benchmark_config_loads_merged_models(tmp_path, monkeypatch) -> None:
-    config_dir = tmp_path / ".llm-control"
+    config_dir = tmp_path / ".inference-manager"
     config_dir.mkdir()
     monkeypatch.setitem(
         CONTROL["load_benchmark_record"].__globals__, "CONFIG_DIR", config_dir
@@ -579,16 +794,17 @@ def test_benchmark_speed_uses_vllm_completion_path(monkeypatch) -> None:
         def json(self) -> dict:
             return {"usage": {"prompt_tokens": 3, "completion_tokens": 5}}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(method, url, headers=None, json=None, timeout=None):
+        assert method == "POST"
         calls.append((url, headers, json, timeout))
         return Response()
 
     monkeypatch.setitem(
-        CONTROL["post_completion"].__globals__,
+        CONTROL["run_completion_benchmark"].__globals__,
         "read_control_url",
-        lambda: "http://proxy",
+        lambda _env: "http://proxy",
     )
-    monkeypatch.setattr(CONTROL["requests"], "post", fake_post)
+    monkeypatch.setattr(CONTROL["requests"], "request", fake_post)
 
     result = CONTROL["run_completion_benchmark"]("model-a", ["hello"], 1, 7)
 
@@ -664,7 +880,7 @@ def test_benchmark_load_forwards_unknown_args(monkeypatch) -> None:
     assert calls == [
         (
             [
-                str(Path(__file__).resolve().parent.parent / "llm-control"),
+                CONTROL["sys"].executable, "-m", "inference_manager.cli.main",
                 "load",
                 "qwen3.6:27b",
                 "--interval",
@@ -872,7 +1088,7 @@ def test_lm_eval_family_uses_chat_template_and_cache(tmp_path, monkeypatch) -> N
         fake_import,
     )
     monkeypatch.setitem(
-        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda: "http://control"
+        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda _env: "http://control"
     )
 
     CONTROL["run_lm_eval"](
@@ -936,7 +1152,7 @@ def test_lm_eval_max_new_tokens_is_optional_ceiling(tmp_path, monkeypatch) -> No
         lambda name: evaluator if name == "lm_eval.evaluator" else openai_completions,
     )
     monkeypatch.setitem(
-        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda: "http://control"
+        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda _env: "http://control"
     )
 
     CONTROL["run_lm_eval"](
@@ -971,7 +1187,7 @@ def test_lm_eval_omits_max_gen_toks_for_harness_default(tmp_path, monkeypatch) -
         lambda name: evaluator if name == "lm_eval.evaluator" else openai_completions,
     )
     monkeypatch.setitem(
-        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda: "http://control"
+        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda _env: "http://control"
     )
 
     CONTROL["run_lm_eval"]("model", "tok", ["gsm8k"], None, None, 1, "plain", {})
@@ -1013,7 +1229,7 @@ def test_lm_eval_skips_gated_dataset_task(tmp_path, monkeypatch) -> None:
         lambda name: evaluator if name == "lm_eval.evaluator" else openai_completions,
     )
     monkeypatch.setitem(
-        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda: "http://control"
+        CONTROL["run_lm_eval"].__globals__, "read_control_url", lambda _env: "http://control"
     )
 
     result = CONTROL["run_lm_eval"](
@@ -1039,7 +1255,7 @@ def test_lm_eval_skips_gated_dataset_task(tmp_path, monkeypatch) -> None:
 
 def test_model_family_detected_from_cached_config(tmp_path, monkeypatch) -> None:
     snapshot = tmp_path / "hf-cache" / "models--org--model" / "snapshots" / "abc"
-    benchmark_config_dir = tmp_path / ".llm-control" / "benchmarks"
+    benchmark_config_dir = tmp_path / ".inference-manager" / "benchmarks"
     snapshot.mkdir(parents=True)
     benchmark_config_dir.mkdir(parents=True)
     (snapshot / "config.json").write_text(
@@ -1047,7 +1263,7 @@ def test_model_family_detected_from_cached_config(tmp_path, monkeypatch) -> None
         encoding="utf-8",
     )
     (snapshot / "model.safetensors").write_bytes(b"weight")
-    from llm_control.checkpoint_manifest import write_checkpoint_manifest
+    from inference_manager.checkpoint_manifest import write_checkpoint_manifest
 
     write_checkpoint_manifest(
         snapshot.parents[1], model="org/model", snapshot_path=snapshot
@@ -1121,7 +1337,7 @@ def test_benchmark_data_stays_under_configured_root(tmp_path, monkeypatch) -> No
 
 def test_benchmark_uv_env_reexecs_when_not_inside_env(tmp_path, monkeypatch) -> None:
     calls = []
-    python = tmp_path / "benchmark-files" / "venv-benchmark" / "bin" / "python"
+    python = tmp_path / "tools" / "benchmark" / "bin" / "python"
 
     def fake_exists(self):
         return self == python
@@ -1136,9 +1352,7 @@ def test_benchmark_uv_env_reexecs_when_not_inside_env(tmp_path, monkeypatch) -> 
         return Completed()
 
     globals_ = CONTROL["ensure_benchmark_uv_env"].__globals__
-    monkeypatch.setitem(
-        globals_, "RUNTIME_VENV", tmp_path / "benchmark-files" / "venv-benchmark"
-    )
+    monkeypatch.setitem(globals_, "CONFIG_DIR", tmp_path)
     monkeypatch.setitem(globals_, "runtime_versions", lambda: {})
     monkeypatch.setitem(globals_, "expected_runtime_versions", lambda: {})
     monkeypatch.setattr(
@@ -1146,8 +1360,8 @@ def test_benchmark_uv_env_reexecs_when_not_inside_env(tmp_path, monkeypatch) -> 
     )
     monkeypatch.setattr(CONTROL["Path"], "exists", fake_exists)
     monkeypatch.setattr(CONTROL["subprocess"], "run", fake_run)
-    monkeypatch.setattr(CONTROL["sys"], "argv", ["llm-control", "benchmark", "model-a"])
-    monkeypatch.delenv("LLM_CONTROL_BENCHMARK_VENV", raising=False)
+    monkeypatch.setattr(CONTROL["sys"], "argv", ["inference-manager", "benchmark", "model-a"])
+    monkeypatch.delenv("INFERENCE_MANAGER_BENCHMARK_VENV", raising=False)
 
     with pytest.raises(SystemExit) as exc:
         CONTROL["ensure_benchmark_uv_env"](skip_quality=True)
@@ -1158,11 +1372,12 @@ def test_benchmark_uv_env_reexecs_when_not_inside_env(tmp_path, monkeypatch) -> 
     assert "lm-eval[api]==0.4.9.2" not in calls[0][0]
     assert calls[1][0] == [
         str(python),
-        str(Path(__file__).resolve().parent.parent / "llm-control"),
+        "-m",
+        "inference_manager.cli.main",
         "benchmark",
         "model-a",
     ]
-    assert calls[1][1]["env"]["LLM_CONTROL_BENCHMARK_VENV"] == "1"
+    assert calls[1][1]["env"]["INFERENCE_MANAGER_BENCHMARK_VENV"] == "1"
 
 
 def test_benchmark_uv_env_creates_missing_venv(tmp_path, monkeypatch) -> None:
@@ -1187,8 +1402,8 @@ def test_benchmark_uv_env_creates_missing_venv(tmp_path, monkeypatch) -> None:
         CONTROL["shutil"], "which", lambda name: "/usr/bin/uv" if name == "uv" else None
     )
     monkeypatch.setattr(CONTROL["subprocess"], "run", fake_run)
-    monkeypatch.setattr(CONTROL["sys"], "argv", ["llm-control", "benchmark", "model-a"])
-    monkeypatch.delenv("LLM_CONTROL_BENCHMARK_VENV", raising=False)
+    monkeypatch.setattr(CONTROL["sys"], "argv", ["inference-manager", "benchmark", "model-a"])
+    monkeypatch.delenv("INFERENCE_MANAGER_BENCHMARK_VENV", raising=False)
 
     with pytest.raises(SystemExit):
         CONTROL["ensure_benchmark_uv_env"](skip_quality=True)
@@ -1230,29 +1445,6 @@ def test_lazy_extras_skip_vllm_pins_for_llama_only_runtime(
     assert CONTROL["ensure_uv_env"](venv, [], "eval") == python
 
 
-def test_expected_runtime_pins_follow_installed_backend(tmp_path, monkeypatch) -> None:
-    function = CONTROL["expected_runtime_versions"]
-    globals_ = function.__globals__
-    monkeypatch.setitem(globals_, "RUNTIME_VENV", tmp_path)
-    assert set(function()) == {"huggingface-hub", "requests", "pyyaml", "questionary"}
-    (tmp_path / ".vllm-install").touch()
-    assert set(function()) == {
-        "vllm",
-        "torch",
-        "flashinfer-python",
-        "flashinfer-cubin",
-        "nvidia-cuda-runtime",
-        "nvidia-cuda-nvcc",
-        "nvidia-cuda-crt",
-        "nvidia-cuda-cccl",
-        "nvidia-nvvm",
-        "huggingface-hub",
-        "requests",
-        "pyyaml",
-        "questionary",
-    }
-
-
 def test_eval_install_only_installs_tool_env(tmp_path, monkeypatch) -> None:
     calls = []
     python = tmp_path / "benchmark-files" / "venv-livecodebench" / "bin" / "python"
@@ -1273,7 +1465,7 @@ def test_eval_install_only_installs_tool_env(tmp_path, monkeypatch) -> None:
     assert CONTROL["cmd_eval"](args) == 0
     assert calls == [
         (
-            CONTROL["RUNTIME_VENV"],
+            CONTROL["CONFIG_DIR"] / "tools/livecodebench",
             CONTROL["EVAL_TOOLS"]["livecodebench"],
             "livecodebench",
         )
@@ -1293,6 +1485,11 @@ def test_eval_livecodebench_loads_and_runs_harness(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setitem(
         CONTROL["cmd_eval"].__globals__, "ensure_uv_env", lambda *args: python
+    )
+    monkeypatch.setitem(
+        CONTROL["run_eval_model"].__globals__,
+        "load_benchmark_record",
+        lambda model: {"name": model, "backend": "vllm"},
     )
     monkeypatch.setitem(
         CONTROL["run_eval_model"].__globals__,
@@ -1329,7 +1526,7 @@ def test_eval_livecodebench_loads_and_runs_harness(tmp_path, monkeypatch) -> Non
     ]
     assert "--continue_existing" in command
     assert calls[1][1]["env"]["OPENAI_API_BASE"].endswith("/v1")
-    assert calls[1][1]["env"]["LLM_CONTROL_MODEL"] == "model-a"
+    assert calls[1][1]["env"]["INFERENCE_MANAGER_MODEL"] == "model-a"
 
 
 def test_eval_terminal_bench_uses_tb_binary(tmp_path, monkeypatch) -> None:
@@ -1349,6 +1546,11 @@ def test_eval_terminal_bench_uses_tb_binary(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setitem(
         CONTROL["cmd_eval"].__globals__, "ensure_uv_env", lambda *args: python
+    )
+    monkeypatch.setitem(
+        CONTROL["run_eval_model"].__globals__,
+        "load_benchmark_record",
+        lambda model: {"name": model, "backend": "vllm"},
     )
     monkeypatch.setitem(
         CONTROL["run_eval_model"].__globals__,
@@ -1431,10 +1633,14 @@ def test_benchmark_task_preset_expands() -> None:
     assert tasks == ["mmlu_pro", "ifeval"]
 
 
-def test_shipped_benchmark_defaults_use_models_mount() -> None:
-    root = Path("/models/benchmarks")
+def test_shipped_storage_defaults_are_portable() -> None:
     env = read_env(
-        Path(__file__).resolve().parent.parent / ".llm-control" / ".env.example"
+        Path(__file__).resolve().parent.parent / ".inference-manager" / ".env.example"
     )
 
-    assert Path(env["LLM_CONTROL_BENCHMARK_ROOT"]) == root
+    assert "INFERENCE_MANAGER_HF_CACHE_DIR" not in env
+    for key in (
+        "INFERENCE_MANAGER_BENCHMARK_ROOT",
+        "INFERENCE_MANAGER_PROFILE_ROOT",
+    ):
+        assert not Path(env[key]).is_absolute()

@@ -1,0 +1,24 @@
+[Unit]
+Description=inference-manager service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={root}
+EnvironmentFile={config_dir}/.env
+Environment="INFERENCE_MANAGER_ROOT={root}"
+Environment="INFERENCE_MANAGER_CONFIG_DIR={config_dir}"
+Environment="INFERENCE_MANAGER_STATUS_FILE={status_file}"
+Environment="HF_HUB_CACHE={hf_cache_dir}"
+Environment="CC={cc}"
+Environment="CXX={cxx}"
+Environment="CUDAHOSTCXX={cxx}"
+Environment="PYTHONNOUSERSITE=1"
+ExecStart="{python}" -m inference_manager.app
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
