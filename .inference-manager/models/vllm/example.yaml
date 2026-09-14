@@ -1,8 +1,0 @@
-# Small portable model; backend kernels choose the supported architecture.
-models:
-  example:
-    backend: vllm
-    load_target: Qwen/Qwen3-0.6B
-    args:
-      max-model-len: 8192
-      gpu-memory-utilization: 0.5

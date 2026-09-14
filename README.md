@@ -66,25 +66,25 @@ remain supported; see [rename compatibility](docs/configuration.md#rename-compat
 
 ## Usage
 
-Start `inference-manager serve`, then use another terminal. The bundled `example` uses vLLM:
+Start `inference-manager serve`, then use another terminal. The bundled Qwen3.8 models use vLLM:
 
 ```bash
 inference-manager ls
-inference-manager load example
+inference-manager load qwen3.8:27b
 inference-manager info --watch
 inference-manager memory
-inference-manager unload example
+inference-manager unload qwen3.8:27b
 ```
 
 Fresh configurations allow a request's `model` field to select and load an entry,
 but do not load anything at startup. Use `MODEL@VARIANT:REQUEST_PROFILE` to select
 a variant and request defaults. Native launch options can be forwarded with
-`inference-manager load example --max-model-len 4096`.
+`inference-manager load qwen3.8:27b --max-model-len 4096`.
 
 Add YAML files anywhere under `models/`; each entry declares its `backend`.
 Use `backend_defaults` for defaults keyed by backend ID. Patch selections name
-files or directories relative to the sibling `monkey_patches/`. The bundled Qwen3.8 fragment keeps its optional SM120/NVFP4
-settings scoped to those entries. Manager settings belong in `config.yaml`; machine-specific paths,
+files or directories relative to the sibling `monkey_patches/`. Shared vLLM settings live in `models/vllm/models.yaml` under
+`backend_defaults.vllm`; model files contain overrides. Manager settings belong in `config.yaml`; machine-specific paths,
 GPU defaults and ports belong in `.env`. Existing catalogs can be converted with
 `inference-manager migrate-config`, which backs up and validates the result before activation.
 
@@ -154,7 +154,7 @@ saved during installation. Set `INFERENCE_MANAGER_PUBLIC_API_KEY` in `.env` to r
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"example","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"qwen3.8:27b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 Use `"stream": true` for streaming. `/v1/models` lists available language-model
@@ -181,12 +181,12 @@ even if the browser disconnects.
 | --- | --- | --- |
 | `GET` | `/control/status` | Residents, GPUs, running requests, queue reasons and calibration |
 | `GET` | `/control/models` | Catalog and selected entry |
-| `POST` | `/control/models/load` | Load and select: `{"name":"example"}` |
+| `POST` | `/control/models/load` | Load and select: `{"name":"qwen3.8:27b"}` |
 | `POST` | `/control/models/load-async` | Same request; returns a management job |
-| `POST` | `/control/models/offload` | `{"name":"example","mode":"sleep-1"}` |
-| `POST` | `/control/models/unload` | Stop an idle entry: `{"name":"example"}` |
+| `POST` | `/control/models/offload` | `{"name":"qwen3.8:27b","mode":"sleep-1"}` |
+| `POST` | `/control/models/unload` | Stop an idle entry: `{"name":"qwen3.8:27b"}` |
 | `GET` | `/control/memory` | GPU inventory and saved state estimates |
-| `POST` | `/control/memory/recalibrate` | Reset learned measurements: `{"name":"example"}` |
+| `POST` | `/control/memory/recalibrate` | Reset learned measurements: `{"name":"qwen3.8:27b"}` |
 | `GET` | `/control/jobs/{id}` | Management job status |
 | `GET` | `/backends/images/workflows` | Saved ComfyUI workflows |
 

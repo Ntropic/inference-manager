@@ -1,2 +1,30 @@
 backend_defaults:
-  vllm: {}
+  vllm:
+    vision_device: cpu
+    launch_env:
+      VLLM_KV_CACHE_LAYOUT: HND
+      VLLM_USE_FLASHINFER_SAMPLER: "0"
+    monkey_patches:
+      - sm120
+      - qwen/qwen_mtp_shared_weights        # PR #44644
+      - qwen/qwen_gdn_mtp_bounds            # PRs #50021/#51508
+      - nvfp4/flashinfer_plan_workspace_fence # ours; keep last
+    args:
+      linear-backend: flashinfer_b12x
+      kv-offloading-size: 16
+      kv-transfer-config:
+        kv_load_failure_policy: recompute
+      max-num-seqs: 4
+      max-num-batched-tokens: 2048
+      gpu-memory-utilization: 0.94
+      enable-chunked-prefill: true
+      async-scheduling: true
+      kv-cache-dtype: nvfp4
+      attention-backend: FLASHINFER
+      compilation-config:
+        mode: 3
+        cudagraph_mode: PIECEWISE
+      enable-prefix-caching: true
+      reasoning-parser: qwen3
+      quantization: modelopt
+      language-model-only: true

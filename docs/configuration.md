@@ -39,9 +39,9 @@ each model declares its `backend`. Backend defaults are keyed by backend ID.
 Duplicate model names, backend-default declarations and YAML keys are rejected.
 Edits stay in the file that owns the entry. Keep native YAML and workflows outside
 `models/`; only this dedicated tree is scanned for catalog fragments.
-The bundled `example` uses generic vLLM defaults. The Qwen3.8 NVFP4 fragment scopes
-its SM120 settings to its own entries through YAML anchors; other vLLM models do
-not inherit those settings. Local pruned entries require matching checkpoint paths.
+Shared vLLM defaults live in `models/vllm/models.yaml` under
+`backend_defaults.vllm`. Model fragments inherit them and specify only overrides.
+The shipped defaults target SM120/NVFP4. Local pruned entries require matching checkpoint paths.
 
 ```yaml
 # config.yaml
