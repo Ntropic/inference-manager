@@ -1,0 +1,168 @@
+# Official mixed NVFP4/MXFP8 checkpoint; supported by the pinned 8d5e012ab nightly.
+# https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini
+models:
+  inkling2:mini-nvfp4:
+    backend: vllm
+    load_target: thinkingmachines/Inkling-2-Mini
+    vision_device: null
+    default_variant: standard
+    launch_env:
+      VLLM_KV_CACHE_LAYOUT: NHD
+    args:
+      tensor-parallel-size: 1
+      max-model-len: 262144
+      linear-backend: auto
+      quantization: null
+      attention-backend: null
+      # Inkling2 rejects NVFP4 KV; FP8 is supported only on SM120.
+      kv-cache-dtype: fp8
+      kv-offloading-size: null
+      kv-transfer-config: null
+      compilation-config: null
+      language-model-only: false
+      reasoning-parser: inkling
+      tool-call-parser: inkling
+      enable-auto-tool-choice: true
+    variants:
+      standard:
+        inherit_monkey_patches: false
+        monkey_patches: []
+      dspark:
+        inherit_monkey_patches: false
+        monkey_patches: []
+        args:
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      offload:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+      dspark-offload:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      dspark-offload-sconv-tail:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+          - inkling/sconv_tail
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      dspark-offload-cpu-vision:
+        vision_device: cpu
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+          - inkling/sconv_tail
+          - inkling/cpu_vision
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+
+  inkling2:mini-nvfp4-pruned:
+    backend: vllm
+    load_target: /models/pruned/Inkling-2-Mini-latin-all
+    vision_device: null
+    default_variant: standard
+    launch_env:
+      VLLM_KV_CACHE_LAYOUT: NHD
+    args:
+      tensor-parallel-size: 1
+      max-model-len: 262144
+      linear-backend: auto
+      quantization: null
+      attention-backend: null
+      # Inkling2 rejects NVFP4 KV; FP8 is supported only on SM120.
+      kv-cache-dtype: fp8
+      kv-offloading-size: null
+      kv-transfer-config: null
+      compilation-config: null
+      language-model-only: false
+      reasoning-parser: inkling
+      tool-call-parser: inkling
+      enable-auto-tool-choice: true
+    variants:
+      standard:
+        inherit_monkey_patches: false
+        monkey_patches: []
+      dspark:
+        inherit_monkey_patches: false
+        monkey_patches: []
+        args:
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      offload:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+      dspark-offload:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      dspark-offload-sconv-tail:
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+          - inkling/sconv_tail
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic
+      dspark-offload-cpu-vision:
+        vision_device: cpu
+        inherit_monkey_patches: false
+        monkey_patches:
+          - offloading/stale_shm
+          - inkling/sconv_tail
+          - inkling/cpu_vision
+        args:
+          kv-offloading-size: 16
+          kv-transfer-config:
+            kv_load_failure_policy: recompute
+          speculative-config:
+            method: dspark
+            num_speculative_tokens: 7
+            draft_sample_method: probabilistic

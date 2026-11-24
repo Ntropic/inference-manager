@@ -1,0 +1,2 @@
+[console_scripts]
+inference-manager = inference_manager.cli.main:main

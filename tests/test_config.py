@@ -265,3 +265,35 @@ def test_install_rejects_nested_seed_destination(tmp_path):
     with pytest.raises(ValueError, match="nested"):
         install_config_dir(package, tmp_path / "home", {CONFIG_DIR_ENV: str(target)})
     assert not target.exists()
+
+
+def test_bundled_inkling_profiles_resolve_local_checkpoint_and_offload():
+    from inference_manager.registry import Registry
+
+    config = Path(__file__).resolve().parents[1] / '.inference-manager'
+    registry = Registry(config, Path('/tmp/inkling-cache-test'))
+    official = registry.get_model('inkling2:mini-nvfp4')
+    pruned = registry.get_model('inkling2:mini-nvfp4-pruned')
+    assert pruned['load_target'] == '/models/pruned/Inkling-2-Mini-latin-all'
+    assert pruned['args'] == official['args']
+    for name in ('inkling2:mini-nvfp4', 'inkling2:mini-nvfp4-pruned'):
+        offload = registry.get_model(name + '@offload')
+        assert offload['args']['kv-offloading-size'] == 16
+        assert offload['args']['kv-cache-dtype'] == 'fp8'
+        assert offload['args']['max-model-len'] == 262144
+        assert offload['monkey_patches']
+
+
+def test_inkling_dspark_offload_combines_both_modes():
+    from inference_manager.registry import Registry
+
+    config = Path(__file__).resolve().parents[1] / '.inference-manager'
+    registry = Registry(config, Path('/tmp/inkling-cache-test'))
+    for name in ('inkling2:mini-nvfp4', 'inkling2:mini-nvfp4-pruned'):
+        model = registry.get_model(name + '@dspark-offload')
+        assert model['args']['kv-offloading-size'] == 16
+        assert model['args']['speculative-config'] == {
+            'method': 'dspark', 'num_speculative_tokens': 7,
+            'draft_sample_method': 'probabilistic',
+        }
+        assert model['monkey_patches']

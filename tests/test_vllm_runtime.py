@@ -17,6 +17,22 @@ from inference_manager import runtime as runtime_manager
 from inference_manager.runtime import launch_environment, python_executable
 
 
+def test_sanitizer_uses_only_measured_skip(tmp_path):
+    measured = tmp_path / 'counts'
+    env = {'INFERENCE_MANAGER_COMPUTE_SANITIZER': '1',
+           'INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN': '/bin/true',
+           'INFERENCE_MANAGER_PREFILL_CALIBRATION': str(measured),
+           'INFERENCE_MANAGER_LOG_DIR': str(tmp_path)}
+    assert vllm.wrap_command(['python'], dict(env)) == ['python']
+    ready = Path(str(measured) + '.ready')
+    ready.write_text(json.dumps({'launches': 2, 'calls': [[], []]}))
+    command = vllm.wrap_command(['python'], dict(env))
+    assert command[command.index('--launch-skip') + 1] == '2'
+    ready.write_text(json.dumps({'launches': -1, 'calls': []}))
+    with pytest.raises(RuntimeError, match='invalid measured'):
+        vllm.wrap_command(['python'], dict(env))
+
+
 def test_recipes_have_real_locks_and_keep_sm120_optional():
     default = dependencies.runtime_project({})
     specialized = dependencies.runtime_project({"INFERENCE_MANAGER_VLLM_RECIPE": "sm120"})
@@ -25,13 +41,21 @@ def test_recipes_have_real_locks_and_keep_sm120_optional():
         lock = tomllib.loads((project / "uv.lock").read_text())
         assert manifest["tool"]["uv"]["package"] is False
         packages = {package["name"]: package for package in lock["package"]}
-        assert packages["vllm"]["version"] == "0.28.0"
+        assert packages["vllm"]["version"] == "0.34.0rc1.dev1205+g8d5e012ab"
+        assert packages['flashinfer-python']['version'] == '0.7.4'
         assert packages["vllm"]["wheels"][0]["hash"].startswith("sha256:")
         assert len(packages) > 100
     assert "nvidia-cuda-nvcc" not in dependencies.recipe_versions({})
+    for project in (default, specialized):
+        lock = tomllib.loads((project / "uv.lock").read_text())
+        packages = {item["name"]: item["version"] for item in lock["package"]}
+        assert packages["nvidia-cuda-nvcc"] == "13.0.88"
+        assert packages["nvidia-cuda-crt"] == "13.0.88"
+        assert packages["nvidia-cuda-runtime"] == "13.0.96"
+        assert packages["nvidia-cuda-cccl"] == "13.0.85"
     assert (
         dependencies.recipe_versions({"INFERENCE_MANAGER_VLLM_RECIPE": "sm120"})["torch"]
-        == "2.13.0+cu130"
+        == "2.14.0+cu130"
     )
     with pytest.raises(ValueError, match="RECIPE"):
         dependencies.runtime_project({"INFERENCE_MANAGER_VLLM_RECIPE": "typo"})
@@ -112,9 +136,16 @@ def test_vllm_environment_contains_only_its_runtime_paths(tmp_path):
     assert original["PYTHONPATH"] == "/manager/site-packages"
     sm120 = launch_environment(vllm, tmp_path, {**original, "INFERENCE_MANAGER_VLLM_RECIPE": "sm120"})
     assert sm120["TORCH_CUDA_ARCH_LIST"] == "12.0"
+    configured = launch_environment(vllm, tmp_path, {
+        **original, "INFERENCE_MANAGER_CC": "toolchain/gcc",
+        "INFERENCE_MANAGER_CXX": "toolchain/g++", "CC": "/old/gcc",
+    })
+    assert configured["CC"] == str(tmp_path / "toolchain/gcc")
+    assert configured["CXX"] == configured["CUDAHOSTCXX"] == str(tmp_path / "toolchain/g++")
 
 
-def test_adapter_install_copies_only_package_and_records_recipe(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recipe", ["default", "sm120"])
+def test_adapter_install_copies_only_package_and_records_recipe(tmp_path, monkeypatch, recipe):
     from inference_manager import runtime as runtime_module
 
     package = tmp_path / "manager-site-packages" / "inference_manager"
@@ -127,12 +158,19 @@ def test_adapter_install_copies_only_package_and_records_recipe(tmp_path, monkey
     (cache / "generated.pyc").touch()
     monkeypatch.setattr(runtime_module, "__file__", str(package / "runtime.py"))
     runtime = tmp_path / "runtime"
-    dependencies.install_runtime(runtime, tmp_path / "source", {})
+    toolkit = runtime / "lib/python3.12/site-packages/nvidia/cu13"
+    (toolkit / "lib").mkdir(parents=True)
+    for name in ("libcudart.so.13", "libnvrtc.so.13", "libnvrtc-builtins.so.13.0"):
+        (toolkit / "lib" / name).touch()
+    dependencies.install_runtime(runtime, tmp_path / "source", {"INFERENCE_MANAGER_VLLM_RECIPE": recipe})
+    assert (toolkit / "lib64").resolve() == toolkit / "lib"
+    for name in ("libcudart.so", "libnvrtc.so", "libnvrtc-builtins.so"):
+        assert (toolkit / "lib64" / name).is_file()
     assert (runtime / "adapter/inference_manager/backends/vllm/dependencies.py").is_file()
     assert not (runtime / "adapter/torch.py").exists()
     assert not (runtime / "adapter/inference_manager/__pycache__").exists()
     assert json.loads((runtime / ".inference-manager-vllm.json").read_text()) == {
-        "recipe": "default"
+        "recipe": recipe
     }
 
 
@@ -165,6 +203,47 @@ def test_verification_uses_backend_python_and_never_manager_import_path(
     assert "vllm" in json.loads(captured[0]["command"][-2])
     assert "torch" in json.loads(captured[0]["command"][-1])
     assert f"{package}.backends.vllm" in json.loads(captured[0]["command"][-1])
+
+
+@pytest.mark.parametrize("cuda,home,compile_fails,link_fails", [("13.0", True, False, False), ("13.0", True, True, False), ("13.0", True, False, True), ("13.0", False, False, False), (None, False, False, False)])
+def test_cuda_verification_compiles_headers_and_rejects_broken_toolkits(tmp_path, monkeypatch, cuda, home, compile_fails, link_fails):
+    import importlib
+
+    code = next(value for value in dependencies.verify_runtime.__code__.co_consts
+                if isinstance(value, str) and "import importlib" in value)
+    monkeypatch.setattr(importlib, "import_module", lambda _: SimpleNamespace(version=SimpleNamespace(cuda=cuda, hip="7.0")))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: SimpleNamespace(origin=str(tmp_path / "flashinfer/__init__.py")))
+    monkeypatch.delenv("INFERENCE_MANAGER_VLLM_RECIPE", raising=False)
+    if home:
+        monkeypatch.setenv("CUDA_HOME", str(tmp_path / "toolkit"))
+    else:
+        monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.setenv("CC", "/test/compiler")
+    monkeypatch.setattr(subprocess, "check_output", lambda *_args, **_kwargs: "Cuda compilation tools, release 13.0, V13.0.88")
+    calls = []
+
+    def compile(command, **kwargs):
+        calls.append(command)
+        if "-shared" in command:
+            assert "-lcudart" in command and "-lcuda" in command
+            return SimpleNamespace(returncode=int(link_fails), stdout="", stderr="missing CUDA library")
+        source = Path(command[command.index("-c") + 1]).read_text()
+        assert "CUDART_VERSION / 10" in source and "CUDA_VERSION / 10" in source
+        assert "#include <cuda/std/cmath>" in source
+        assert "-I" + str(tmp_path / "flashinfer/data/cccl/libcudacxx/include") in command
+        assert command[-2:] == ["-ccbin", "/test/compiler"]
+        assert kwargs["timeout"] == 60
+        return SimpleNamespace(returncode=int(compile_fails), stdout="", stderr="mismatched headers")
+
+    monkeypatch.setattr(subprocess, "run", compile)
+    if cuda and (not home or compile_fails or link_fails):
+        with pytest.raises(RuntimeError, match="missing|mismatched headers"):
+            exec(code, {})
+    else:
+        exec(code, {})
+    assert bool(calls) == bool(cuda and home)
+    if cuda and home and not compile_fails:
+        assert len(calls) == 2
 
 
 def test_generation_activation_restores_installed_recipe(tmp_path):
@@ -269,7 +348,7 @@ def test_native_verification_rejects_incompatible_system_toolkit(
     monkeypatch.setattr(
         dependencies, "recipe_versions", lambda _env: {"vllm": "0.28.0"}
     )
-    env = {"CUDA_HOME": str(toolkit), "INFERENCE_MANAGER_CONFIG_DIR": str(tmp_path)}
+    env = {"CUDA_HOME": str(toolkit), "CXX": str(compiler), "INFERENCE_MANAGER_CONFIG_DIR": str(tmp_path)}
 
     if toolkit_version == "13.0":
         runtime_manager._verify(vllm, runtime, tmp_path, env)

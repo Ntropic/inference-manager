@@ -67,7 +67,7 @@ def install_github(url: str, config_dir: Path, *, ref: str | None = None, update
         if receipt.exists() and (previous.get('repository') != repository or not isinstance(previous.get('files'), dict)):
             raise ValueError(f'invalid plugin receipt: {receipt}')
         if update and not previous:
-            raise ValueError(f'plugin is not installed: {repository}; use plugin install first')
+            raise ValueError(f'plugin is not installed: {repository}; use add-plugin first')
         ref = ref if ref is not None else previous.get('ref', 'HEAD') if update else 'HEAD'
         if not isinstance(ref, str) or not ref or ref.startswith('-') or any(char.isspace() for char in ref):
             raise ValueError('--ref must be a Git branch, tag or commit')
@@ -100,7 +100,7 @@ def install_github(url: str, config_dir: Path, *, ref: str | None = None, update
         if not files:
             raise ValueError('repository must contain backends/, monkey_patches/ or models/ files')
         if previous and previous.get('commit') != revision and not update:
-            raise ValueError(f"plugin already installed at {previous.get('commit')}; use plugin update")
+            raise ValueError(f"plugin already installed at {previous.get('commit')}; use add-plugin --update")
         owned_groups = {Path(*path.parts[:2]) for path in owned if path.parts[0] != 'models'}
         for relative in files:
             destination = _plugin_path(config_dir, relative)

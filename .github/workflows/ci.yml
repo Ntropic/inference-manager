@@ -79,8 +79,8 @@ jobs:
 
       - name: Shell checks
         run: |
-          bash -n install-vllm install-llama-cpp completions/inference-manager.bash
-          shellcheck --severity=error install-vllm install-llama-cpp completions/inference-manager.bash
+          bash -n completions/inference-manager.bash
+          shellcheck --severity=error completions/inference-manager.bash
 
       - name: CLI help and completion smoke tests
         run: |

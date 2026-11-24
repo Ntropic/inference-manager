@@ -49,6 +49,29 @@ def patch_requirements(path: Path) -> dict[str, str]:
     return patch_metadata(path)[0]
 
 
+def patch_overrides(path: Path) -> dict[str, str]:
+    """Explicit install overrides must also be declared as runtime requirements."""
+    from .dependencies import combine_requirements
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    values = []
+    for node in ast.parse(path.read_text(encoding='utf-8')).body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id == 'DEPENDENCY_OVERRIDES' for target in targets):
+                values.append(ast.literal_eval(node.value))
+    if not values:
+        return {}
+    if len(values) != 1 or not isinstance(values[0], dict):
+        raise ValueError(f'{path}: DEPENDENCY_OVERRIDES must be one literal mapping')
+    overrides = combine_requirements(values[0])
+    requirements = patch_requirements(path)
+    if any(not wanted or requirements.get(canonicalize_name(Requirement(name).name)) != wanted for name, wanted in overrides.items()):
+        raise ValueError(f'{path}: each dependency override must match its TARGET_PACKAGES requirement')
+    return overrides
+
+
 # audit: purpose=config.validate; effects=pure; role=shared-helper
 def validate_selections(values: object) -> list[str | dict]:
     if not isinstance(values, list):
@@ -239,12 +262,18 @@ def fingerprints(files: Mapping[Path, Path]) -> list[dict[str, str]]:
     digests = {}
     for root in dict.fromkeys(files.values()):
         digest = hashlib.sha256()
-        # ponytail: hash the whole selected bundle; this also covers dynamic helpers/assets.
+        # Hash helpers and assets, but documentation must not invalidate a live model.
         for path in sorted(root.rglob("*")):
+            name = path.name.upper()
             if (
                 not path.is_file()
                 or "__pycache__" in path.parts
                 or path.suffix in {".pyc", ".pyo"}
+                or path.suffix.lower() in {".md", ".rst", ".adoc"}
+                or name in {"LICENSE", "LICENCE", "NOTICE", "COPYING", "AUTHORS", "COPYRIGHT"}
+                or (path.suffix.lower() in {"", ".txt"} and name.startswith(
+                    ("LICENSE-", "LICENCE-", "NOTICE-", "COPYING-", "AUTHORS-")))
+                or name in {"LICENSE.TXT", "LICENCE.TXT", "NOTICE.TXT", "AUTHORS.TXT", "COPYING.TXT"}
             ):
                 continue
             digest.update(path.relative_to(root).as_posix().encode())

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import posixpath
 import secrets
 import signal
@@ -21,6 +22,7 @@ from .backend import BackendError
 from .config import gateway_ports
 from .registry import RegistryError
 from .schemas import merge_args
+from .request_history import RequestHistory
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -471,6 +473,23 @@ async def _relay(request, instance, target, headers, body, binding, plugin):
     admission = service.admission
     downstream = None
     disconnected = False
+    history = getattr(service, "request_history", None)
+    capture = None
+    status = None
+    capture_error = None
+    stream_tail = b""
+    stream_done = False
+    capture_buffer = bytearray()
+    if history and isinstance(body, bytes) and target.split("?", 1)[0] in {
+        "/v1/chat/completions", "/v1/completions", "/v1/responses"
+    }:
+        record = service.admission.record(instance)
+        capture = await asyncio.to_thread(history.call, "begin", body, {
+            "path": target, "instance_id": instance,
+            "model": record.get("name"), "backend": record.get("backend"),
+            "args": {k: v for k, v in record.get("args", {}).items()
+                     if not any(s in k.lower() for s in ("key", "token", "password", "secret"))},
+        })
     try:
         async with request.app[CLIENT].request(
             request.method,
@@ -479,6 +498,8 @@ async def _relay(request, instance, target, headers, body, binding, plugin):
             data=body,
             allow_redirects=False,
         ) as upstream:
+            status = upstream.status
+            is_sse = "text/event-stream" in upstream.headers.get("Content-Type", "")
             if binding:
                 admission.submitted(binding)
             downstream = web.StreamResponse(
@@ -492,6 +513,30 @@ async def _relay(request, instance, target, headers, body, binding, plugin):
                 disconnected = True
             ack = bytearray() if binding and binding.kind == "job" else None
             async for chunk in upstream.content.iter_chunked(65536):
+                if capture is not None:
+                    capture_buffer.extend(chunk)
+                    if len(capture_buffer) >= 65536:
+                        await asyncio.to_thread(history.call, "chunk", capture, bytes(capture_buffer))
+                        capture_buffer.clear()
+                    stream_tail = (stream_tail + chunk)[-131072:]
+                    lines = stream_tail.split(b'\n')
+                    stream_tail = lines.pop()
+                    for line in lines:
+                        if not line.startswith(b'data:'):
+                            continue
+                        data = line[5:].strip()
+                        if data == b'[DONE]':
+                            stream_done = True
+                            continue
+                        try:
+                            event = json.loads(data)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(event, dict):
+                            if event.get('error') or event.get('type') in {'error', 'response.failed'}:
+                                capture_error = "upstream error event; inspect saved response"
+                            if event.get('type') == 'response.completed':
+                                stream_done = True
                 if ack is not None:
                     if len(ack) + len(chunk) > 1024 * 1024:
                         raise BackendError("native submission response exceeds 1 MiB")
@@ -513,21 +558,33 @@ async def _relay(request, instance, target, headers, body, binding, plugin):
                         admission.cancel_requested(binding)
                 else:
                     admission.complete(binding, success=upstream.status < 400)
+            if capture is not None and is_sse and not stream_done:
+                capture_error = capture_error or "upstream stream ended without completion marker"
             if not disconnected:
                 with suppress(ConnectionError, RuntimeError):
                     await downstream.write_eof()
             return downstream
     except aiohttp.ClientConnectorError:
+        capture_error = "backend connection failed"
         if binding:
             admission.complete(binding, success=False)
         raise
-    except Exception:
+    except asyncio.CancelledError:
+        capture_error = "manager relay cancelled; response incomplete"
+        raise
+    except Exception as exc:
+        capture_error = type(exc).__name__
         if binding:
             admission.cancel_requested(binding)
         if downstream is not None and downstream.prepared:
             downstream.force_close()
             return downstream
         raise
+    finally:
+        if capture is not None:
+            if capture_buffer:
+                await asyncio.to_thread(history.call, "chunk", capture, bytes(capture_buffer))
+            await asyncio.to_thread(history.call, "finish", capture, status, capture_error)
 
 
 # audit: purpose=http.route,http.proxy,request.admit; effects=filesystem,network,process,state,unknown; role=entrypoint
@@ -632,6 +689,8 @@ async def _handle(request):
             selector, kind=kind, configuration=configuration
         )
         instance = binding.instance_id
+    elif kind == "observation" and path in {"/metrics", "/health", "/ping", "/version", "/v1/models"}:
+        instance = service.admission.observe(record.get("selector") or selector)
     else:
         instance = instance or await service.admission.ensure(selector)
     try:
@@ -697,6 +756,11 @@ def create_app(service, *, gateway_backend=None) -> web.Application:
 # audit: purpose=http.route,lifecycle.manage; effects=filesystem,network,process,state,terminal,unknown; role=entrypoint
 async def serve(service):
     host = service.env.get("INFERENCE_MANAGER_HOST", "127.0.0.1")
+    if directory := service.env.get("INFERENCE_MANAGER_REQUEST_HISTORY_DIR"):
+        try:
+            service.request_history = RequestHistory(directory)
+        except Exception:
+            logging.exception("Could not initialize request history; inference continues without recording")
     runners = []
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()

@@ -2,10 +2,13 @@ backend_defaults:
   vllm:
     vision_device: cpu
     launch_env:
+      MAX_JOBS: "4"
       VLLM_KV_CACHE_LAYOUT: HND
       VLLM_USE_FLASHINFER_SAMPLER: "0"
     monkey_patches:
-      - sm120
+      - tma_descriptor_bit85
+      - offloading
+      - nvfp4/nvfp4_split_kv                # FlashInfer PR #4993
       - qwen/qwen_mtp_shared_weights        # PR #44644
       - qwen/qwen_gdn_mtp_bounds            # PRs #50021/#51508
       - nvfp4/flashinfer_plan_workspace_fence # ours; keep last

@@ -56,7 +56,10 @@ def test_patch_variants_prefer_specificity_then_revision_and_allow_explicit_file
 
 
 def _require_vllm_028() -> Path:
-    python = ROOT / ".venv/bin/python"
+    configured = os.environ.get('VLLM_TEST_028_PYTHON')
+    if not configured:
+        pytest.skip('set VLLM_TEST_028_PYTHON to a managed vLLM 0.28 interpreter')
+    python = Path(configured)
     if not python.is_file():
         pytest.skip("pinned vLLM environment is unavailable")
     found = subprocess.run(
@@ -160,15 +163,38 @@ def test_apply_last_patches_keep_stable_order(tmp_path, monkeypatch) -> None:
     assert builtins._patch_order == ["first", "last_one", "last_two"]
 
 
-def test_shipped_patch_groups_load() -> None:
-    assert {path.name for path in PATCH_ROOT.iterdir() if path.is_dir() and path.name != "__pycache__"} == {"sm120", "nvfp4", "qwen"}
-    files = patch_files(["sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", "sm120", "nvfp4", "qwen/"], PATCH_ROOT)
-    assert len(files) == 9
+@pytest.mark.parametrize('version,flashinfer', [('0.34.0rc1.dev1205+g8d5e012ab', '0.7.4')])
+def test_shipped_patch_groups_load(version, flashinfer) -> None:
+    from packaging.specifiers import SpecifierSet
+
+    assert {path.name for path in PATCH_ROOT.iterdir() if path.is_dir() and path.name != "__pycache__"} == {"sm120", "nvfp4", "qwen", "inkling", "offloading", "diagnostics", "tma_descriptor_bit85", "compatibility"}
+    files = patch_files(["nvfp4/nvfp4_split_kv", "nvfp4/flashinfer_plan_workspace_fence",
+                         "qwen/", "offloading"], PATCH_ROOT,
+                        installed={'vllm': version, 'flashinfer-python': flashinfer})
+    assert len(files) == 7
     assert set(files.values()) == {PATCH_ROOT}
     for path, root in files.items():
         patch = load_module(path, root)
         assert callable(patch.apply)
-        assert patch.TARGET_PACKAGES["vllm"] == "0.28.0"
+        requirement = patch.TARGET_PACKAGES['vllm']
+        assert version in SpecifierSet(requirement if requirement[0] in '<>=!~' else '==' + requirement)
+
+
+def test_unchanged_patches_have_descriptive_entrypoints():
+    nvfp4 = [str(p.relative_to(PATCH_ROOT)) for p in (PATCH_ROOT / 'nvfp4').iterdir()
+             if p.is_dir() and p.name not in {'b12x_cpasync', 'b12x_pdl_waits'} and any(p.glob('patch_*.py'))]
+    files = patch_files([*nvfp4, 'qwen', 'offloading'], PATCH_ROOT)
+    version_specific = set()
+    for path, root in files.items():
+        if path.parent.name in version_specific:
+            assert path.name == 'patch_v029.py'
+        else:
+            assert path.name != 'patch_v029.py'
+            assert list(path.parent.glob('patch_*.py')) == [path]
+            with pytest.raises(RuntimeError, match='no compatible'):
+                patch_files([str(path.relative_to(root))], root, installed={'vllm': '0.28.0'})
+    fence = next(path for path in files if path.parent.name == 'flashinfer_plan_workspace_fence')
+    assert load_module(fence, PATCH_ROOT).APPLY_LAST is True
 
 
 def test_directory_selection_deduplicates_and_orders_apply_last_globally(
@@ -265,8 +291,7 @@ import native
 
 directory = Path(sys.argv[1])
 patches = [load_module(directory / name, directory) for name in (
-    "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", "qwen/dflash2/patch_dflash2.py",
-    "nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py", "qwen/qwen_mtp_pp2/patch_qwen_mtp_pp2.py"
+    "sm120/_deferred/local_gdn_output.py", "qwen/dflash2/patch_dflash2.py"
 )]
 assert len({patch._rewrite.func for patch in patches}) == 1
 assert "inference_manager" not in sys.modules
@@ -359,6 +384,18 @@ def test_patch_fingerprint_includes_helper_code_and_assets(tmp_path):
     cache.mkdir()
     (cache / "helper.pyc").write_bytes(b"runtime cache")
     assert fingerprint() == original
+    for name in ("README.md", "ATTRIBUTION.md", "LICENSE", "LICENSE-BSD-3-Clause",
+                 "LICENSE-MIT", "AUTHORS", "NOTICE.txt", "notes.rst"):
+        document = directory / name
+        document.write_text("first attribution\n")
+        assert fingerprint() == original
+        document.write_text("updated attribution\n")
+        assert fingerprint() == original
+        document.unlink()
+        assert fingerprint() == original
+    (directory / "kernel_parameters.txt").write_text("runtime asset\n")
+    assert fingerprint() != original
+    (directory / "kernel_parameters.txt").unlink()
     helper.write_text("VALUE = 2\n", encoding="utf-8")
     changed_helper = fingerprint()
     assert changed_helper != original
@@ -370,14 +407,14 @@ def test_patch_conversion_preserves_variants_and_rejects_unknown_aliases(tmp_pat
     from inference_manager.backends.vllm.migration import convert_record_patches
 
     original = {
-        "vllm_patches": ["nvfp4_kv_sm120"],
-        "variants": {"extra": {"monkey_patches": [str(PATCH_ROOT / "patch_nvfp4_xqa_decode.py")]}},
+        "vllm_patches": ["dflash2"],
+        "variants": {"extra": {"monkey_patches": [str(PATCH_ROOT / "patch_dflash2.py")]}},
     }
     converted = convert_record_patches(original, tmp_path)
-    assert converted["monkey_patches"] == [{"paths": ["sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py"]}]
-    assert converted["variants"]["extra"]["monkey_patches"] == [{"paths": ["nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py"]}]
+    assert converted["monkey_patches"] == [{"paths": ["qwen/dflash2/patch_dflash2.py"]}]
+    assert converted["variants"]["extra"]["monkey_patches"] == [{"paths": ["qwen/dflash2/patch_dflash2.py"]}]
     assert convert_record_patches(converted, tmp_path) == converted
-    assert original["vllm_patches"] == ["nvfp4_kv_sm120"]
+    assert original["vllm_patches"] == ["dflash2"]
     grouped = convert_record_patches({"monkey_patches": [str(PATCH_ROOT)]}, tmp_path)
     assert grouped["monkey_patches"] == [{"paths": [
         path.relative_to(PATCH_ROOT).as_posix()
@@ -424,59 +461,36 @@ def test_flashinfer_plan_workspace_patch_fences_only_reuse(monkeypatch) -> None:
         ("record", ("stream", "cuda:0")),
     ]
 
+    class XQADecode:
+        pass
 
-def test_nvfp4_patch_uses_flashinfer_writer_and_exact_nvfp4() -> None:
-    patch = load_module(PATCH_ROOT / "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", PATCH_ROOT)
-    source = Path(patch.__file__).read_text(encoding="utf-8")
+    class XQABuilder(Builder):
+        use_xqa = True
 
-    assert "flashinfer_sm120_prefill.patch" in source
-    assert "disable_split_kv" not in source
-    assert "enable_pdl=(False if " not in source
-    assert "_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping_kernel" in source
-    assert "_C_stable_libtorch.abi3.so" not in source
-
-    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="nvfp4"))
-    module = SimpleNamespace(
-        current_platform=SimpleNamespace(
-            is_device_capability_family=lambda family: family == 120
-        ),
-        get_current_vllm_config_or_none=lambda: config,
-    )
-    assert patch._configured(module) is True
-    config.cache_config.cache_dtype = "nvfp4_4over6"
-    assert patch._configured(module) is False
-
-
-def test_nvfp4_builder_init_selects_native_decode_state() -> None:
-    patch = load_module(PATCH_ROOT / "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", PATCH_ROOT)
-
-    def original_supports(is_prefill=False):
-        return False
-
-    def original_can_use(*_args, **_kwargs):
-        return True
+        def build(self, value):
+            return value
 
     module = SimpleNamespace(
-        supports_trtllm_attention=original_supports,
-        can_use_trtllm_attention=original_can_use,
+        FlashInferMetadataBuilder=XQABuilder, FlashInferTrtllmAPIDecode=XQADecode
     )
-    state = SimpleNamespace()
+    assert patch._install(module, skip_xqa_decode=True)
+    builder = XQABuilder()
+    pure_decode = SimpleNamespace(num_prefills=0, decode=XQADecode())
+    mixed = SimpleNamespace(num_prefills=1, decode=XQADecode())
+    native_decode = SimpleNamespace(num_prefills=0, decode=object())
+    events.clear()
+    for metadata in (mixed, pure_decode, pure_decode, native_decode, pure_decode):
+        assert builder.build(metadata) is metadata
+    assert events == [
+        ("record", ("stream", "cuda:0")),
+        "wait",
+        ("record", ("stream", "cuda:0")),
+        "wait",
+    ]
 
-    with patch._native_fa2_initialization(module, True):
-        assert module.supports_trtllm_attention(is_prefill=True)
-        state.use_trtllm_decode_attention = module.can_use_trtllm_attention(8, 1)
-        state.flashinfer_trtllm_api_decode_kernel = (
-            "XQA" if state.use_trtllm_decode_attention else None
-        )
-        state.use_dedicated_xqa = state.flashinfer_trtllm_api_decode_kernel == "XQA"
-        state.reorder_batch_threshold = 5 if state.use_dedicated_xqa else 1
 
-    assert state.use_trtllm_decode_attention is False
-    assert state.flashinfer_trtllm_api_decode_kernel is None
-    assert state.use_dedicated_xqa is False
-    assert state.reorder_batch_threshold == 1
-    assert module.supports_trtllm_attention is original_supports
-    assert module.can_use_trtllm_attention is original_can_use
+
+
 
 
 def test_dflash_context_kv_projection_and_grouped_norm(tmp_path) -> None:
@@ -721,66 +735,10 @@ assert not torch.cuda.is_initialized()
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_default_and_xqa_patch_stack_offline_smoke(tmp_path) -> None:
-    python = _require_vllm_028()
-    script = r"""
-import torch
-import vllm.third_party.flash_linear_attention.ops.kda as kda
-
-from inference_manager.backends.vllm.patches import apply_patches
-
-apply_patches(
-    [{"paths": [
-        "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py",
-        "qwen/qwen_mtp_shared_weights/patch_qwen_mtp_shared_weights.py",
-        "qwen/qwen_gdn_mtp_bounds/patch_qwen_gdn_mtp_bounds.py",
-        "nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py",
-        "nvfp4/flashinfer_plan_workspace_fence/patch_flashinfer_plan_workspace_fence.py",
-    ]}],
-)
-from vllm.v1.attention.backends.flashinfer import (
-    FlashInferImpl,
-    FlashInferMetadataBuilder,
-)
-from vllm.model_executor.layers.mamba import mamba_utils as copy_utils
-from vllm.third_party.flash_linear_attention.ops import fused_recurrent
-from vllm.v1.worker import mamba_utils as worker_mamba
-
-assert FlashInferImpl._inference_manager_fa2_nvfp4
-assert FlashInferImpl._inference_manager_nvfp4_xqa_decode
-assert FlashInferMetadataBuilder.build._inference_manager_flashinfer_plan_workspace_fence
-assert "self.use_fa2_nvfp4_kv" in FlashInferImpl.__init__._inference_manager_patch_source
-assert "kv_cache_sf=(" in FlashInferImpl.forward._inference_manager_patch_source
-assert worker_mamba.get_conv_copy_spec is copy_utils.get_conv_copy_spec
-assert worker_mamba.get_temporal_copy_spec is copy_utils.get_temporal_copy_spec
-assert (
-    kda.fused_recurrent_gated_delta_rule_fwd_kernel
-    is fused_recurrent.fused_recurrent_gated_delta_rule_fwd_kernel
-)
-assert not torch.cuda.is_initialized()
-"""
-    env = os.environ | {
-        "CUDA_VISIBLE_DEVICES": "",
-        "FLASHINFER_WORKSPACE_BASE": str(tmp_path / "flashinfer"),
-        "HF_HUB_OFFLINE": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONPATH": str(ROOT),
-        "TRANSFORMERS_OFFLINE": "1",
-    }
-    result = subprocess.run(
-        [str(python), "-c", script],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_nvfp4_patch_applies_flashinfer_prefill_backport(tmp_path, monkeypatch) -> None:
-    patch = load_module(PATCH_ROOT / "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", PATCH_ROOT)
+    patch = load_module(PATCH_ROOT / "sm120/_deferred/local_prefill_repack.py", PATCH_ROOT)
     shipped = Path(patch.__file__).with_name("flashinfer_sm120_prefill.patch")
     assert patch._digest(shipped) == patch._FLASHINFER_BACKPORT_SHA256
     assert "repack_fp4_tile_to_bf16" in shipped.read_text(encoding="utf-8")
@@ -813,28 +771,3 @@ def test_nvfp4_patch_applies_flashinfer_prefill_backport(tmp_path, monkeypatch) 
     patch._install_flashinfer_backport(header)
 
     assert patch._digest(header) == patch._FLASHINFER_PREFILL_AFTER_SHA256
-
-
-def test_qwen_mtp_pp2_is_narrow_and_fail_closed() -> None:
-    patch = load_module(PATCH_ROOT / "qwen/qwen_mtp_pp2/patch_qwen_mtp_pp2.py", PATCH_ROOT)
-    source = Path(patch.__file__).read_text(encoding="utf-8")
-    spec = SimpleNamespace(
-        method="mtp",
-        num_speculative_tokens=2,
-        target_parallel_config=SimpleNamespace(
-            pipeline_parallel_size=2, tensor_parallel_size=1
-        ),
-        draft_parallel_config=SimpleNamespace(tensor_parallel_size=1),
-    )
-
-    patch._validate_spec(spec)
-    patch._require_partition({"VLLM_PP_LAYER_PARTITION": "38,26"})
-    with pytest.raises(RuntimeError, match="VLLM_PP_LAYER_PARTITION"):
-        patch._require_partition({})
-    spec.num_speculative_tokens = 3
-    with pytest.raises(RuntimeError, match="MTP2"):
-        patch._validate_spec(spec)
-
-    assert "pipeline_parallel_size=1" in source
-    assert "draft_embed_quant_bits" not in source
-    assert "token_ids[0]" not in source

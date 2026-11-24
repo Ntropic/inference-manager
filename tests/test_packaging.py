@@ -31,7 +31,8 @@ def test_distributions_contain_portable_defaults_plugins_and_manager_metadata(tm
                 "state", "backups", "cache", "hf-cache", "runtimes", "sources",
             ),
         )
-    for name in ("pyproject.toml", "setup.py", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+    assert not (root / "THIRD_PARTY_NOTICES.md").exists()
+    for name in ("pyproject.toml", "setup.py", "README.md", "LICENSE"):
         shutil.copy2(root / name, source / name)
     defaults = source / ".inference-manager"
     assets = {
@@ -41,9 +42,18 @@ def test_distributions_contain_portable_defaults_plugins_and_manager_metadata(tm
     assert {
         Path(".env.example"), Path("config.yaml"),
         Path("models/vllm/models.yaml"), Path("models/vllm/qwen3_8.yaml"),
-        Path("monkey_patches/sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py"),
-        Path("monkey_patches/nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py"),
+        Path("monkey_patches/offloading/stale_shm/patch_stale_shm.py"),
+        Path("monkey_patches/sm120/vllm_pr_59791/patch_vllm_pr_59791.py"),
+        Path("monkey_patches/sm120/vllm_pr_59791/writer.cu"),
+        Path("monkey_patches/sm120/vllm_pr_59791/upstream/LICENSE"),
+        Path("monkey_patches/sm120/vllm_pr_59791/upstream/csrc/libtorch_stable/nvfp4_kv_cache_kernels.cu"),
         Path("monkey_patches/qwen/qwen_mtp_shared_weights/patch_qwen_mtp_shared_weights.py"),
+        Path("monkey_patches/qwen/qwen_mtp_shared_weights/LICENSE"),
+        Path("monkey_patches/qwen/qwen_mtp_shared_weights/ATTRIBUTION.md"),
+        Path("monkey_patches/nvfp4/flashinfer_pr_5176/LICENSE"),
+        Path("monkey_patches/nvfp4/flashinfer_pr_5176/ATTRIBUTION.md"),
+        Path("monkey_patches/tma_descriptor_bit85/LICENSE"),
+        Path("monkey_patches/tma_descriptor_bit85/ATTRIBUTION.md"),
         Path("backends/vllm/pyproject.toml"), Path("backends/vllm/uv.lock"),
         Path("backends/vllm/recipes/sm120/pyproject.toml"),
         Path("backends/vllm/recipes/sm120/uv.lock"),
@@ -82,6 +92,7 @@ def test_distributions_contain_portable_defaults_plugins_and_manager_metadata(tm
     with tarfile.open(sdist) as archive:
         archive.extractall(unpacked, filter="data")
     (release_source,) = unpacked.iterdir()
+    assert not list(release_source.rglob("THIRD_PARTY_NOTICES.md"))
     # Building the wheel from the published source catches incomplete sdists.
     subprocess.run(
         [
@@ -98,14 +109,14 @@ def test_distributions_contain_portable_defaults_plugins_and_manager_metadata(tm
     (wheel,) = output.glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
+        assert not any(name.endswith("THIRD_PARTY_NOTICES.md") for name in names)
         data_root = next(name.partition(".data/")[0] + ".data/data/share/inference-manager/defaults/" for name in names if ".data/" in name)
-        for license_file in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-            expected = (source / license_file).read_bytes()
-            assert (release_source / license_file).read_bytes() == expected
-            (packaged,) = (
-                name for name in names if name.endswith(".dist-info/licenses/" + license_file)
-            )
-            assert archive.read(packaged) == expected
+        expected_license = (source / "LICENSE").read_bytes()
+        assert (release_source / "LICENSE").read_bytes() == expected_license
+        (packaged_license,) = (
+            name for name in names if name.endswith(".dist-info/licenses/LICENSE")
+        )
+        assert archive.read(packaged_license) == expected_license
         for relative, expected in assets.items():
             assert (release_source / ".inference-manager" / relative).read_bytes() == expected, relative
             assert archive.read(data_root + relative.as_posix()) == expected, relative
@@ -136,7 +147,9 @@ def test_distributions_contain_portable_defaults_plugins_and_manager_metadata(tm
         )
         metadata = BytesParser().parsebytes(archive.read(metadata_name))
         assert metadata["Name"] == "inference-manager"
-        assert set(metadata.get_all("License-File", [])) == {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+        assert set(metadata.get_all("License-File", [])) == {"LICENSE"}
+        assert "GNU GENERAL PUBLIC LICENSE" in metadata["License"]
+        assert "Version 3, 29 June 2007" in metadata["License"]
         requirements = metadata.get_all("Requires-Dist", [])
         assert requirements
         assert not any(

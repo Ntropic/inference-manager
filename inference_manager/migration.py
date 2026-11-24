@@ -77,9 +77,10 @@ def _check_destination(config_dir: Path, destination: Path) -> None:
 
 # audit: purpose=config.write; effects=filesystem,state,unknown; role=shared-helper
 def migrate_config(
-    config_dir: Path, *, fresh: bool = False, environment=None, destination: Path | None = None
+    config_dir: Path, *, fresh: bool = False, environment=None, destination: Path | None = None,
+    keep_backup: bool = False,
 ) -> dict[str, Any]:
-    """Validate a staged tree, back up originals, then activate it atomically.
+    """Validate and activate a staged tree, optionally retaining originals.
 
     No runtime is restarted. Unrelated files and legacy patch assets are retained.
     A failed promotion restores every overwritten file and removes new files.
@@ -88,7 +89,7 @@ def migrate_config(
         raise ValueError("configuration relocation requires real directories")
     config_dir = config_dir.resolve()
     if destination is not None and destination.resolve() != config_dir:
-        return _move_config(config_dir, destination.resolve(), environment=environment)
+        return _move_config(config_dir, destination.resolve(), environment=environment, keep_backup=keep_backup)
     target = config_dir / "config.yaml"
     backends = load_backends()
     legacy = config_dir / "models.yaml"
@@ -309,7 +310,7 @@ def migrate_config(
             files.append(stage / "config.yaml")  # Activation always happens last.
         for source in files:
             _check_destination(config_dir, config_dir / source.relative_to(stage))
-        backup_root = config_dir / "backups"
+        backup_root = config_dir / "backups" if keep_backup else stage / "originals"
         if backup_root.is_symlink():
             raise ValueError(f"migration backup directory is a symlink: {backup_root}")
         backup_root.mkdir(exist_ok=True)
@@ -356,7 +357,7 @@ def migrate_config(
                 directory.rmdir()
             except OSError:
                 pass
-        return {"migrated": True, "config": str(target), "backup": str(backup)}
+        return {"migrated": True, "config": str(target), "backup": str(backup) if keep_backup else None}
     except BaseException:
         for destination, previous in reversed(tuple(replaced.items())):
             if previous is None:
@@ -369,7 +370,7 @@ def migrate_config(
 
 
 # audit: purpose=config.write; effects=filesystem,state,unknown; role=internal
-def _move_config(source: Path, target: Path, *, environment=None) -> dict[str, Any]:
+def _move_config(source: Path, target: Path, *, environment=None, keep_backup: bool = False) -> dict[str, Any]:
     """Merge into the canonical home without removing the source before validation."""
     if not source.exists():
         validate_config(config_path(target), environment=environment)
@@ -446,7 +447,7 @@ def _move_config(source: Path, target: Path, *, environment=None) -> dict[str, A
 
     try:
         prepare(source, stage)
-        backup_root = stage / "backups"
+        backup_root = stage / "backups" if keep_backup else work / "originals"
         if backup_root.is_symlink():
             raise ValueError("migration backup directory must not be a symlink")
         backup_root.mkdir(parents=True, exist_ok=True)
@@ -544,7 +545,7 @@ def _move_config(source: Path, target: Path, *, environment=None) -> dict[str, A
         promoted = True
         validate_config(target / "config.yaml", backends=backends, environment=environment)
         source.rename(work / "legacy")
-        return {"migrated": True, "config": str(target / "config.yaml"), "backup": str(target / backup.relative_to(stage))}
+        return {"migrated": True, "config": str(target / "config.yaml"), "backup": str(target / backup.relative_to(stage)) if keep_backup else None}
     except BaseException:
         if promoted:
             shutil.rmtree(target)

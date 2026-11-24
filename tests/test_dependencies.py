@@ -3,10 +3,76 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from inference_manager import dependencies
+
+
+@pytest.mark.parametrize('locked,pin,expected_calls', [
+    ('0.29.0', None, ['0.29.0']), ('0.28.0', None, ['0.28.0']),
+    ('0.27.0', None, ['0.28.0', '0.29.0']),
+    ('0.29.0', '0.28.0', ['0.28.0']), ('0.28.0', '0.29.0', ['0.29.0']),
+    ('0.29.0', '0.30.0', []),
+])
+def test_patch_resolution_prefers_lock_and_skips_conflicting_pins(tmp_path, monkeypatch, locked, pin, expected_calls):
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'pyproject.toml').write_text('[tool.inference-manager]\npackage="vllm"\n')
+    (project / 'uv.lock').write_text(f'[[package]]\nname="vllm"\nversion="{locked}"\n')
+    catalog = []
+    for name in ('first', 'second', 'third'):
+        directory = tmp_path / name
+        directory.mkdir()
+        group = {}
+        for version in ('0.28.0', '0.29.0'):
+            path = directory / f'patch_{version}.py'
+            path.write_text(f'TARGET_PACKAGES = {{"vllm": "{version}"}}\n')
+            group[path] = tmp_path
+        catalog.append((name, group))
+    monkeypatch.setattr(dependencies, 'catalog_patch_groups', lambda *_: catalog)
+    calls = []
+
+    def resolve(plugin, project, destination, env, uv, constraints, origins, *, overrides=None):
+        pins = constraints['vllm'].split(',')
+        assert len(pins) == 1, 'mixed pins must never reach uv'
+        version = pins[0].removeprefix('==')
+        calls.append(version)
+        destination.mkdir()
+        (destination / 'version').write_text(version)
+        return destination, env, {'package': 'vllm', 'requirements': constraints}
+
+    monkeypatch.setattr(dependencies, '_resolve_recipe', resolve)
+    monkeypatch.setattr(dependencies, 'resolved_versions',
+                        lambda candidate, *_: {'vllm': (candidate / 'version').read_text()})
+    env = {'INFERENCE_MANAGER_VLLM_VERSION': pin} if pin else {}
+    args = (SimpleNamespace(NAME='vllm'), project, tmp_path / 'result', tmp_path, env, 'uv')
+    if not expected_calls:
+        with pytest.raises(RuntimeError, match='no compatible patch/backend combination'):
+            dependencies.resolve_recipe(*args)
+        assert calls == []
+        assert not (tmp_path / 'result').exists()
+        return
+    destination, _, metadata = dependencies.resolve_recipe(*args)
+    assert calls == expected_calls
+    assert (destination / 'version').read_text() == expected_calls[-1]
+    assert metadata['requirements'] == {'vllm': '==' + expected_calls[-1]}
+    import shutil
+    shutil.rmtree(destination)
+    offered = []
+    def choose(versions):
+        offered.extend(versions)
+        return versions[-1]
+    destination, _, _ = dependencies.resolve_recipe(*args, choose_version=choose)
+    assert offered == ([pin] if pin else ['0.29.0', '0.28.0'])
+    assert (destination / 'version').read_text() == offered[-1]
+    shutil.rmtree(destination)
+    def cancel(versions):
+        raise SystemExit('cancelled')
+    with pytest.raises(SystemExit, match='cancelled'):
+        dependencies.resolve_recipe(*args, choose_version=cancel)
+    assert not destination.exists()
 
 
 def test_manager_and_tool_groups_share_one_dependency_declaration(tmp_path, monkeypatch):

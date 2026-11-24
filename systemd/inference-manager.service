@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory={root}
+WorkingDirectory={config_dir}
 EnvironmentFile={config_dir}/.env
 Environment="INFERENCE_MANAGER_ROOT={root}"
 Environment="INFERENCE_MANAGER_CONFIG_DIR={config_dir}"

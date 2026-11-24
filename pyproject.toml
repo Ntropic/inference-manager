@@ -22,7 +22,7 @@ dependencies = [
 inference-manager = "inference_manager.cli.main:main"
 
 [tool.setuptools]
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license-files = ["LICENSE"]
 
 [tool.setuptools.packages.find]
 include = ["inference_manager*"]

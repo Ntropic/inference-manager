@@ -9,6 +9,18 @@ and WebSocket routing, request admission, memory profiles, and scheduling.
 Plugins own native arguments, runtime dependencies, installation, CUDA/toolchain
 selection, readiness, request adaptation, and release behavior.
 
+The service and backend children use the persistent configuration directory as
+their working directory, not the installed manager package. Reinstalling the
+manager can replace that package while an older process is still running; children
+must not inherit its deleted directory. Native plugin commands should use resolved
+paths rather than assume the package directory is their working directory.
+
+An optional `info(payload, metrics_text) -> list[str]` hook supplies compact
+backend-specific lines for `inference-manager info`. The manager prints model,
+loaded/API state, engine status and GPU name; vLLM adds GPU KV capacity/occupancy,
+CPU offload configuration and transfer counters. Hooks only format supplied data;
+they must not launch models or perform additional network requests.
+
 One resident collection drives every backend. Selecting an entry does not remove
 other residents. Requests retain an immutable configuration and instance binding
 until actual upstream completion. A pure scheduler reads resource snapshots and
@@ -25,10 +37,10 @@ on backend names in shared code.
 ## GitHub bundles
 
 ```sh
-inference-manager plugin install https://github.com/OWNER/REPOSITORY
-inference-manager plugin install https://github.com/OWNER/REPOSITORY --ref v1.0
-inference-manager plugin update https://github.com/OWNER/REPOSITORY
-inference-manager plugin update
+inference-manager add-plugin https://github.com/OWNER/REPOSITORY
+inference-manager add-plugin https://github.com/OWNER/REPOSITORY --ref v1.0
+inference-manager add-plugin --update https://github.com/OWNER/REPOSITORY
+inference-manager add-plugin --update
 ```
 
 The repository root declares its contents through directory names; no extra
@@ -59,6 +71,13 @@ A model selects patches with paths such as `monkey_patches: [my_bundle]` or
 `[my_bundle/example/patch_default.py]`. Installing patch files alone does not select them;
 imported model fragments retain their declared settings.
 
+Keep upstream attribution with the patch that uses it: preserve copyright and
+license headers, describe adaptations in `ATTRIBUTION.md`, and include the full
+applicable `LICENSE*` texts and any required upstream `NOTICE` or author files.
+These ordinary files are included in source/wheel distributions and copied with
+the patch bundle into the home configuration. License/source documentation does
+not make a deferred or experimental patch an enabled or verified upstream fix.
+
 Installation checks out the requested branch/tag/commit (repository `HEAD` by
 default), validates the merged configuration using the existing plugin/catalog
 validators, then publishes code, patches and model files. Backend validation imports
@@ -70,10 +89,10 @@ The command records the repository URL, exact commit and file hashes under
 `state/plugins/OWNER/REPOSITORY.json`.
 
 Repeating the same commit is idempotent if its installed files are unchanged.
-Use `plugin update URL` for one installed repository, or `plugin update` without
+Use `add-plugin --update URL` for one installed repository, or `add-plugin --update` without
 a URL for every recorded repository in the selected destination. Updates reuse
 the saved ref: branches advance, and fixed commits stay pinned. To change the ref,
-use `plugin update URL --ref REF`; `--ref` requires a URL. Omitting a URL continues
+use `add-plugin --update URL --ref REF`; `--ref` requires a URL. Omitting a URL continues
 past individual failures and exits with a nonzero status if any repository failed.
 
 Updates add new files, replace unchanged owned files, and remove unchanged owned
@@ -177,8 +196,10 @@ The shipped dependency pin and `uv.lock` provide a reproducible baseline, not an
 upgrade ceiling. Installation honors an explicit backend `VERSION` environment
 setting and every configured model/variant's patches. Alternative implementations
 of one patch are alternatives during resolution, not intersected requirements.
-uv resolves the newest stable compatible packages in a copy
-of the recipe, retaining its indexes, dependency constraints and platform rules.
+uv retains compatible locked packages in a copy of the recipe, preserving its
+indexes, dependency constraints and platform rules. Patch alternatives prefer
+the locked backend version; incompatible constraints or explicit version pins
+can require different versions without upgrading unrelated locked packages.
 The original manifest and lock stay unchanged. Direct wheel URLs remain fixed;
 verification checks their installed versions against the same constraints.
 Recipes without this table retain their existing frozen installation behavior.
@@ -415,7 +436,6 @@ vLLM selections use `monkey_patches` in defaults, entries, or variants:
 ```yaml
 monkey_patches:
   - sm120
-  - nvfp4/nvfp4_xqa_decode
   - qwen
 ```
 
@@ -458,6 +478,21 @@ module is imported:
 TARGET_PACKAGES = {"vllm": ">=0.28,<0.29", "torch": ">=2.13,<=2.13.1"}
 PATCH_VERSION = "1"
 ```
+
+An opt-in patch can also declare `DEPENDENCY_OVERRIDES`, a literal mapping
+of package names to version requirements. Each entry must match the same
+entry in `TARGET_PACKAGES`. Include required extras in the override key
+(for example `"nvidia-cutlass-dsl[cu13]": "4.7.1"`); uv replaces upstream
+extras as well as version pins. The installer writes these into the staged
+recipe's `tool.uv.override-dependencies` and records them in `resolution.json`.
+These replace upstream dependency pins, not other patches' compatibility
+requirements or the backend's supported-version policy. Conflicting patch
+requirements still fail. Recipes already declaring overrides require explicit
+merging rather than silent replacement. Overrides affect the backend installation,
+not just the model selecting the patch; install again to apply them.
+This is an explicit compatibility experiment, not proof that an upstream pin
+can safely be ignored. `compatibility/vllm_029_cutedsl_471` is an opt-in example
+for FlashInfer/B12x; it does not include the upstream FA4 revision update.
 
 Selection first filters by all installed package versions, then prefers strictly
 narrower requirements using PEP 440 set containment. An exact version beats a

@@ -7,6 +7,7 @@ import importlib
 import json
 import pkgutil
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
@@ -60,6 +61,7 @@ OPTIONAL_HOOKS = (
     "parse_log",
     "error_excerpt_from_lines",
     "metrics",
+    "info",
     "merge_variant",
     "monitor_line",
     "load_cli_payload",
@@ -196,10 +198,21 @@ def _validate_plugin(plugin: ModuleType) -> None:
 # audit: purpose=catalog.manage; effects=filesystem,state,unknown; role=shared-helper
 def load_backends(
     package: str | ModuleType = "inference_manager.backends",
+    *, refresh: bool = False,
 ) -> dict[str, ModuleType]:
     """Import and validate every public module/package in a backend package."""
 
     parent = importlib.import_module(package) if isinstance(package, str) else package
+    if refresh:
+        importlib.invalidate_caches()
+        for name in list(sys.modules):
+            if name.startswith(parent.__name__ + '.'):
+                del sys.modules[name]
+                child = name[len(parent.__name__) + 1:]
+                if '.' not in child:
+                    parent.__dict__.pop(child, None)
+        if parent.__name__ == __name__:
+            parent.__path__ = [str(backend_directory())]
     paths = getattr(parent, "__path__", None)
     if paths is None:
         raise BackendPluginError(f"{parent.__name__} is not a package")

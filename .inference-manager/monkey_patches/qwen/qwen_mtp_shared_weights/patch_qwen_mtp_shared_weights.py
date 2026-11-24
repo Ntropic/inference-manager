@@ -1,4 +1,4 @@
-"""PR-only runtime port of vLLM #44644 for the pinned 0.28 wheel."""
+"""PR-only runtime port of vLLM #44644 for the supported release."""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -6,13 +6,15 @@ from functools import wraps
 
 
 NAME = "qwen_mtp_shared_weights"
-PATCH_VERSION = "1"
-TARGET_PACKAGES = {"vllm": "0.28.0"}
+PATCH_VERSION = "2"
+TARGET_PACKAGES = {"vllm": "0.34.0rc1.dev1205+g8d5e012ab"}
 
 
 # audit: purpose=patch.apply; effects=state; role=callback
 def apply() -> None:
     import vllm.model_executor.models.qwen3_5_mtp as module
+    from vllm.distributed import get_pp_group
+    from vllm.model_executor.models.utils import PPMissingLayer
 
     cls = module.Qwen3_5MTP
     if getattr(cls, "_inference_manager_shared_weights", False):
@@ -22,7 +24,7 @@ def apply() -> None:
     original_embedding = module.VocabParallelEmbedding
     original_lm_head = module.ParallelLMHead
 
-    class MissingSharedLayer(module.PPMissingLayer):
+    class MissingSharedLayer(PPMissingLayer):
         # audit: purpose=patch.transform; effects=pure; role=callback
         def tie_weights(self, embed_tokens):
             return embed_tokens
@@ -33,7 +35,7 @@ def apply() -> None:
         config = kwargs["vllm_config"].model_config.hf_text_config
         shared = (
             not getattr(config, "mtp_use_dedicated_embeddings", True)
-            and module.get_pp_group().world_size == 1
+            and get_pp_group().world_size == 1
         )
         if shared:
             # ponytail: module-global swap assumes single-threaded model init; add a lock for concurrent loads.

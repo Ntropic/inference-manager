@@ -292,7 +292,22 @@ def test_service_start_selects_configured_default_model(tmp_path, monkeypatch) -
     loads.clear()
     service.start()
 
-    assert loads == [{"name": "selected"}]
+    assert loads == [{"name": "example"}]
+
+
+@pytest.mark.parametrize("autoload,default", [(False, "example"), (True, None)])
+def test_service_start_without_autoload_or_default_stays_unloaded(autoload, default):
+    service = ControlService.__new__(ControlService)
+    service.autoload = autoload
+    service.registry = types.SimpleNamespace(
+        current=lambda: pytest.fail("startup must not restore a saved selection"),
+        default=lambda: (default, {} if default else None),
+    )
+    unloads = []
+    service.backend = types.SimpleNamespace(unload=lambda: unloads.append(True))
+    service.start_load_model = lambda *_: pytest.fail("unexpected startup load")
+    service.start()
+    assert unloads == [True]
 
 
 def test_load_override_forwards_args_to_selected_backend() -> None:

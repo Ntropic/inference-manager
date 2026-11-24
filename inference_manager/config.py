@@ -277,8 +277,14 @@ def install_config_dir(
     package_dir: Path | None = None,
     home: Path | None = None,
     environ: Mapping[str, str] | None = None,
+    *,
+    components: set[str] | None = None,
+    keep_backup: bool = False,
 ) -> Path:
     from .migration import migrate_config
+
+    if components is not None and components - {'backends', 'models', 'monkey_patches'}:
+        raise ValueError('unknown bundled component')
 
     package_dir = package_dir or Path(__file__).resolve().parent
     environ = _canonical_environment(os.environ if environ is None else environ)
@@ -286,7 +292,7 @@ def install_config_dir(
     target = Path(environ.get(CONFIG_DIR_ENV) or home / CONFIG_NAME).expanduser().resolve()
     legacy = home / _LEGACY_CONFIG_NAME
     if target == (home / CONFIG_NAME).resolve() and config_path(legacy).is_file():
-        migrate_config(legacy, destination=target, environment=environ)
+        migrate_config(legacy, destination=target, environment=environ, keep_backup=keep_backup)
     source = shipped_config_dir(package_dir)
     if not config_path(source).is_file():
         raise FileNotFoundError(f"shipped config not found: {source}")
@@ -300,7 +306,9 @@ def install_config_dir(
             "backups", "state", "__pycache__", "hf-cache", "runtimes", "sources",
             "tools", "benchmark-results",
         } and not name.startswith(".migration-")
-            and not (existing and Path(directory) == source and name == "models")]
+            and not (existing and Path(directory) == source and name == "models")
+            and not (components is not None and Path(directory) == source
+                     and name in {'backends', 'models', 'monkey_patches'})]
         for name in files:
             if name == ".env" or name.endswith((".bak", ".pyc", ".pyo")):
                 continue
@@ -318,8 +326,14 @@ def install_config_dir(
         shutil.copy2(example, env_file)
     if env_file.exists():
         env_file.chmod(0o600)
-    if config_path(target).is_file() and not (target / "models").is_dir():
-        migrate_config(target, fresh=not existing, environment=environ)
+    if config_path(target).is_file() and not (target / "models").is_dir() and (
+        components is None or existing or (target / "models.yaml").is_file()
+    ):
+        migrate_config(target, fresh=not existing, environment=environ, keep_backup=keep_backup)
+    if components is not None:
+        from .bundled import update_bundled
+
+        update_bundled(target, source, components, keep_backup=keep_backup)
     (target / "models").mkdir(exist_ok=True)
     (target / "monkey_patches").mkdir(exist_ok=True)
     remove_unused_cache(target, config_environment(target, environ))

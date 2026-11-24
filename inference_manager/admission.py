@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
 import uuid
 from collections import OrderedDict
@@ -216,6 +217,20 @@ class RequestAdmission:
             next(iter(matches), None),
         )
 
+    def observe(self, selector):
+        """Observe a live resident without resolving, loading or resuming anything."""
+        with self.backend._child_lock:
+            matches = [entry for entry in self.backend.residents.values()
+                       if entry.configuration["name"] == selector
+                       and not entry.launching
+                       and entry.state in {"idle", "executing", "offloaded"}]
+            selected = self.backend.selected_instance_id
+            entry = next((entry for entry in matches if entry.instance_id == selected),
+                         next(iter(matches), None))
+            if entry is not None:
+                return entry.instance_id
+        raise self.service.model_not_loaded(selector)
+
     # audit: purpose=lifecycle.ready; effects=state,unknown; role=adapter
     async def _ready_result(self, instance_id, callback):
         if callback is None:
@@ -382,6 +397,10 @@ class RequestAdmission:
                         self.waiting.clear()
                     if self.waiting:
                         epoch = self._resource_epoch
+                        selected_name, selected_record = await asyncio.to_thread(
+                            self.service.registry.current
+                        )
+                        selected_selector = (selected_record or {}).get('selector') or selected_name
                         snapshot = await asyncio.to_thread(self._snapshot)
                         completion = None
                         with self.backend._child_lock:
@@ -402,6 +421,11 @@ class RequestAdmission:
                                     progressed = True
                                 elif decision.action == "infer":
                                     if item["kind"] in {"inference", "job"}:
+                                        if (
+                                            self.backend.selected_instance_id is None
+                                            and selected_selector == item['configuration']['name']
+                                        ):
+                                            self.backend.select_instance(decision.instance_id)
                                         result = self.backend.bind_request(
                                             decision.instance_id,
                                             decision.request_id,
@@ -508,13 +532,17 @@ class RequestAdmission:
         action = transition["action"]
         try:
             if action == "load":
+                timeout = float(transition["configuration"].get("environment", {}).get(
+                    "INFERENCE_MANAGER_STARTUP_TIMEOUT", "3600"))
+                if not math.isfinite(timeout) or timeout < 0:
+                    raise ValueError("INFERENCE_MANAGER_STARTUP_TIMEOUT must be finite and nonnegative (0 disables it)")
                 instance_id = await self.backend.start(transition["configuration"])
                 transition["instance_id"] = instance_id
-                deadline = monotonic() + 3600
+                deadline = monotonic() + timeout if timeout else None
                 while not await self.backend.ready(instance_id):
                     if self.backend.residents[instance_id].state == "failed":
                         raise BackendError("backend failed during startup")
-                    if monotonic() >= deadline:
+                    if deadline is not None and monotonic() >= deadline:
                         raise BackendError("backend readiness timed out")
                     await asyncio.sleep(0.1)
             elif action == "resume":

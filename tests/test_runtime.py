@@ -345,13 +345,13 @@ def test_real_offline_uv_environment_remains_executable_after_activation(tmp_pat
 
 
 @pytest.mark.skipif(shutil.which('uv') is None, reason='uv is not installed')
-def test_real_resolver_upgrades_with_patch_bounds_pins_and_safe_rollback(tmp_path, monkeypatch):
+def test_real_resolver_preserves_lock_with_patch_bounds_pins_and_safe_rollback(tmp_path, monkeypatch):
     from zipfile import ZipFile
     from inference_manager import dependencies
 
     wheels = tmp_path / 'local wheels'
     wheels.mkdir()
-    for package, versions in {'sample_tracing': ('1.0b1',), 'sample_helper': ('1.0', '2.0'), 'sample_engine': ('1.0', '1.1', '2.0', '2.1rc1')}.items():
+    for package, versions in {'sample_extra': ('1.0', '2.0'), 'sample_tracing': ('1.0b1',), 'sample_helper': ('1.0', '2.0'), 'sample_engine': ('1.0', '1.1', '2.0', '2.1rc1')}.items():
         for version in versions:
             with ZipFile(wheels / f'{package}-{version}-py3-none-any.whl', 'w') as archive:
                 metadata = f'Metadata-Version: 2.1\nName: {package}\nVersion: {version}\n'
@@ -366,28 +366,32 @@ def test_real_resolver_upgrades_with_patch_bounds_pins_and_safe_rollback(tmp_pat
     backend.PYTHON_VERSION = sys.executable
     project = Path(backend.__file__).parent
     manifest = project / 'pyproject.toml'
-    manifest.write_text(manifest.read_text().replace('dependencies = []', 'dependencies = ["sample-engine==1.0"]') +
+    manifest.write_text(manifest.read_text().replace('dependencies = []', 'dependencies = ["sample-engine==1.0", "sample-extra==1.0"]') +
                         '\n[tool.inference-manager]\npackage = "sample-engine"\n')
     env = {**os.environ, **environment(tmp_path), 'PATH': os.environ.get('PATH', os.defpath), 'UV_CACHE_DIR': str(tmp_path / 'cache'),
            'UV_OFFLINE': '1', 'UV_NO_INDEX': '1', 'UV_FIND_LINKS': str(wheels)}
     (project / 'uv.lock').unlink()
     subprocess.run([shutil.which('uv'), 'lock', '--project', str(project), '--python', sys.executable], env=env, check=True)
+    # A compatible newer dependency exists, but relaxing a bound must retain its lock.
+    manifest.write_text(manifest.read_text().replace('sample-extra==1.0', 'sample-extra>=1.0'))
     original = {path.name: path.read_bytes() for path in (manifest, project / 'uv.lock')}
     bound = tmp_path / 'patch_bounds.py'
     bound.write_text("TARGET_PACKAGES = {'sample-helper': '<2'}\n")
     monkeypatch.setattr(dependencies, 'catalog_patch_groups', lambda *_: [('example@plain', {bound: tmp_path})])
     first = runtime.install_backend(backend, tmp_path, env)
-    assert first['version'] == '1.1'  # Newest compatible, not the shipped 1.0 pin.
+    assert first['version'] == '1.0'  # Preserve the compatible lock despite newer releases.
+    assert 'sample-extra==1.0' in (Path(first['runtime']) / 'requirements.lock').read_text()
     bound.write_text("TARGET_PACKAGES = {'sample-helper': '>=2'}\n")
     second = runtime.install_backend(backend, tmp_path, env)
     assert second['version'] == '2.0'  # Prerelease 2.1rc1 is excluded.
+    assert 'sample-extra==1.0' in (Path(second['runtime']) / 'requirements.lock').read_text()
     marker = tmp_path / 'data/runtimes/fake/current.json'
     original_marker = marker.read_bytes()
     with pytest.raises(RuntimeError, match='sample-helper'):
         runtime.rollback_backend(backend, tmp_path, env)
     assert marker.read_bytes() == original_marker
     bound.write_text("TARGET_PACKAGES = {'sample-helper': '<2'}\n")
-    assert runtime.rollback_backend(backend, tmp_path, env)['version'] == '1.1'
+    assert runtime.rollback_backend(backend, tmp_path, env)['version'] == '1.0'
     pinned = runtime.install_backend(backend, tmp_path, {**env, 'INFERENCE_MANAGER_FAKE_VERSION': '1.0'})
     assert pinned['version'] == '1.0'
     original_marker = marker.read_bytes()
@@ -408,8 +412,8 @@ def test_real_resolver_upgrades_with_patch_bounds_pins_and_safe_rollback(tmp_pat
         catalog_reads.append(args)
         return [('example@plain', group)]
     monkeypatch.setattr(dependencies, 'catalog_patch_groups', catalog)
-    newest = runtime.install_backend(backend, tmp_path, env)
-    assert newest['version'] == '2.0'
+    retained = runtime.install_backend(backend, tmp_path, env)
+    assert retained['version'] == '1.0'  # A newer patch alternative must not force an upgrade.
     assert len(catalog_reads) == 2  # One snapshot for resolution, one for final verification.
     pinned_variant = runtime.install_backend(backend, tmp_path, {**env, 'INFERENCE_MANAGER_FAKE_VERSION': '1.0'})
     assert pinned_variant['version'] == '1.0'

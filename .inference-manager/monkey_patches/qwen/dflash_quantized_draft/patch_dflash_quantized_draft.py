@@ -12,8 +12,8 @@ import os
 
 
 NAME = "dflash_quantized_draft"
-PATCH_VERSION = "1"
-TARGET_PACKAGES = {"vllm": "0.28.0"}
+PATCH_VERSION = "2"
+TARGET_PACKAGES = {"vllm": "0.34.0rc1.dev1205+g8d5e012ab"}
 _DRAFT_LINEAR_BACKEND_ENV = "INFERENCE_MANAGER_VLLM_DRAFT_LINEAR_BACKEND"
 
 

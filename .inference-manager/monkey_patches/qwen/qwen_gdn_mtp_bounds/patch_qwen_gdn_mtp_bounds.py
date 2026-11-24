@@ -11,8 +11,8 @@ import textwrap
 
 
 NAME = "qwen_gdn_mtp_bounds"
-PATCH_VERSION = "1"
-TARGET_PACKAGES = {"vllm": "0.28.0"}
+PATCH_VERSION = "4"
+TARGET_PACKAGES = {"vllm": "0.34.0rc1.dev1205+g8d5e012ab"}
 
 _FLA_OLD = '''            if IS_SPEC_DECODING:
                 i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
@@ -129,10 +129,16 @@ _TEMPORAL_NEW = '''    tmp_col = src_col + token_bias
 '''
 
 _GDN_OLD = '''        assert num_accepted_tokens is not None
-        num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+        if num_prefills == 0 and num_decodes == 0:
+            num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+        else:
+            num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
 '''
 _GDN_NEW = '''        assert num_accepted_tokens is not None
-        num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+        if num_prefills == 0 and num_decodes == 0:
+            num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+        else:
+            num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
         stale_spec_reqs = num_accepted_tokens == 0
         spec_state_indices_tensor.masked_fill_(
             stale_spec_reqs.unsqueeze(-1), NULL_BLOCK_ID

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 import types
 from pathlib import Path
 
@@ -79,7 +81,8 @@ def test_child_env_strips_manager_secrets_but_keeps_native_vllm_env(
     assert env["VLLM_USE_V1"] == "1"
 
 
-def test_compute_sanitizer_log_is_bounded_and_replaced(tmp_path) -> None:
+@pytest.mark.parametrize("tensor_ops", [None, "0"])
+def test_compute_sanitizer_log_is_bounded_and_replaced(tmp_path, tensor_ops) -> None:
     log = tmp_path / "logs" / "compute-sanitizer.log"
     log.parent.mkdir()
     log.write_text("old", encoding="utf-8")
@@ -91,6 +94,8 @@ def test_compute_sanitizer_log_is_bounded_and_replaced(tmp_path) -> None:
             ["triton_red_fused", "cutlass"]
         ),
     }
+    if tensor_ops is not None:
+        env["INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS"] = tensor_ops
 
     command = wrap_command(["python", "-m", "inference_manager.backends.vllm.entrypoint"], env)
 
@@ -99,15 +104,62 @@ def test_compute_sanitizer_log_is_bounded_and_replaced(tmp_path) -> None:
     assert "INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN" not in env
     assert "INFERENCE_MANAGER_LOG_DIR" not in env
     assert "INFERENCE_MANAGER_COMPUTE_SANITIZER_KERNELS" not in env
+    assert "INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS" not in env
     assert command[:3] == ["/bin/true", "--tool", "memcheck"]
     assert "--padding" not in command
     assert command[command.index("--print-limit") + 1] == "100"
     assert command[command.index("--log-file") + 1] == str(log)
+    assert "--check-api-memory-access" not in command
+    assert "--check-tensor-ops" not in command
     assert [
         command[index + 1]
         for index, item in enumerate(command)
         if item == "--kernel-name"
     ] == ["kernel_substring=triton_red_fused", "kernel_substring=cutlass"]
+
+
+def test_compute_sanitizer_tensor_ops_preserves_previous_logs(tmp_path) -> None:
+    log = tmp_path / "compute-sanitizer.log"
+    log.write_text("earlier evidence", encoding="utf-8")
+    paths = []
+    for _ in range(2):
+        env = {
+            "INFERENCE_MANAGER_COMPUTE_SANITIZER": "1",
+            "INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN": "/bin/true",
+            "INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS": "1",
+            "INFERENCE_MANAGER_COMPUTE_SANITIZER_KERNELS": '["dense_blockscaled_gemm_sm120_b12x"]',
+            "INFERENCE_MANAGER_LOG_DIR": str(tmp_path),
+        }
+        command = wrap_command(["python"], env)
+        assert command[command.index("--check-tensor-ops") + 1] == "yes"
+        assert "INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS" not in env
+        assert command[command.index("--kernel-name") + 1] == (
+            "kernel_substring=dense_blockscaled_gemm_sm120_b12x"
+        )
+        path = Path(command[command.index("--log-file") + 1])
+        assert path.parent == tmp_path
+        assert path.name.startswith("compute-sanitizer.")
+        assert path.name.endswith(f".{os.getpid()}.log")
+        assert path not in paths
+        path.write_text("diagnostic evidence", encoding="utf-8")
+        paths.append(path)
+
+    assert log.read_text(encoding="utf-8") == "earlier evidence"
+    assert all(path.read_text(encoding="utf-8") == "diagnostic evidence" for path in paths)
+
+
+def test_tensor_ops_does_not_enable_compute_sanitizer(tmp_path) -> None:
+    command = ["python", "-m", "inference_manager.backends.vllm.entrypoint"]
+    env = {
+        "INFERENCE_MANAGER_COMPUTE_SANITIZER": "0",
+        "INFERENCE_MANAGER_COMPUTE_SANITIZER_BIN": "/bin/true",
+        "INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS": "1",
+        "INFERENCE_MANAGER_LOG_DIR": str(tmp_path / "unused"),
+    }
+
+    assert wrap_command(command, env) == command
+    assert "INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS" not in env
+    assert not (tmp_path / "unused").exists()
 
 
 def test_invalid_compute_sanitizer_filter_keeps_previous_log(tmp_path) -> None:
@@ -257,6 +309,33 @@ def test_backend_children_start_in_their_own_process_group(monkeypatch) -> None:
         is child
     )
     assert seen["start_new_session"] is True
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows cannot unlink the current directory')
+def test_backend_launch_does_not_inherit_deleted_manager_directory(tmp_path, monkeypatch):
+    stable = tmp_path / 'configuration'
+    stable.mkdir()
+    replaced = tmp_path / 'old-manager-package'
+    replaced.mkdir()
+    plugin = types.SimpleNamespace(build_command=lambda *args, **kwargs: [
+        sys.executable, '-c', 'import os; print(os.getcwd())',
+    ])
+    config = runtime_config(launch_env={
+        'INFERENCE_MANAGER_CONFIG_DIR': str(stable),
+    })
+    monkeypatch.chdir(replaced)
+    replaced.rmdir()  # Model the running service's cwd after uv replaces its package.
+    with pytest.raises(FileNotFoundError):
+        os.getcwd()
+    child = launch_child(config, plugin)
+    try:
+        output, _ = child.communicate(timeout=10)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert child.returncode == 0
+    assert output.strip() == str(stable)
 
 
 def test_stop_child_signals_its_process_group_even_after_parent_exit(

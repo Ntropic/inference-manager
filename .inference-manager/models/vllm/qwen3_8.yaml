@@ -195,15 +195,42 @@ models:
         fim: true
     variants:
       mtp3:
+        launch_env:
+          CUDA_LAUNCH_BLOCKING: '0'
+          INFERENCE_MANAGER_DISABLE_NVFP4_SPLIT_KV: '1'
+          INFERENCE_MANAGER_B12X_TMA_BIT85: '1'
+        inherit_monkey_patches: false
+        monkey_patches:
+          - tma_descriptor_bit85/cutedsl
+          - tma_descriptor_bit85/triton
+          - nvfp4/b12x_cpasync
+          - offloading/stale_shm
+          - nvfp4/nvfp4_split_kv
+          - qwen/qwen_mtp_shared_weights
+          - qwen/qwen_gdn_mtp_bounds
+          - nvfp4/flashinfer_prefill_plan_buffers
+          - nvfp4/flashinfer_plan_workspace_fence
         args:
+          linear-backend: flashinfer_b12x
+          kv-cache-dtype: nvfp4
+          async-scheduling: false
+          no-async-scheduling: true
+          compilation-config:
+            mode: 3
+            cudagraph_mode: PIECEWISE
+          kernel-config:
+            enable_flashinfer_autotune: false
+          kv-offloading-size: null
+          kv-transfer-config: null
           speculative-config:
             method: mtp
             num_speculative_tokens: 3
+          enable-prefix-caching: false
+          no-enable-prefix-caching: true
       dflash2:
         monkey_patches:
           - qwen/dflash2                    # vLLM PRs #53977/#53978/#53979
           - qwen/dflash_quantized_draft     # ours; quantized context-KV projection
-          - qwen/kv_offload_group_trimming  # vLLM PR #52771, lookup subset
         dependencies:
           dflash2:
             source_model: /models/pruned/Qwen3.8-27B-DFlash2-FP8-latin-all

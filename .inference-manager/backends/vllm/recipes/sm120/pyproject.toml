@@ -3,15 +3,11 @@ name = "inference-manager-vllm-sm120-runtime"
 version = "0.1.0"
 requires-python = "==3.12.*"
 dependencies = [
-  "vllm==0.28.0",
-  "torch==2.13.0+cu130",
-  "flashinfer-python==0.6.16.post3",
-  "flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.16.post3/flashinfer_cubin-0.6.16.post3-py3-none-any.whl#sha256=c79fba990aee2a7c7ef64208bb65900e45fe23c3a223f3dfc21eef225f43cba2",
-  "nvidia-cuda-cccl==13.0.85",
-  "nvidia-cuda-crt==13.0.88",
-  "nvidia-cuda-nvcc==13.0.88",
-  "nvidia-cuda-runtime==13.0.96",
-  "nvidia-nvvm==13.0.88",
+  "vllm==0.34.0rc1.dev1205+g8d5e012ab",
+  "torch==2.14.0+cu130",
+  "flashinfer-python==0.7.4",
+  "flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_cubin-0.7.4-py3-none-any.whl",
+  "cuda-toolkit[nvcc,cccl]==13.0.3.0",
   "packaging>=26.3", "pyyaml==6.0.3",
   "requests==2.34.2",
 ]
@@ -26,6 +22,7 @@ url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
+vllm = { url = "https://wheels.vllm.ai/8d5e012ab97fb267da35b23941538f8a523b7fc2/vllm-0.34.0rc1.dev1205%2Bg8d5e012ab-cp38-abi3-manylinux_2_28_x86_64.whl" }
 torch = { index = "pytorch-cu130" }
 
 [tool.inference-manager]

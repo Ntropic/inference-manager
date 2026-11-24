@@ -254,6 +254,8 @@ def launch_child(
     return subprocess.Popen(
         args,
         env=child_env,
+        # A manager reinstall can unlink the running parent's package directory.
+        cwd=child_env.get("INFERENCE_MANAGER_CONFIG_DIR") or config["root"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

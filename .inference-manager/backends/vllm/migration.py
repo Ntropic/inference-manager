@@ -9,8 +9,6 @@ from typing import Any
 
 
 SHIPPED_PATCHES = {
-    "nvfp4_kv_sm120": "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py",
-    "nvfp4_xqa_decode": "nvfp4/nvfp4_xqa_decode/patch_nvfp4_xqa_decode.py",
     "flashinfer_plan_workspace_fence": "nvfp4/flashinfer_plan_workspace_fence/patch_flashinfer_plan_workspace_fence.py",
     **{
         name: f"qwen/{name}/patch_{name}.py"
@@ -22,7 +20,7 @@ SHIPPED_PATCHES = {
 }
 PATCH_LAYOUT = {str(Path(path).parent.parent / Path(path).name): path for path in SHIPPED_PATCHES.values()}
 PATCH_LAYOUT.update({
-    'sm120/flashinfer_sm120_prefill.patch': 'sm120/nvfp4_kv_sm120/flashinfer_sm120_prefill.patch',
+    'sm120/flashinfer_sm120_prefill.patch': 'sm120/_deferred/flashinfer_sm120_prefill.patch',
     'nvfp4/flashinfer_plan_workspace_fence.md': 'nvfp4/flashinfer_plan_workspace_fence/flashinfer_plan_workspace_fence.md',
 })
 

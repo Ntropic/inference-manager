@@ -1,5 +1,5 @@
 # Manager defaults. Backend catalogs and native settings live under backends/.
-default_model: null
+default_model: inkling2:mini-nvfp4-pruned@dspark-offload-cpu-vision
 api_model_switching: true
 autoload: false
 pull_on_load: true

@@ -23,6 +23,62 @@ class TTY(io.StringIO):
         return True
 
 
+def test_reload_requires_confirmation(monkeypatch):
+    calls = []
+    monkeypatch.setitem(CONTROL['cmd_reload'].__globals__, 'request', lambda *a, **kw: {'running': [{}], 'waiting': []})
+    monkeypatch.setitem(CONTROL['cmd_reload'].__globals__, 'restart_user_service', lambda: calls.append('restart'))
+    monkeypatch.setattr(CONTROL['sys'], 'stdin', io.StringIO())
+    with pytest.raises(SystemExit, match='pass --yes'):
+        CONTROL['main'](['reload'])
+    assert calls == []
+    assert CONTROL['main'](['reload', '--yes']) == 0
+    assert calls == ['restart']
+
+
+@pytest.mark.parametrize('status,confirm', [
+    ({'running': [], 'waiting': []}, False),
+    ({'running': [], 'waiting': [{}]}, True),
+    ({'running': [], 'waiting': [], 'residents': [{'active_requests': 1}]}, True),
+    ({}, True),
+    (None, True),
+    (TimeoutError, True),
+])
+def test_reload_checks_pending_work(monkeypatch, status, confirm):
+    calls = []
+    def request(method, path, *, timeout):
+        assert (method, path, timeout) == ('GET', '/control/status', 5)
+        if status is TimeoutError:
+            raise CONTROL['requests'].Timeout('unavailable')
+        return status
+    monkeypatch.setitem(CONTROL['cmd_reload'].__globals__, 'request', request)
+    monkeypatch.setitem(CONTROL['cmd_reload'].__globals__, 'restart_user_service', lambda: calls.append('restart'))
+    monkeypatch.setattr(CONTROL['sys'], 'stdin', io.StringIO())
+    if confirm:
+        with pytest.raises(SystemExit, match='pass --yes'):
+            CONTROL['main'](['reload'])
+        assert calls == []
+    else:
+        assert CONTROL['main'](['reload']) == 0
+        assert calls == ['restart']
+
+
+def test_logs_routes_service_and_kernel(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(CONTROL['subprocess'], 'run', lambda command, **kwargs: calls.append(command) or SimpleNamespace(returncode=0))
+    monkeypatch.setitem(CONTROL['cmd_logs'].__globals__, 'cmd_crash_logs', lambda args: calls.append('kernel') or 0)
+    assert CONTROL['main'](['logs', '-f']) == 0
+    assert calls[-1] == ['journalctl', '--user', '-u', 'inference-manager.service', '-b', '0', '--no-pager', '--follow']
+    assert CONTROL['main'](['logs', '--kernel']) == 0
+    assert calls[-1] == 'kernel'
+    with pytest.raises(SystemExit, match='require --kernel'):
+        CONTROL['main'](['logs', '--at', '2026-09-15'])
+    existing = tmp_path / 'existing.log'
+    existing.write_text('preserve')
+    with pytest.raises(FileExistsError):
+        CONTROL['main'](['logs', '--output', str(existing)])
+    assert existing.read_text() == 'preserve'
+
+
 def test_generic_runtime_verification_does_not_import_gpu_packages(
     tmp_path, monkeypatch
 ) -> None:
@@ -128,7 +184,7 @@ def test_edit_validates_and_backs_up(tmp_path, monkeypatch) -> None:
         lambda path: path.write_text("models: {}\n", encoding="utf-8"),
     )
 
-    assert CONTROL["cmd_edit"](argparse.Namespace()) == 0
+    assert CONTROL["cmd_edit"](argparse.Namespace(backup=True)) == 0
     assert (config / "models.yaml.bak").read_bytes() == original
     assert (config / "models.yaml").read_text(encoding="utf-8") == "models: {}\n"
 
@@ -160,7 +216,7 @@ def test_edit_named_entry_opens_its_fragment_and_preserves_other_files(
     monkeypatch.setitem(globals_, "CONFIG_DIR", tmp_path)
     monkeypatch.setitem(globals_, "run_editor", edit)
     assert CONTROL["cmd_edit"](argparse.Namespace(name="one@fast")) == 0
-    assert fragment.with_suffix(".yaml.bak").read_bytes() == originals[fragment]
+    assert not fragment.with_suffix(".yaml.bak").exists()
     assert b"org/new" in fragment.read_bytes()
     assert root.read_bytes() == originals[root]
     assert other.read_bytes() == originals[other]
@@ -276,77 +332,12 @@ def test_rm_refuses_active_model_before_prompt(monkeypatch) -> None:
         CONTROL["cmd_rm"](argparse.Namespace(name="model"))
 
 
-@pytest.mark.parametrize("interactive", [False, True])
-def test_cleanup_only_removes_stale_yaml_interactively(
-    interactive, tmp_path, monkeypatch
-) -> None:
-    import inference_manager.registry
-
-    config = tmp_path / ".inference-manager"
-    model_config(config)
-    env_file = config / ".env"
-    env_file.write_text("INFERENCE_MANAGER_BACKEND_API_KEY=secret\n", encoding="utf-8")
-    env_file.chmod(0o600)
-    cache = tmp_path / "cache"
-    state = tmp_path / "state"
-    cache.mkdir()
-    state.mkdir()
-    removed = []
-
-    class Registry:
-        def __init__(self, *_args):
-            pass
-
-        def cache_issues(self):
-            return [
-                {
-                    "name": "stale",
-                    "kind": "missing-local-path",
-                    "stale": True,
-                    "action": "remove",
-                }
-            ]
-
-        def remove_model(self, name):
-            removed.append(name)
-
-    globals_ = CONTROL["cmd_cleanup"].__globals__
-    monkeypatch.setattr(inference_manager.registry, "Registry", Registry)
-    monkeypatch.setitem(globals_, "CONFIG_DIR", config)
-    monkeypatch.setitem(
-        globals_,
-        "ENV",
-        {
-            "INFERENCE_MANAGER_BACKEND_API_KEY": "secret",
-            "INFERENCE_MANAGER_HOST": "127.0.0.1",
-            "INFERENCE_MANAGER_HF_CACHE_DIR": str(cache),
-            "INFERENCE_MANAGER_STATE_FILE": str(state / "control-state.json"),
-        },
-    )
-    monkeypatch.setitem(globals_, "validate_models_file", lambda _path: None)
-    monkeypatch.setitem(globals_, "huggingface_token", lambda: "token")
-    monkeypatch.setitem(globals_, "runtime_versions", lambda: {"requests": "1"})
-    monkeypatch.setitem(
-        globals_, "expected_runtime_versions", lambda: {"requests": "1"}
-    )
-    monkeypatch.setitem(globals_, "load_backends", lambda: {})
-    monkeypatch.setitem(globals_, "prompt_yes_no", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        CONTROL["subprocess"],
-        "run",
-        lambda *_args, **_kwargs: SimpleNamespace(returncode=1),
-    )
-    monkeypatch.setattr(
-        CONTROL["sys"], "stdin", TTY() if interactive else io.StringIO()
-    )
-
-    assert CONTROL["cmd_cleanup"](argparse.Namespace()) == 1
-    assert removed == (["stale"] if interactive else [])
 
 
 def test_help_version_and_completion_are_parser_driven(capsys) -> None:
     parser = CONTROL["build_parser"]()
     commands = CONTROL["_subparser_choices"](parser)
+    assert not {'rollback', 'cleanup', 'current', 'memory', 'overhead', 'crash-logs', 'plugin', 'completion'} & commands.keys()
     top_level = CONTROL["completion_candidates"]([""])
     assert set(commands) < set(top_level)
     assert CONTROL["completion_candidates"](["--"]) == ["--help", "--version"]
@@ -358,17 +349,17 @@ def test_help_version_and_completion_are_parser_driven(capsys) -> None:
     assert CONTROL["completion_candidates"](["load", "--"]) == [
         option for option in load_options if option.startswith("--")
     ]
-    assert CONTROL["completion_candidates"](["completion", ""]) == ["bash"]
+    assert CONTROL["completion_candidates"](["add-completions", ""]) == ["bash"]
     assert CONTROL["completion_candidates"](["eval", ""]) == [
         "livecodebench",
         "terminal-bench",
     ]
     help_text = parser.format_help()
     for heading in (
-        "Setup:",
+        "Manager and setup:",
         "Models:",
-        "Monitoring/Diagnostics:",
-        "Profiling/Benchmarking:",
+        "Information and monitoring:",
+        "Benchmarks and profiling:",
     ):
         assert heading in help_text
 
@@ -388,7 +379,7 @@ def test_bashrc_setup_is_idempotent(tmp_path) -> None:
 
     text = bashrc.read_text(encoding="utf-8")
     assert text.count(CONTROL["BASHRC_START"]) == 1
-    assert text.count("source <(inference-manager completion bash)") == 1
+    assert text.count("source <(inference-manager add-completions bash)") == 1
     assert "export KEEP=yes" in text
     assert str(ROOT) not in text
 
@@ -400,7 +391,33 @@ def test_bashrc_completion_does_not_add_missing_path(tmp_path) -> None:
 
     text = bashrc.read_text(encoding="utf-8")
     assert ".local/bin" not in text
-    assert "inference-manager completion bash" in text
+    assert "inference-manager add-completions bash" in text
+
+
+def test_bashrc_merges_old_and_new_installer_blocks(tmp_path):
+    path = tmp_path / '.bashrc'
+    original = (
+        'export KEEP=yes\n'
+        '# llm-control installer: start\n'
+        'export PATH="$HOME/.local/bin:$PATH"\n'
+        'source <(llm-control completion bash)\n'
+        '# llm-control installer: end\n'
+        'alias keep=true\n'
+        '# inference-manager installer: start\n'
+        'source <(inference-manager completion bash)\n'
+        '# inference-manager installer: end\n'
+    )
+    path.write_text(original)
+    assert CONTROL['BASHRC_PATTERN'].sub('', original) == 'export KEEP=yes\nalias keep=true\n'
+    CONTROL['configure_bashrc'](path, add_path=False, completion=False)
+    updated = path.read_text()
+    assert 'llm-control' not in updated
+    assert 'inference-manager completion bash' not in updated
+    assert updated.count('source <(inference-manager add-completions bash)') == 1
+    assert '$HOME/.local/bin' in updated
+    assert 'export KEEP=yes\nalias keep=true\n' in updated
+    CONTROL['configure_bashrc'](path, add_path=False, completion=False)
+    assert path.read_text() == updated
 
 
 def test_install_selector_shows_status_and_validates_backends(
@@ -472,9 +489,7 @@ def test_install_selector_shows_status_and_validates_backends(
     assert "Torch 2.13.0+cu130" in choices["vllm"].title
     assert "b10451 (10bf611)" in choices["llama.cpp"].title
     assert "installed" in choices["service"].title
-    assert captured["validate"]([]) == "Select at least one backend."
-    assert captured["validate"](["service"]) == "Select at least one backend."
-    assert captured["validate"](["llama.cpp"]) is True
+    assert "validate" not in captured  # Updating bundled files alone is a complete install.
 
 
 def test_bash_completion_preserves_colon_model_prefix(tmp_path) -> None:

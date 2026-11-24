@@ -271,9 +271,7 @@ class ControlService:
         if not getattr(self, "autoload", True):
             self.backend.unload()
             return
-        name, record = self.registry.current()
-        if record is None:
-            name, _record = self.registry.default()
+        name, _record = self.registry.default()
         if name is None:
             self.backend.unload()
             return

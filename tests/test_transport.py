@@ -51,6 +51,10 @@ class Admission:
         self.events.append(("ensure", selector))
         return selector
 
+    def observe(self, selector):
+        self.events.append(("observe", selector))
+        return selector
+
     def configuration(self, instance):
         return {
             "name": instance,
@@ -141,6 +145,8 @@ async def transport():
                 state.sockets -= 1
             return socket
         body = await request.read()
+        if request.path == '/v1/chat/completions' and hasattr(state, 'capture_response'):
+            return web.Response(body=state.capture_response, content_type='text/event-stream')
         state.requests.append(
             (request.method, request.rel_url.raw_path_qs, dict(request.headers), body)
         )
@@ -266,6 +272,39 @@ async def transport():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize('path', ['/metrics', '/health', '/ping', '/version', '/v1/models'])
+async def test_monitoring_routes_observe_without_loading(transport, monkeypatch, path):
+    service, state, client, manager, _ = transport
+    from unittest.mock import AsyncMock
+    from inference_manager.app import ControlService
+    ensure = AsyncMock(side_effect=AssertionError('monitoring must not load'))
+    monkeypatch.setattr(service.admission, 'ensure', ensure)
+    async with client.get(manager + '/backends/text' + path) as response:
+        assert response.status == 200
+        await response.read()
+    assert ('observe', 'text') in service.admission.events
+    def missing(selector):
+        raise ControlService.model_not_loaded(selector)
+    monkeypatch.setattr(service.admission, 'observe', missing)
+    async with client.get(manager + '/backends/text' + path) as response:
+        assert response.status == 409
+    ensure.assert_not_awaited()
+    assert not service.admission.owned
+
+
+@pytest.mark.anyio
+async def test_monitoring_routes_resolve_default_variant(transport, monkeypatch):
+    service, _state, client, manager, _ = transport
+    original = service.registry.get_model
+    monkeypatch.setattr(service.registry, 'get_model', lambda name: {
+        **original(name), 'selector': 'text@standard'
+    })
+    async with client.get(manager + '/backends/text/metrics') as response:
+        assert response.status == 200
+    assert ('observe', 'text@standard') in service.admission.events
+
+
+@pytest.mark.anyio
 async def test_catalog_controls_and_profile_defaults(transport):
     service, _state, client, manager, _ = transport
     async with client.get(manager + "/v1/models") as response:
@@ -306,6 +345,28 @@ async def test_catalog_controls_and_profile_defaults(transport):
         }
     assert service.admission.events[-1] == ("completed", "text")
     assert not service.admission.owned
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('stream, frozen', [
+    (b'data: {"choices":[],"usage":{"prompt_tokens":42}}\n\ndata: [DONE]\n\n', False),
+    (b'data: {"error":{"message":"engine died"}}\n\ndata: [DONE]\n\n', True),
+    (b'data: {"choices":[]}\n\n', True),
+])
+async def test_request_history_records_forwarded_bytes_and_freezes(transport, tmp_path, stream, frozen):
+    from inference_manager.request_history import RequestHistory
+    service, state, client, manager, _ = transport
+    h = service.request_history = RequestHistory(tmp_path)
+    state.capture_response = stream
+    async with client.post(manager + '/v1/chat/completions', json={'model': 'text:precise'}) as response:
+        assert await response.read() == stream
+    await service.admission.close()
+    row = h.db.execute('SELECT request,metadata,status FROM requests').fetchone()
+    assert json.loads(row[0]) == {'model': 'text', 'temperature': 0.3, 'top_p': 0.9}
+    assert 'native-secret' not in row[1]
+    assert row[2] == 200
+    assert b''.join(r[0] for r in h.db.execute('SELECT data FROM chunks ORDER BY id')) == stream
+    assert bool(h.db.execute('SELECT * FROM state').fetchone()) is frozen
 
 
 @pytest.mark.anyio

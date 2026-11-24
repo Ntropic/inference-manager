@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import yaml
@@ -52,9 +53,9 @@ from inference_manager.config import (
 
 
 # audit: purpose=http.request; effects=network; role=adapter
-def request(method: str, path: str, payload: dict | None = None) -> dict:
+def request(method: str, path: str, payload: dict | None = None, *, timeout: float = 300) -> dict:
     try:
-        response = public_request(method, path, env=ENV, json=payload, timeout=300)
+        response = public_request(method, path, env=ENV, json=payload, timeout=timeout)
     except requests.HTTPError as exc:
         detail = exc.response.text.strip() if exc.response is not None else ""
         raise SystemExit(f"request failed: {detail or str(exc)}") from exc
@@ -130,9 +131,10 @@ def cmd_memory(args: argparse.Namespace) -> int:
 
 
 # audit: purpose=http.request; effects=network; role=internal
-def read_backend_metrics() -> str:
+def read_backend_metrics(selector: str | None = None) -> str:
     try:
-        return public_request("GET", "/metrics", env=ENV, timeout=5).text
+        path = f"/backends/{quote(selector, safe='')}/metrics" if selector else "/metrics"
+        return public_request("GET", path, env=ENV, timeout=5).text
     except requests.RequestException:
         return ""
 
@@ -146,6 +148,26 @@ def _float(value: object) -> float | None:
 
 
 # audit: purpose=ui.format; effects=pure; role=internal
+def readable_info(value, devices: list[dict]):
+    names = {}
+    for index, device in enumerate(devices):
+        if device.get('uuid') and device.get('name'):
+            name = device['name']
+            if sum(other.get('name') == name for other in devices) > 1:
+                name += f" (GPU {device.get('index', index)})"
+            names[device['uuid']] = name
+
+    def readable(item):
+        if isinstance(item, dict):
+            return {names.get(key, key): readable(value) for key, value in item.items()
+                    if key not in {'instance_id', 'request_id', 'identity'}}
+        if isinstance(item, (list, tuple)):
+            return [readable(value) for value in item]
+        return names.get(item, item) if isinstance(item, str) else item
+
+    return readable(value)
+
+
 def format_status(payload: dict) -> list[str]:
     residents = payload.get("residents", [])
     waiting = payload.get("waiting", [])
@@ -167,36 +189,62 @@ def format_status(payload: dict) -> list[str]:
         ) or "unknown"
         mode = f" ({resident['offload_mode']})" if resident.get("offload_mode") else ""
         lines.extend([
-            f"{resident['model']} [{resident['instance_id']}] {resident['backend']}: {resident['state']}{mode}",
+            f"{resident['model']} {resident['backend']}: {resident['state']}{mode}",
             f"  GPU: {gpu} | Running: {resident.get('active_requests', 0)} | Calibration: {calibrated}",
         ])
         if missing := calibration.get("missing_states"):
             lines.append("  Missing measurements: " + ", ".join(missing))
     for item in running:
-        lines.append(f"Running {item['request_id']}: {item['name']} ({item['kind']})")
+        lines.append(f"Running: {item['name']} ({item['kind']})")
     for item in waiting:
-        lines.append(f"Queued {item['request_id']}: {item['name']} ({item['kind']}): {item.get('reason') or 'waiting for resources'}")
+        lines.append(f"Queued: {item['name']} ({item['kind']}): {item.get('reason') or 'waiting for resources'}")
     return lines
 
 
 # audit: purpose=state.observe; effects=network,terminal; role=entrypoint
 def cmd_info(args: argparse.Namespace) -> int:
+    if getattr(args, 'watch', False) and any((getattr(args, 'current', False), getattr(args, 'memory', None) is not None, getattr(args, 'recalibrate', None), getattr(args, 'overhead', False))):
+        raise SystemExit('--watch is only supported for the default status view')
+    if getattr(args, 'current', False):
+        return cmd_current(args)
+    if getattr(args, 'memory', None) is not None or getattr(args, 'recalibrate', None):
+        args.names = args.memory or []
+        return cmd_memory(args)
+    if getattr(args, 'overhead', False):
+        return cmd_overhead(args)
     interval = getattr(args, "interval", 1.0)
     if not math.isfinite(interval) or interval <= 0:
         raise SystemExit("--interval must be a positive finite number")
     watch = getattr(args, "watch", False)
     try:
         while True:
-            payload = request("GET", "/control/status")
+            payload = request("GET", "/control/models/current", timeout=5)
             if watch and sys.stdout.isatty():
                 print("\033[H\033[2J", end="")
-            print(json.dumps(payload, indent=2) if getattr(args, "json", False)
-                  else "\n".join(format_status(payload)), flush=True)
+            if getattr(args, "json", False):
+                print(json.dumps(payload, indent=2), flush=True)
+            else:
+                record = payload.get('record') or {}
+                launch = payload.get('backend_launch_status') or {}
+                print(f"Model: {payload.get('selected_model') or 'none'}", flush=True)
+                print(f"Loaded: {payload.get('loaded_model') or 'none'}", flush=True)
+                print(f"Backend: {record.get('backend', 'unknown')} — engine {payload.get('backend_status', 'unknown')}", flush=True)
+                devices = (launch.get('gpu_memory') or {}).get('devices', [])
+                selected = (launch.get('gpu_memory') or {}).get('selected_uuids', [])
+                names = [device['name'] for device in devices if device.get('name')
+                         and (not selected or device.get('uuid') in selected)]
+                if names:
+                    print('GPU: ' + ', '.join(names), flush=True)
+                backend = load_backends().get(record.get('backend'))
+                if hook := getattr(backend, 'info', None):
+                    print('\n'.join(hook(payload, read_backend_metrics(record.get('selector')))), flush=True)
             if not watch:
                 return 0
             time.sleep(interval)
     except KeyboardInterrupt:
         return 0
+    except requests.RequestException as exc:
+        raise SystemExit(f"status request failed: {exc}") from exc
 
 
 KERNEL_RELEVANT_RE = re.compile(
@@ -221,11 +269,15 @@ def format_monitor_line(
     cpu_pin = (
         f"{cpu_pin_usage * 100:12.1f}" if cpu_pin_usage is not None else f"{'-':>12}"
     )
+    prefix_hit = (
+        f"{float(values['prefix_hit']):12.1f}"
+        if values.get('prefix_hit') is not None else f"{'-':>12}"
+    )
     return (
         f"{values['time']:<8} │ {float(values['prefill']):13.1f} │ "
         f"{float(values['generation']):16.1f} │ {values['active']:>6} │ "
         f"{values['queued']:>6} │ {float(values['gpu_kv_usage']):13.1f} │ "
-        f"{float(values['prefix_hit']):12.1f} │ {cpu_pin}"
+        f"{prefix_hit} │ {cpu_pin}"
     )
 
 
@@ -268,7 +320,7 @@ def cmd_monitor(_: argparse.Namespace) -> int:
             model = record.get("name") or current.get("active_model") or ""
             parse_metrics = getattr(plugin, "metrics", None)
             snapshot = (
-                parse_metrics(read_backend_metrics(), str(model))
+                parse_metrics(read_backend_metrics(record.get('selector')), str(model))
                 if parse_metrics
                 else {}
             )
@@ -409,6 +461,22 @@ def _run_privileged_journal(arguments: list[str]) -> str:
 
 
 # audit: purpose=process.observe,state.write; effects=filesystem,process,terminal; role=entrypoint
+def cmd_logs(args: argparse.Namespace) -> int:
+    if args.kernel:
+        if args.follow:
+            raise SystemExit('--follow is only supported for service logs')
+        return cmd_crash_logs(args)
+    if args.at or args.before != 180 or args.after != 30:
+        raise SystemExit('--at, --before and --after require --kernel')
+    command = ['journalctl', '--user', '-u', 'inference-manager.service', '-b', str(args.boot), '--no-pager']
+    if args.follow:
+        command.append('--follow')
+    if args.output:
+        with args.output.open('x', encoding='utf-8') as output:
+            return subprocess.run(command, stdout=output).returncode
+    return subprocess.run(command).returncode
+
+
 def cmd_crash_logs(args: argparse.Namespace) -> int:
     center = _event_time(args.at)
     since = (
@@ -747,12 +815,8 @@ def local_bin_configured(
     )
 
 
-# audit: purpose=ui.prompt; effects=filesystem,process,state,terminal,unknown; role=internal
-def select_install_actions(
-    backends: dict[str, object] | None = None,
-    config_dir: Path | None = None,
-    env: dict[str, str] | None = None,
-) -> set[str]:
+# audit: purpose=ui.prompt; effects=state; role=internal
+def installer_ui():
     try:
         import questionary
     except ModuleNotFoundError as exc:
@@ -761,6 +825,43 @@ def select_install_actions(
     # ponytail: Questionary 2.1.1 has no public checkbox-symbol option.
     questionary.prompts.common.INDICATOR_UNSELECTED = "[ ]"
     questionary.prompts.common.INDICATOR_SELECTED = "[x]"
+    return questionary
+
+
+# audit: purpose=ui.prompt; effects=filesystem,process,state,terminal,unknown; role=internal
+def select_bundled_updates(defaults: set[str]) -> set[str]:
+    questionary = installer_ui()
+
+    selected = questionary.checkbox(
+        "1/2 — Update bundled configuration (custom additions remain)",
+        choices=[questionary.Choice(label, value, checked=value in defaults) for value, label in (
+            ('backends', 'Backends — update bundled code, recipes and locks'),
+            ('models', 'Models — update bundled names and defaults; keep custom names'),
+            ('monkey_patches', 'Monkey patches — update bundled patches; keep custom patches'),
+            ('backup', 'Keep a backup of replaced configuration files (optional)'),
+        )],
+        instruction="(Up/Down move, Space toggle, Enter accept)",
+    ).ask()
+    if selected is None:
+        raise SystemExit("install cancelled before configuration updates")
+    return set(selected)
+
+
+# audit: purpose=cli.dispatch; effects=state; role=internal
+def add_bundled_install_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--backup', action='store_true', help='keep configuration backups (default: off)')
+    for name in ('backends', 'models', 'patches'):
+        parser.add_argument(f'--copy-{name}', action=argparse.BooleanOptionalAction, default=True,
+                            help=f'update bundled {name}, preserving custom additions (default: on)')
+
+
+# audit: purpose=ui.prompt; effects=filesystem,process,state,terminal,unknown; role=internal
+def select_install_actions(
+    backends: dict[str, object] | None = None,
+    config_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> set[str]:
+    questionary = installer_ui()
 
     backends = load_backends() if backends is None else backends
     config_dir = CONFIG_DIR if config_dir is None else config_dir
@@ -773,7 +874,7 @@ def select_install_actions(
     link_conflict = command.exists() and not command.is_symlink()
     bashrc = Path.home() / ".bashrc"
     bashrc_text = bashrc.read_text(encoding="utf-8") if bashrc.is_file() else ""
-    completion_installed = "inference-manager completion bash" in bashrc_text
+    completion_installed = any(command in bashrc_text for command in ("inference-manager completion bash", "inference-manager add-completions bash"))
     service_installed = (
         Path.home() / ".config" / "systemd" / "user" / "inference-manager.service"
     ).is_file()
@@ -825,12 +926,9 @@ def select_install_actions(
     elif not (ROOT / "inference-manager").is_file():
         choices = [choice for choice in choices if choice.value != "link"]
     selected = questionary.checkbox(
-        "Select install actions",
+        "2/2 — Select backend installations and integrations (optional)",
         choices=choices,
         instruction="(Up/Down move, Space toggle, Enter accept)",
-        validate=lambda values: (
-            bool(set(backends) & set(values)) or "Select at least one backend."
-        ),
     ).ask()
     if selected is None:
         raise SystemExit("install aborted")
@@ -850,6 +948,10 @@ def install_command_link() -> Path:
 
 BASHRC_START = "# inference-manager installer: start"
 BASHRC_END = "# inference-manager installer: end"
+BASHRC_PATTERN = re.compile(
+    r"^# (?P<command>inference-manager|llm-control) installer: start\n"
+    r".*?^# (?P=command) installer: end(?:\n|$)", re.MULTILINE | re.DOTALL
+)
 
 
 # audit: purpose=config.write; effects=filesystem; role=internal
@@ -861,12 +963,12 @@ def configure_bashrc(
 ) -> None:
     path = path or Path.home() / ".bashrc"
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    pattern = re.compile(
-        rf"\n?{re.escape(BASHRC_START)}.*?{re.escape(BASHRC_END)}\n?", re.DOTALL
-    )
-    if match := pattern.search(text):
+    for match in BASHRC_PATTERN.finditer(text):
         add_path = add_path or ".local/bin" in match.group()
-        completion = completion or "inference-manager completion bash" in match.group()
+        completion = completion or any(command in match.group() for command in (
+            "llm-control completion bash", "inference-manager completion bash",
+            "inference-manager add-completions bash",
+        ))
     block = [BASHRC_START]
     if add_path:
         block.append(
@@ -874,9 +976,9 @@ def configure_bashrc(
             'export PATH="$HOME/.local/bin:$PATH" ;; esac'
         )
     if completion:
-        block.append("source <(inference-manager completion bash)")
+        block.append("source <(inference-manager add-completions bash)")
     block.append(BASHRC_END)
-    text = pattern.sub("\n", text).rstrip() + "\n\n" + "\n".join(block) + "\n"
+    text = BASHRC_PATTERN.sub("", text).rstrip() + "\n\n" + "\n".join(block) + "\n"
     path.write_text(text.lstrip("\n"), encoding="utf-8")
 
 
@@ -888,7 +990,7 @@ def systemd_quote(value: str | Path) -> str:
 # audit: purpose=config.resolve; effects=filesystem; role=internal
 def render_systemd_service(config_dir: Path, env: dict[str, str]) -> str:
     python = Path(sys.executable)
-    status = resolve_path(config_dir, env["INFERENCE_MANAGER_STATUS_FILE"])
+    status = resolve_path(config_dir, env.get("INFERENCE_MANAGER_STATUS_FILE", "state/backend-status.json"))
     cache = huggingface_cache_dir(config_dir, env)
     cc = (
         resolve_path(config_dir, env["INFERENCE_MANAGER_CC"])
@@ -939,29 +1041,123 @@ def restart_user_service() -> None:
     )
 
 
+def cmd_reload(args: argparse.Namespace) -> int:
+    if not args.yes:
+        try:
+            status = request('GET', '/control/status', timeout=5)
+            idle = (
+                isinstance(status, dict)
+                and status.get('running') == []
+                and status.get('waiting') == []
+                and not any(resident.get('active_requests', 0) for resident in status.get('residents', []))
+            )
+            prompt = 'Restart the manager and interrupt running or queued requests? [y/N] '
+        except (requests.RequestException, SystemExit, ValueError, TypeError, AttributeError):
+            idle = False
+            prompt = 'Request status unavailable. Restart the manager anyway? [y/N] '
+        if not idle:
+            if not sys.stdin.isatty():
+                raise SystemExit('reload may interrupt requests; pass --yes to confirm')
+            if input(prompt).strip().lower() not in ('y', 'yes'):
+                return 0
+    restart_user_service()
+    return 0
+
+
+# audit: purpose=runtime.install; effects=filesystem,process,terminal; role=entrypoint
+def cmd_uninstall(_: argparse.Namespace) -> int:
+    """Remove manager integrations; package managers own package removal."""
+    service = user_service_path()
+    if service.exists() or service.is_symlink():
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", "inference-manager.service"],
+            check=True,
+        )
+        service.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    command = Path.home() / ".local/bin/inference-manager"
+    if command.is_symlink() and command.resolve() == (ROOT / "inference-manager").resolve():
+        command.unlink()
+    bashrc = Path.home() / ".bashrc"
+    if bashrc.is_file():
+        original = bashrc.read_text(encoding="utf-8")
+        updated = BASHRC_PATTERN.sub("", original)
+        if updated != original:
+            bashrc.write_text(updated, encoding="utf-8")
+    print("Removed manager integrations. Configuration, models and backend runtimes are preserved.")
+    print("For a uv tool installation, remove the package with: uv tool uninstall inference-manager")
+    return 0
+
+
 # audit: purpose=runtime.install; effects=filesystem,network,process,state,terminal,unknown; role=entrypoint
+def confirm_install_version(backend: str, versions: list[str], *, yes: bool = False) -> str:
+    if yes:
+        print(f"Installing {backend} {versions[0]} (--yes)")
+        return versions[0]
+    if not sys.stdin.isatty():
+        raise SystemExit('install confirmation requires a terminal; use --yes to accept the newest compatible match')
+    import questionary
+    selected = questionary.select(
+        f"Resolved compatible versions of {backend}. Choose one to install:",
+        choices=[questionary.Choice(f"Install {backend} {version}", value=version) for version in versions]
+        + [questionary.Choice('Cancel installation', value=False)],
+        default=versions[0],
+    ).ask()
+    if not selected:
+        raise SystemExit('install cancelled')
+    return selected
+
+
 def cmd_install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="inference-manager install",
-        description="Install or upgrade backends to their newest compatible stable release.",
+        description="Resolve compatible backends, then confirm a version (newest match by default).",
     )
     parser.add_argument(
         "--rebuild", action="store_true", help="rebuild selected backends"
     )
     parser.add_argument("backends", nargs="*", help="backend plugin names; omit for interactive selection")
+    parser.add_argument("--version", help="exact version for one backend; overrides its saved pin for this install only")
+    parser.add_argument("--yes", "-y", action="store_true", help="accept bundled updates and the newest compatible match without confirmation")
+    add_bundled_install_options(parser)
     parser.add_argument("--manager-port", type=int)
     parser.add_argument("--port", type=int, help="gateway port for a single selected backend")
     parser.add_argument("--gpu", nargs="+", metavar="GPU_ID", help="stable GPU IDs for the default assignment")
     parser.add_argument("--no-python-env", action="store_true", help="opt out only when the backend explicitly supports native-only installation")
+    parser.add_argument("--service", action="store_true", help="install or repair and start the user service; no backend reinstall unless named")
     args = parser.parse_args(argv)
-    args.interactive = not args.backends
+    if args.version is not None:
+        from packaging.version import InvalidVersion, Version
+        if len(args.backends) != 1:
+            parser.error("--version requires exactly one named backend")
+        try:
+            args.version = str(Version(args.version))
+        except InvalidVersion:
+            parser.error("--version requires an exact version, for example 0.29.0")
+    args.interactive = not args.backends and not args.service
+    if args.service and (sys.platform != "linux" or not shutil.which("systemctl")):
+        parser.error("--service requires Linux with systemctl")
     if args.interactive and not sys.stdin.isatty():
         parser.error("interactive terminal required")
 
-    config_dir = install_config_dir()
-    backends = load_backends()
+    components = {kind for kind, enabled in (
+        ('backends', args.copy_backends), ('models', args.copy_models),
+        ('monkey_patches', args.copy_patches),
+    ) if enabled}
+    if args.backup:
+        components.add('backup')
+    if sys.stdin.isatty() and not args.yes:
+        components = select_bundled_updates(components)
+    elif components and not args.yes:
+        parser.error('bundled updates require confirmation; use --yes or disable all --copy-* options')
+    keep_backup = 'backup' in components
+    components.discard('backup')
+    config_dir = install_config_dir(components=components, keep_backup=keep_backup)
+    backends = load_backends(refresh=True)
     if unknown := set(args.backends) - backends.keys():
         parser.error("unknown backends: " + ", ".join(sorted(unknown)))
+    if args.version is not None and not hasattr(backends[args.backends[0]], 'install_runtime'):
+        parser.error("--version requires a managed backend with version resolution")
     env = validate_install_env(config_dir)
     while True:
         try:
@@ -973,13 +1169,18 @@ def cmd_install(argv: list[str]) -> int:
                 raise SystemExit("install aborted: invalid model config") from exc
             run_editor(config_path(config_dir))
     actions = select_install_actions(backends, config_dir, env) if args.interactive else set(args.backends)
+    if args.service:
+        actions.add("service")
     selected_backends = {
         name: backend for name, backend in backends.items() if name in actions
     }
     if args.port is not None and len(selected_backends) != 1:
         parser.error("--port requires exactly one backend")
-    env = configure_installation(config_dir, selected_backends, env, args)
+    if selected_backends or args.manager_port is not None or args.gpu is not None:
+        env = configure_installation(config_dir, selected_backends, env, args)
     env = validate_install_env(config_dir, selected_backends)
+    if args.version is not None:
+        env = {**env, backend_env_prefix(args.backends[0]) + '_VERSION': args.version}
     for backend in selected_backends.values():
         if hasattr(backend, "install_runtime"):
             from inference_manager.runtime import install_backend
@@ -987,13 +1188,16 @@ def cmd_install(argv: list[str]) -> int:
             result = install_backend(
                 backend, config_dir, env,
                 rebuild=args.rebuild, no_python_env=args.no_python_env,
+                choose_version=lambda versions: confirm_install_version(backend.NAME, versions, yes=args.yes),
             )
             if version := result.get('version'):
                 print(f"Installed {backend.NAME} {version}")
             write_env_values(config_dir / ".env", result.get("environment_updates", {}))
             env = config_environment(config_dir)
-        elif result := backend.install(ROOT, config_dir, env, rebuild=args.rebuild):
-            return result
+        else:
+            confirm_install_version(backend.NAME, ['plugin recipe'], yes=args.yes)
+            if result := backend.install(ROOT, config_dir, env, rebuild=args.rebuild):
+                return result
 
     env_file = config_dir / ".env"
     if not read_env(env_file).get("INFERENCE_MANAGER_BACKEND_API_KEY"):
@@ -1001,7 +1205,7 @@ def cmd_install(argv: list[str]) -> int:
             env_file, "INFERENCE_MANAGER_BACKEND_API_KEY", secrets.token_urlsafe(32)
         )
     env = config_environment(config_dir)
-    if env.get("INFERENCE_MANAGER_HOST") not in {
+    if env.get("INFERENCE_MANAGER_HOST", "127.0.0.1") not in {
         "127.0.0.1",
         "localhost",
         "::1",
@@ -1175,7 +1379,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     path = local_registry(CONFIG_DIR, env=ENV).source_path(name) if name else registry_path
     original = path.read_bytes()
     backup = path.with_suffix(path.suffix + ".bak")
-    shutil.copy2(path, backup)
+    if getattr(args, 'backup', False):
+        shutil.copy2(path, backup)
     while True:
         try:
             run_editor(path)
@@ -1201,7 +1406,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             if choice in {"v", "revert"}:
                 path.write_bytes(original)
             continue
-        print(f"validated {path} (backup: {backup})")
+        print(f"validated {path}" + (f" (backup: {backup})" if getattr(args, 'backup', False) else ''))
         return 0
 
 
@@ -1278,12 +1483,12 @@ def backend_for_selector(name: str):
 
 
 # audit: purpose=config.write; effects=filesystem,terminal,unknown; role=entrypoint
-def cmd_migrate_config(_: argparse.Namespace) -> int:
+def cmd_migrate_config(args: argparse.Namespace) -> int:
     from inference_manager.migration import migrate_config
 
-    result = migrate_config(CONFIG_DIR)
+    result = migrate_config(CONFIG_DIR, keep_backup=getattr(args, 'backup', False))
     if result["migrated"]:
-        print(f"migrated: {result['config']} (backup: {result['backup']})")
+        print(f"migrated: {result['config']}" + (f" (backup: {result['backup']})" if result['backup'] else ''))
     else:
         print(f"already current: {result['config']}")
     return 0
@@ -1297,13 +1502,6 @@ def cmd_serve(_: argparse.Namespace) -> int:
 
 
 # audit: purpose=runtime.select; effects=filesystem,process,terminal,unknown; role=entrypoint
-def cmd_rollback(args: argparse.Namespace) -> int:
-    from inference_manager.runtime import rollback_backend
-
-    result = rollback_backend(load_backends()[args.backend], CONFIG_DIR, config_environment(CONFIG_DIR))
-    write_env_values(CONFIG_DIR / ".env", result.get("environment_updates", {}))
-    print(f"activated previous {args.backend} runtime")
-    return 0
 
 
 # audit: purpose=runtime.install; effects=filesystem,network,process,terminal; role=entrypoint
@@ -1313,7 +1511,9 @@ def cmd_plugin(args: argparse.Namespace) -> int:
 
     home = Path.home() / CONFIG_NAME
     target = home if home.exists() or home.is_symlink() else shipped_config_dir()
-    update = args.plugin_command == 'update'
+    update = args.update
+    if not args.repository and not update:
+        raise SystemExit('add-plugin requires a repository URL (or --update for all recorded plugins)')
     if not args.repository and args.ref is not None:
         raise SystemExit('--ref requires a repository URL')
     receipts = target / 'state/plugins'
@@ -2062,127 +2262,6 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
 
 # audit: purpose=runtime.verify,catalog.manage; effects=filesystem,process,state,terminal,unknown; role=entrypoint
-def cmd_cleanup(_: argparse.Namespace) -> int:
-    from inference_manager.registry import Registry, RegistryError
-
-    errors = 0
-
-    # audit: purpose=errors.handle,ui.format; effects=state,terminal; role=internal
-    def report(level: str, message: str) -> None:
-        nonlocal errors
-        errors += level == "error"
-        print(f"[{level}] {message}")
-
-    try:
-        validate_models_file(config_path(CONFIG_DIR))
-        report("ok", f"config valid: {CONFIG_DIR}")
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        report("error", f"config invalid: {exc}")
-        return 1
-
-    env_file = CONFIG_DIR / ".env"
-    mode = env_file.stat().st_mode & 0o777 if env_file.exists() else None
-    if not ENV.get("INFERENCE_MANAGER_BACKEND_API_KEY"):
-        report("error", "INFERENCE_MANAGER_BACKEND_API_KEY is missing")
-    elif mode != 0o600:
-        report("error", f"{env_file} mode must be 0600")
-    else:
-        report("ok", "backend credential present in mode-0600 .env")
-    if ENV.get("INFERENCE_MANAGER_HOST", "127.0.0.1") not in {
-        "127.0.0.1",
-        "localhost",
-        "::1",
-    } and not ENV.get("INFERENCE_MANAGER_PUBLIC_API_KEY"):
-        report("warn", "non-loopback bind has no public API key")
-    token = huggingface_token()
-    if token or (
-        token is None and (Path.home() / ".cache" / "huggingface" / "token").is_file()
-    ):
-        report("ok", "Hugging Face authentication available")
-    else:
-        report(
-            "warn", "Hugging Face authentication not found; public models still work"
-        )
-
-    versions = runtime_versions()
-    if versions is None:
-        report("error", f"runtime missing: {RUNTIME_VENV}")
-    else:
-        mismatches = [
-            f"{name}={versions.get(name)} (want {wanted})"
-            for name, wanted in expected_runtime_versions().items()
-            if wanted and versions.get(name) != wanted
-        ]
-        report(
-            "error" if mismatches else "ok",
-            "runtime pins " + (", ".join(mismatches) if mismatches else "match"),
-        )
-
-    for backend in load_backends().values():
-        if doctor := getattr(backend, "doctor", None):
-            for level, message in doctor(ROOT, CONFIG_DIR, ENV):
-                report(level, message)
-
-    unit = Path.home() / ".config" / "systemd" / "user" / "inference-manager.service"
-    report(
-        "ok" if unit.is_file() else "warn",
-        f"systemd unit: {unit}" + ("" if unit.is_file() else " (not installed)"),
-    )
-    service = subprocess.run(
-        ["systemctl", "--user", "is-active", "--quiet", "inference-manager.service"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    report(
-        "ok" if service.returncode == 0 else "warn",
-        "systemd user service active"
-        if service.returncode == 0
-        else "systemd user service inactive",
-    )
-
-    cache_root = huggingface_cache_dir(CONFIG_DIR, ENV)
-    state_path = resolve_path(
-        CONFIG_DIR, ENV.get("INFERENCE_MANAGER_STATE_FILE", "state/control-state.json")
-    )
-    for label, path in (
-        ("managed cache", cache_root),
-        ("runtime state", state_path.parent),
-    ):
-        existing = (
-            path
-            if path.exists()
-            else next((parent for parent in path.parents if parent.exists()), None)
-        )
-        if (
-            existing is None
-            or not existing.is_dir()
-            or not os.access(existing, os.W_OK)
-        ):
-            report("error", f"{label} path is not writable: {path}")
-        else:
-            report("ok", f"{label} path: {path}")
-    registry = Registry(config_path(CONFIG_DIR), cache_root, state_path)
-    issues = registry.cache_issues()
-    if not issues:
-        report("ok", "model paths and manifests healthy")
-    for issue in issues:
-        report(
-            "error" if issue.get("stale") else "warn",
-            f"{issue['name']}: {issue['kind']} ({issue['action']})",
-        )
-    if sys.stdin.isatty():
-        for issue in issues:
-            if not issue.get("stale") or not prompt_yes_no(
-                f"Remove stale YAML entry '{issue['name']}'?", default=False
-            ):
-                continue
-            try:
-                registry.remove_model(issue["name"])
-                print(f"removed '{issue['name']}'")
-            except RegistryError as exc:
-                report("error", str(exc))
-    return int(bool(errors))
 
 
 # audit: purpose=memory.profile,ui.format; effects=network,terminal; role=entrypoint
@@ -2191,6 +2270,11 @@ def cmd_overhead(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
         return 0
+    print_overhead(payload)
+    return 0
+
+
+def print_overhead(payload: dict) -> None:
     model = payload.get("active_model") or "(none)"
     overhead_gib = payload.get("overhead_gib")
     overhead_fraction = payload.get("overhead_fraction")
@@ -2231,19 +2315,14 @@ def cmd_overhead(args: argparse.Namespace) -> int:
         print(
             "note: memory profile is partial; overhead is the sum of known components only"
         )
-    return 0
 
 
 # audit: purpose=cli.parse; effects=filesystem; role=internal
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Supervise local inference backends.",
+        usage='%(prog)s [-h] [--version] COMMAND ...',
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Command groups:
-  Setup:                    install, plugin, completion
-  Models:                   ls, current, edit, load, unload, offload, pull, rm
-  Monitoring/Diagnostics:  info, monitor, memory, overhead, cleanup, crash-logs
-  Profiling/Benchmarking:   profile, benchmark, eval""",
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
@@ -2251,51 +2330,49 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     subparsers.add_parser("serve", help="run the manager in the foreground").set_defaults(func=cmd_serve)
-    rollback = subparsers.add_parser("rollback", help="activate a verified previous backend runtime")
-    rollback.add_argument("backend", choices=sorted(load_backends()))
-    rollback.set_defaults(func=cmd_rollback)
-    plugin = subparsers.add_parser('plugin', help='install or update backend, patch and model bundles from GitHub')
-    plugin_commands = plugin.add_subparsers(dest='plugin_command', required=True)
-    for action in ('install', 'update'):
-        command = plugin_commands.add_parser(action, help='install one repository' if action == 'install' else 'update one repository or all recorded repositories')
-        command.add_argument('repository', metavar='GITHUB_URL', **({'nargs': '?'} if action == 'update' else {}))
-        command.add_argument('--ref', default='HEAD' if action == 'install' else None,
-                             help='branch, tag or commit; default: HEAD on install, saved ref on update')
-        command.set_defaults(func=cmd_plugin)
+    reload = subparsers.add_parser('reload', help='restart the manager service; interrupts active requests')
+    reload.add_argument('--yes', '-y', action='store_true', help='confirm restart without prompting')
+    reload.set_defaults(func=cmd_reload)
+    plugin = subparsers.add_parser('add-plugin', help='install or update backend, patch and model bundles from GitHub')
+    plugin.add_argument('repository', metavar='GITHUB_URL', nargs='?')
+    plugin.add_argument('--update', action='store_true', help='update one repository or all recorded plugins')
+    plugin.add_argument('--ref', help='branch, tag or commit; default: HEAD on install, saved ref on update')
+    plugin.set_defaults(func=cmd_plugin)
 
     subparsers.add_parser(
         "ls", help="list configured models and cache state"
     ).set_defaults(func=cmd_ls)
-    subparsers.add_parser(
-        "current", help="show selected and loaded model details"
-    ).set_defaults(func=cmd_current)
-    memory = subparsers.add_parser(
-        "memory", help="show GPU memory and compare saved configuration footprints"
-    )
-    memory.add_argument("names", nargs="*", help="configurations to compare")
-    memory.add_argument(
-        "--recalibrate",
-        metavar="NAME",
-        help="reset a configuration's learned memory profile; resident must be idle",
-    )
-    memory.set_defaults(func=cmd_memory)
     install = subparsers.add_parser(
         "install", help="interactively install backends and integrations"
     )
     install.add_argument(
         "--rebuild", action="store_true", help="rebuild selected backends"
     )
-    info = subparsers.add_parser("info", help="show residents, requests, queue reasons and calibration")
+    install.add_argument("--service", action="store_true", help="install or repair and start the user service")
+    install.add_argument("--version", help="exact version for one managed backend")
+    install.add_argument("--yes", "-y", action="store_true", help="accept bundled updates and the newest compatible match without confirmation")
+    add_bundled_install_options(install)
+    subparsers.add_parser(
+        "uninstall", help="stop and remove manager integrations; preserve configuration, models and runtimes"
+    ).set_defaults(func=cmd_uninstall)
+    info = subparsers.add_parser("info", help="show compact model, GPU and backend cache information")
     info.add_argument("--watch", action="store_true", help="refresh status until interrupted")
     info.add_argument("--interval", type=float, default=1.0, help="status refresh interval in seconds")
     info.add_argument("--json", action="store_true", help="print full status JSON")
+    details = info.add_mutually_exclusive_group()
+    details.add_argument('--current', action='store_true', help='show selected and loaded model details as JSON')
+    details.add_argument('--memory', nargs='*', metavar='NAME', help='show memory and compare saved configuration footprints as JSON')
+    details.add_argument('--recalibrate', metavar='NAME', help='reset learned memory profile; resident must be idle')
+    details.add_argument('--overhead', action='store_true', help='show measured backend memory overhead')
     info.set_defaults(func=cmd_info)
     subparsers.add_parser(
         "monitor", help="stream backend throughput and cache usage"
     ).set_defaults(func=cmd_monitor)
     crash_logs = subparsers.add_parser(
-        "crash-logs", help="collect and compact privileged NVIDIA kernel logs"
+        "logs", help="show service logs, or collect a kernel failure report"
     )
+    crash_logs.add_argument('--kernel', action='store_true', help='collect privileged NVIDIA kernel failure report')
+    crash_logs.add_argument('--follow', '-f', action='store_true', help='follow service logs')
     crash_logs.add_argument(
         "--at", help="Failure time in ISO-8601 format; defaults to backend status time"
     )
@@ -2309,9 +2386,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--boot", type=int, default=0, help="journal boot number; use -1 after reboot"
     )
     crash_logs.add_argument("--output", type=Path, help="write report to this path")
-    crash_logs.set_defaults(func=cmd_crash_logs)
+    crash_logs.set_defaults(func=cmd_logs)
     completion = subparsers.add_parser(
-        "completion", help="print shell completion setup"
+        "add-completions", help="print shell completion setup for sourcing"
     )
     completion.add_argument("shell", choices=("bash",), help="shell syntax to print")
     completion.set_defaults(func=cmd_completion)
@@ -2332,10 +2409,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     edit = subparsers.add_parser("edit", help="edit manager settings or a model's source file")
     edit.add_argument("name", nargs="?", help="model whose declaring file to edit")
+    edit.add_argument('--backup', action='store_true', help='keep a .bak copy (default: off)')
     edit.set_defaults(func=cmd_edit)
-    subparsers.add_parser(
-        "migrate-config", help="back up and update catalog and patch selections"
-    ).set_defaults(func=cmd_migrate_config)
+    migrate = subparsers.add_parser("migrate-config", help="update catalog and patch selections")
+    migrate.add_argument('--backup', action='store_true', help='keep configuration backups (default: off)')
+    migrate.set_defaults(func=cmd_migrate_config)
 
     load = subparsers.add_parser("load", help="select and load a configured model")
     load.add_argument("name", help="configured model name")
@@ -2378,17 +2456,6 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("name", help="configured model name")
     rm.set_defaults(func=cmd_rm)
 
-    overhead = subparsers.add_parser(
-        "overhead", help="show measured backend memory overhead"
-    )
-    overhead.add_argument(
-        "--json", action="store_true", help="print full JSON response"
-    )
-    overhead.set_defaults(func=cmd_overhead)
-
-    subparsers.add_parser(
-        "cleanup", help="check installation and remove stale model entries"
-    ).set_defaults(func=cmd_cleanup)
 
     eval_parser = subparsers.add_parser(
         "eval", help="run external eval harnesses with pinned dependencies"
@@ -2540,6 +2607,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     benchmark.set_defaults(func=benchmark_cli.cmd_benchmark)
 
+    groups = {
+        'Models': ('load', 'unload', 'offload', 'pull', 'rm'),
+        'Information and monitoring': ('ls', 'info', 'monitor', 'logs'),
+        'Manager and setup': ('serve', 'reload', 'install', 'uninstall', 'edit', 'add-plugin', 'add-completions', 'migrate-config'),
+        'Benchmarks and profiling': ('benchmark', 'profile', 'eval'),
+    }
+    choices = {action.dest: action for action in subparsers._choices_actions}
+    for title, names in groups.items():
+        parser.add_argument_group(title)._group_actions.extend(choices[name] for name in names)
+    subparsers._choices_actions.clear()
+    subparsers.help = argparse.SUPPRESS
     return parser
 
 

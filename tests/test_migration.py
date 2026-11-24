@@ -85,7 +85,7 @@ def test_migration_preserves_effective_configuration_and_originals(
     before = before_registry.get_resolved_configuration("one@fast")
     before_record = before_registry.get_model("one@fast")
 
-    result = migration.migrate_config(tmp_path)
+    result = migration.migrate_config(tmp_path, keep_backup=True)
 
     assert result["migrated"] is True
     backup = Path(result["backup"])
@@ -225,7 +225,7 @@ def test_failed_activation_restores_overwritten_files(
     assert {path: path.read_bytes() for path in originals} == originals
     assert not (tmp_path / "config.yaml").exists()
     assert not list(tmp_path.glob(".migration-*"))
-    assert list((tmp_path / "backups").iterdir())
+    assert not (tmp_path / "backups").exists()
 
 
 @pytest.mark.parametrize("relative", ["backups", "models", "models/models.yaml"])
@@ -246,7 +246,7 @@ def test_migration_rejects_symlink_ancestors_before_external_writes(
     except OSError as exc:
         pytest.skip(f"directory symlinks unavailable: {exc}")
     with pytest.raises(ValueError, match="symlink"):
-        migration.migrate_config(config)
+        migration.migrate_config(config, keep_backup=True)
     assert not list(external.iterdir())
     assert not (config / "config.yaml").exists()
     assert not list(config.glob(".migration-*"))
@@ -455,13 +455,13 @@ def test_modular_patch_migration_preserves_fragment_ownership_and_rollback(
             migration.migrate_config(tmp_path)
         assert {path: path.read_bytes() for path in originals} == originals
         return
-    result = migration.migrate_config(tmp_path)
+    result = migration.migrate_config(tmp_path, keep_backup=True)
     assert result["migrated"]
     for path in (root, untouched, custom, env):
         assert path.read_bytes() == originals[path]
     for path in (defaults, fragment):
         assert (Path(result["backup"]) / path.relative_to(tmp_path)).read_bytes() == originals[path]
-    assert load_yaml(defaults)["backend_defaults"]["vllm"]["monkey_patches"] == ["sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py"]
+    assert load_yaml(defaults)["backend_defaults"]["vllm"]["monkey_patches"] == ["sm120/vllm_pr_59791/patch_vllm_pr_59791.py"]
     registry = Registry(root, tmp_path / "cache")
     record = registry.get_model("one@extra")
     assert record["load_target"] == str(fragment.parent / "checkpoint")
@@ -522,7 +522,7 @@ def test_home_relocation_preserves_files_paths_and_target_choices(tmp_path, fake
     originals = {path.relative_to(target): path.read_bytes() for path in (
         target / ".env", target / "config.yaml", target / "backends/custom/models/new.yaml",
     )}
-    result = migration.migrate_config(source, destination=target, environment={})
+    result = migration.migrate_config(source, destination=target, environment={}, keep_backup=True)
     recovery = Path(result["backup"]) / "previous-target"
     assert {path: (recovery / path).read_bytes() for path in originals} == originals
     assert not source.exists()
@@ -647,15 +647,15 @@ def test_flat_shipped_patches_migrate_with_assets_and_explicit_selectors(tmp_pat
     load_target: org/model
     monkey_patches: [nvfp4, sm120/patch_nvfp4_kv_sm120.py]
 ''')
-    relative = Path('sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py')
+    relative = Path('sm120/vllm_pr_59791/patch_vllm_pr_59791.py')
     old = write(tmp_path / 'monkey_patches/sm120/patch_nvfp4_kv_sm120.py',
                 (PATCH_ROOT / relative).read_text().replace('from ..._rewrite', 'from .._rewrite') + '\n# local edit\n')
     asset = write(tmp_path / 'monkey_patches/sm120/flashinfer_sm120_prefill.patch', 'local patch asset\n')
-    result = migration.migrate_config(tmp_path, environment={})
+    result = migration.migrate_config(tmp_path, environment={}, keep_backup=True)
     assert result['migrated'] and not old.exists() and not asset.exists()
     moved = tmp_path / 'monkey_patches' / relative
     assert moved.read_text().endswith('# local edit\n') and 'from ..._rewrite' in moved.read_text()
-    assert moved.with_name(asset.name).read_text() == 'local patch asset\n'
+    assert (tmp_path / 'monkey_patches/sm120/_deferred' / asset.name).read_text() == 'local patch asset\n'
     assert load_yaml(model)['models']['chat']['monkey_patches'] == ['nvfp4', relative.as_posix()]
     assert (Path(result['backup']) / 'monkey_patches/sm120/patch_nvfp4_kv_sm120.py').is_file()
     assert migration.migrate_config(tmp_path, environment={})['migrated'] is False

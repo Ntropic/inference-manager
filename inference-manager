@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 
 # audit: purpose=cli.dispatch; effects=filesystem,network,process,state,terminal,unknown; role=entrypoint
 def run() -> int:
+    if sys.argv[1:2] == ["install"] and not {"-h", "--help"}.intersection(sys.argv[2:]):
+        uv = shutil.which("uv")
+        if uv is None:
+            raise SystemExit("uv is required; install uv, then retry ./inference-manager install")
+        try:
+            subprocess.run(
+                [uv, "tool", "install", "--python", "3.12", "--force", str(Path(__file__).resolve().parent)],
+                check=True,
+            )
+            bin_dir = subprocess.check_output([uv, "tool", "dir", "--bin"], text=True).strip()
+        except subprocess.CalledProcessError as exc:
+            raise SystemExit(exc.returncode) from exc
+        command = str(Path(bin_dir) / ("inference-manager.exe" if os.name == "nt" else "inference-manager"))
+        os.execv(command, [command, *sys.argv[1:]])
     try:
         from inference_manager.cli.main import main
     except ModuleNotFoundError as exc:

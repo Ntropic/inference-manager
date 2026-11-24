@@ -51,7 +51,7 @@ def install_runtime(runtime: Path, source: Path, env: Mapping[str, str]) -> None
     from inference_manager.runtime import install_adapter
 
     install_adapter(runtime)
-    if env.get("INFERENCE_MANAGER_VLLM_RECIPE", "default") == "sm120":
+    if env.get("INFERENCE_MANAGER_VLLM_RECIPE", "default") != "rocm":
         for toolkit in runtime.glob("lib/python*/site-packages/nvidia/cu13"):
             links = {toolkit / "lib64": Path("lib")}
             for name in ("libcudart", "libnvrtc"):
@@ -105,22 +105,57 @@ def verify_runtime(
         env=env,
         cwd=runtime,
     )
-    code = """
+    code = r"""
 import importlib
+import importlib.util
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 torch = importlib.import_module("torch")
 if os.environ.get("INFERENCE_MANAGER_VLLM_RECIPE") == "rocm" and not torch.version.hip:
     raise RuntimeError("ROCm recipe requires a ROCm PyTorch build")
 cuda = torch.version.cuda
-if cuda and (home := os.environ.get("CUDA_HOME")):
-    output = subprocess.check_output([str(Path(home) / "bin/nvcc"), "--version"], text=True)
-    found = re.search(r"release (\\d+)\\.", output)
+if cuda:
+    home = os.environ.get("CUDA_HOME")
+    if not home:
+        raise RuntimeError("CUDA_HOME is missing; cannot verify the CUDA compiler and headers")
+    nvcc = str(Path(home) / "bin/nvcc")
+    output = subprocess.check_output([nvcc, "--version"], text=True)
+    found = re.search(r"release (\d+)\.", output)
     if found is None or found[1] != cuda.split(".")[0]:
         raise RuntimeError(f"CUDA toolkit at {home} is incompatible with Torch CUDA {cuda}")
+    flashinfer = importlib.util.find_spec("flashinfer")
+    cccl = Path(flashinfer.origin).parent / "data/cccl/libcudacxx/include"
+    with tempfile.TemporaryDirectory(prefix="inference-manager-cuda-") as directory:
+        source = Path(directory) / "check.cu"
+        source.write_text(
+            '#include <cuda.h>\n#include <cuda_runtime.h>\n#include <cuda/std/cmath>\n'
+            '#if CUDA_VERSION / 10 != __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ || '
+            'CUDART_VERSION / 10 != __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__\n'
+            '#error CUDA compiler and headers must have matching major/minor versions\n#endif\n'
+            '__global__ void check() {}\n', encoding="utf-8",
+        )
+        command = [nvcc, "-std=c++17", "--compiler-options=-fPIC", "-I" + str(Path(home) / "include"),
+                   "-I" + str(cccl), "-c", str(source), "-o", str(Path(directory) / "check.o")]
+        if compiler := os.environ.get("CC"):
+            command.extend(["-ccbin", compiler])
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError(
+                f"CUDA compiler/header verification failed at {home}:\n"
+                + result.stdout + result.stderr
+            )
+        result = subprocess.run(
+            [os.environ.get("CXX", "c++"), "-shared", str(Path(directory) / "check.o"),
+             "-L" + str(Path(home) / "lib64"), "-L" + str(Path(home) / "lib64/stubs"),
+             "-lcudart", "-lcuda", "-o", str(Path(directory) / "check.so")],
+            capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode:
+            raise RuntimeError(f"CUDA library link verification failed at {home}:\n" + result.stdout + result.stderr)
 """
     completed = subprocess.run(
         [

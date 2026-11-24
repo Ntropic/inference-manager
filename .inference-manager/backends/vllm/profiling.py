@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import statistics
+import subprocess
 import time
 from collections.abc import Mapping
-from contextlib import redirect_stderr, redirect_stdout
-from functools import cache
+from pathlib import Path
 from typing import Any
 
 
@@ -182,23 +181,37 @@ def run_vllm_bench_serve_once(
     return run_native_vllm_bench(arguments)
 
 
-# audit: purpose=cli.parse; effects=state,unknown; role=internal
-@cache
-def native_vllm_bench_runner():
-    from vllm.benchmarks.serve import add_cli_args, main
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-    parser = FlexibleArgumentParser(add_help=False)
-    add_cli_args(parser)
-    return parser, main
-
-
 # audit: purpose=benchmark.run; effects=filesystem,network,state,unknown; role=internal
 def run_native_vllm_bench(arguments: list[str]) -> dict[str, Any]:
-    parser, runner = native_vllm_bench_runner()
-    output = io.StringIO()
-    with redirect_stdout(output), redirect_stderr(output):
-        return runner(parser.parse_args(arguments))
+    from inference_manager.config import config_environment, find_config_dir, huggingface_cache_dir
+    from inference_manager.registry import Registry
+    from inference_manager.runtime import python_executable
+
+    config_dir = find_config_dir()
+    env = config_environment(config_dir)
+    registry = Registry(config_dir, huggingface_cache_dir(config_dir, env))
+    record = registry.get_model(arguments[arguments.index('--model') + 1])
+    config = registry.resolve_configuration(record)
+    runtime = Path(config['paths']['runtime'])
+    child_env = dict(config['environment'])
+    code = '''
+import contextlib, json, sys
+from vllm.benchmarks.serve import add_cli_args, main
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+arguments = json.load(sys.stdin)
+parser = FlexibleArgumentParser(add_help=False)
+add_cli_args(parser)
+with contextlib.redirect_stdout(sys.stderr):
+    result = main(parser.parse_args(arguments))
+print(json.dumps(result))
+'''
+    result = subprocess.run(
+        [str(python_executable(runtime)), '-c', code], input=json.dumps(arguments),
+        capture_output=True, text=True, env=child_env,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or 'vLLM benchmark failed')
+    return json.loads(result.stdout)
 
 
 # audit: purpose=config.resolve; effects=pure; role=internal

@@ -3,7 +3,7 @@
 [Configuration](configuration.md) · [Plugins](plugins.md) · [Overview](../README.md)
 
 Backend and patch files are installed locally with
-`inference-manager plugin install GITHUB_URL [--ref REF]`; there is no HTTP route
+`inference-manager add-plugin GITHUB_URL [--ref REF]`; there is no HTTP route
 for installing or updating executable plugin code. Imported models use the
 existing model-selection API after the manager is restarted. See
 [GitHub bundles](plugins.md#github-bundles) and [version selection](configuration.md#installation-versions-and-upgrades).
@@ -50,6 +50,54 @@ Waiting requests cancel on disconnect. Once upstream work has started, the
 manager retains ownership until completion is confirmed, including after a
 streaming client disconnects. Requests on independent GPUs can proceed while a
 conflicting request waits.
+
+## Replay one Open WebUI model invocation
+
+From the repository, `tools/replay_last_call.py` prepares the continuation after
+the selected assistant turn's last complete tool round. It walks only that
+turn's parent branch, retains prior tool results as input, and excludes the
+trailing failed answer/reasoning. Earlier tool calls are **not executed**.
+
+Export the chat as JSON, then prepare without sending:
+
+```sh
+python tools/replay_last_call.py chat.json \
+  --model 'qwen3.8:27b-quasar-pruned@mtp3' --out replay-preview.json
+```
+
+After checking the reconstruction and loading the intended model, send one call:
+
+```sh
+python tools/replay_last_call.py chat.json \
+  --model 'qwen3.8:27b-quasar-pruned@mtp3' --out replay-run.json \
+  --send --allow-reconstructed
+```
+
+Use `--chat-id` for a multi-chat export and `--message-id` for a different
+assistant turn; otherwise `history.currentId` is selected. Text-only structured
+`output` records are supported, following Open WebUI's
+[output-to-message conversion](https://github.com/open-webui/open-webui/blob/main/backend/open_webui/utils/misc.py).
+Incomplete tool batches, rendered-only tool history, and attachments/RAG are
+rejected rather than silently omitted. A supplied backend completion request
+body can also be replayed directly, without reconstructing or trimming it.
+
+**An export is not an exact request capture:** global/model system prompts,
+tool definitions, filters, compaction, reasoning policy, and sampling settings
+may be missing. `--params original-params.json` can supply known generation
+settings/tool schemas; do not invent missing tool definitions. Stored reasoning
+display blocks are omitted from reconstruction. Exact reproduction requires the
+original backend request body. Prefill must run again; GPU state is not restored.
+
+The endpoint defaults to `http://127.0.0.1:8000/v1/chat/completions`, not Open
+WebUI. Authentication uses `INFERENCE_MANAGER_PUBLIC_API_KEY` from the environment.
+The script makes one POST, with no retries or tool execution, and records raw
+output in `replay-run.json.response.sse`. Payload/response files are created with
+mode 0600 and never overwritten. A failed stream is preserved and reported.
+Nothing is sent without `--send`; tests use only an isolated fake HTTP server:
+
+```sh
+python -m unittest tests.test_replay_last_call
+```
 
 ## Management routes
 
@@ -139,8 +187,8 @@ inference-manager load chat@short --max-model-len 4096
 inference-manager offload chat@short --mode sleep-1
 inference-manager unload chat@short
 inference-manager info --watch
-inference-manager memory chat images
-inference-manager memory --recalibrate chat
+inference-manager info --memory chat images
+inference-manager info --recalibrate chat
 ```
 
 Use `--instance-id` with `offload` or `unload` when multiple instances share a

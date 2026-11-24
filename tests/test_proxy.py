@@ -1,6 +1,6 @@
 import pytest
 
-from inference_manager.backends.vllm import prepare_request
+from inference_manager.backends.vllm import merge_variant, prepare_request, validate_record
 from inference_manager.proxy import (
     apply_request_defaults,
     apply_request_profile,
@@ -135,3 +135,14 @@ def test_cpu_vision_rejects_client_embeds() -> None:
             },
             {"vision_device": "cpu", "load_target": "/models/qwen"},
         )
+
+
+def test_cpu_vision_can_be_selected_per_variant():
+    record = merge_variant(
+        {"vision_device": None, "args": {}},
+        {"vision_device": "cpu", "inherit_monkey_patches": False},
+    )
+    validate_record(record)
+    assert record["vision_device"] == "cpu"
+    assert record["args"]["enable-mm-embeds"] is True
+    assert record["args"]["limit-mm-per-prompt"]["image"] == 0

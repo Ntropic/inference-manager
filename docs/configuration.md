@@ -1,12 +1,21 @@
 # Configuration
 
+For an isolated vLLM variant, `inherit_monkey_patches: false` makes its
+`monkey_patches` list replace inherited selections. The default remains additive;
+an explicit empty list still disables all patches. vLLM 0.32 supplies SM120 NVFP4 KV cache support and FlashInfer fa2/XQA
+routing upstream; the superseded `sm120/vllm_pr_59791` bundle is removed.
+The upstream slot-mapping writer replaces that backport's native writer.
+CuTe DSL is 4.8.0; retained patches target this exact stack.
+`_deferred/` contains non-selectable incomplete upstream
+ports and local experiments; it has no `patch_*.py` entrypoints.
+
 [Usage and installation](../README.md) · [API](api.md) · [Plugins](plugins.md)
 
 ## Catalog layout
 
 Configuration is selected by `INFERENCE_MANAGER_CONFIG_DIR`, or defaults to
 `~/.inference-manager/`. An explicit selection never falls back. The repository's
-template seeds installation; it does not replace the selected active configuration.
+template supplies installation defaults and the optional bundled updates described below.
 
 ```text
 ~/.inference-manager/
@@ -26,12 +35,55 @@ template seeds installation; it does not replace the selected active configurati
 ```
 
 The repository's `.inference-manager/` template uses the same structure.
-GitHub bundles can be added with `inference-manager plugin install URL [--ref REF]`.
+GitHub bundles can be added with `inference-manager add-plugin URL [--ref REF]`.
 They go to the home configuration when present, otherwise the package template;
 see [bundle layout and conflict rules](plugins.md#github-bundles).
 
-Installation preserves local settings and source edits. Machine-specific `.env`
-values, model settings and runtime state can differ from the template.
+Installation preserves machine-specific `.env`, root `config.yaml` and runtime
+state. Updating bundled components replaces matching shipped declarations/code;
+uncheck a component to keep its local edits unchanged.
+
+## Bundled updates
+
+`./inference-manager install` refreshes the installed manager first, then offers:
+
+1. **Bundled files:** backends, models and monkey patches, each checked by default
+   on fresh installs and upgrades. This step finishes before discovering backend
+   installation choices.
+2. **Backend installations and integrations:** reloaded from the updated files,
+   all unchecked. An empty selection is valid. Selected engines still resolve
+   compatible versions and ask for confirmation, with the newest match as default.
+
+Backends and patches replace matching shipped files, preserving additional files
+and entirely custom plugins. Models and backend defaults merge by name across
+catalog files: shipped names are replaced, additional names and variants remain.
+Local tweaks to shipped entries are replaced too; uncheck Models to retain them.
+Mixed custom/bundled YAML files may be reformatted when merged.
+
+Updates are staged and validated before publication. Backups default to off;
+select the unchecked backup option or use `install --backup` to retain replaced
+and retired files in `backups/bundled-*/`. `edit --backup` and
+`migrate-config --backup` also opt in. Temporary rollback copies are removed
+after the operation; publication failures still restore originals. A receipt
+in `state/bundled-files.json` tracks shipped files for future updates. Obsolete,
+unchanged tracked files within retained bundles can be retired; custom-edited
+files remain. Equivalent old metadata-only patch delegates are also retired when
+their shipped implementation now supplies the same compatibility and ordering.
+Custom patch files remain, but their compatibility requirements still apply—being
+preserved does not make a patch compatible with every engine version.
+
+Use `--no-copy-backends`, `--no-copy-models` and `--no-copy-patches` to opt out
+individually. `--yes` accepts enabled file updates and version selection without
+confirmation; unattended named-backend/service installs need this or all three
+file-update opt-outs. Root settings, `.env`, model weights and existing runtime
+environments are not replaced by this step. No engine install or service restart
+happens unless selected separately. Install when idle: changes take effect on
+subsequent launches, not in an already-running engine.
+
+## Model declarations
+
+With `autoload: true`, every manager restart loads `default_model`, never the
+previously selected model. With no default or `autoload: false`, startup stays unloaded.
 
 `config.yaml` holds manager settings. Every `.yaml`/`.yml` file under `models/`
 contributes `models` and/or `backend_defaults`. Folder and file names are arbitrary;
@@ -42,6 +94,45 @@ Edits stay in the file that owns the entry. Keep native YAML and workflows outsi
 Shared vLLM defaults live in `models/vllm/models.yaml` under
 `backend_defaults.vllm`. Model fragments inherit them and specify only overrides.
 The shipped defaults target SM120/NVFP4. Local pruned entries require matching checkpoint paths.
+
+`inkling2:mini-nvfp4` selects the official
+[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+mixed NVFP4/MXFP8 checkpoint. Its
+[vLLM recipe](https://recipes.vllm.ai/thinkingmachines/Inkling-2-Mini)
+calls for a nightly pending vLLM 0.35. The CUDA recipes pin the November 23
+build `0.34.0rc1.dev1205+g8d5e012ab`, which includes Inkling Mini support despite
+its prerelease version label. The entries use a 262,144-token context cap, native GPU vision, FP8 KV on SM120,
+and Inkling reasoning/tool parsers. Its default
+`standard` variant disables the shared Qwen/FlashInfer patches; `@dspark`
+enables the recipe's seven-token probabilistic draft configuration.
+
+`inkling2:mini-nvfp4-pruned` uses the local vocabulary-pruned checkpoint at
+`/models/pruned/Inkling-2-Mini-latin-all`. It retains the same attention and KV
+layout as the official checkpoint. Both entries provide an `@offload` variant
+with 16 GiB of native CPU KV offload and stale shared-memory cleanup. Native KV
+offload cannot be combined with vLLM sleep/wake. The offload variant has been
+checked for startup and short inference; CPU eviction and retrieval have not
+been verified on Inkling.
+The `@dspark-offload` variant combines the same CPU KV offload with the
+seven-token DSpark drafter. The pruned checkpoint has passed startup and a
+short inference test in this configuration; actual CPU cache transfers remain
+unverified.
+
+Both checkpoints also provide `@dspark-offload-cpu-vision`. It runs the vision
+encoder in a persistent CPU worker, leaving the language model and DSpark on
+the GPU, and includes the short-convolution cache backport from vLLM #69181.
+The patch declares Transformers 5.23.0 through the manager's dependency
+resolver. Run `inference-manager install vllm` after adding the patch to the
+installed catalog; loading a model does not install dependencies automatically.
+The worker processes images sequentially and consumes host RAM for its weights.
+The pruned variant has passed a model load and a live CPU-encoded image request;
+the model README records measured cache and throughput results.
+
+NVFP4 **weights** do not imply NVFP4 **KV-cache** support:
+[Inkling2 attention](https://github.com/vllm-project/vllm/blob/main/vllm/models/inkling2/nvidia/attention.py)
+explicitly rejects NVFP4 KV. Current upstream additionally accepts `fp8` and
+`fp8_e4m3` KV on SM120 (including RTX 5090); these are optional runtime overrides,
+not the default here. This profile has not been inference-tested locally.
 
 ```yaml
 # config.yaml
@@ -99,12 +190,34 @@ or trailing slash is needed.
 ```yaml
 monkey_patches:
   - sm120
-  - nvfp4/nvfp4_xqa_decode
   - qwen
 ```
 
-The shipped groups are `sm120`, `nvfp4`, and `qwen`. Put each custom patch in its
+The shipped groups are `sm120`, `nvfp4`, `qwen`, and `offloading`. Put each custom patch in its
 own directory beneath a group; put its `patch_*.py` variants together there.
+
+The vLLM defaults select `nvfp4/nvfp4_split_kv` separately from `sm120`.
+For vLLM 0.34.0 / FlashInfer 0.7.3, it allows FA2 NVFP4 split-KV planning on SM120
+for symmetric heads up to 256. Asymmetric, wider and unknown shapes stay guarded;
+explicit `disable_split_kv=True` is still honored. It does not change graph modes,
+MTP depth, cache writers or attention routing. This is the scoped backport of
+[FlashInfer #4993](https://github.com/flashinfer-ai/flashinfer/pull/4993).
+Remove that selection to A/B the fix while retaining the SM120 support patch.
+This is experimental: FlashInfer still reports SM120/121 corruption with
+split-KV. The default isolation variant keeps the override disabled through
+`INFERENCE_MANAGER_DISABLE_NVFP4_SPLIT_KV=1`.
+Directory selection `nvfp4` also includes it; avoid that umbrella selection when
+disabling it. Restart only when idle to apply a changed patch selection.
+
+The default `offloading` selection cleans stale `vllm_offload_*.mmap` files before
+vLLM allocates CPU offload memory. It only removes regular, single-link
+files owned by the current user, older than 60 seconds, and belonging to another
+engine. A Linux exclusive file lease must confirm that no other descriptor or
+mapping holds the file; unsupported leases leave it untouched. Cleanup runs in
+an isolated helper and logs each removal. Active caches, the current engine's
+file, symlinks and unrelated shared-memory objects are not removed. No model
+offloading sizes or system shared-memory limits are changed.
+
 The manager chooses a compatible implementation by specificity, then its declared
 `PATCH_VERSION`. Neither a variant filename nor a patch version is required in
 `models.yaml`. Use an explicit file path to select one implementation yourself.
@@ -123,27 +236,58 @@ bundles when needed to preserve an existing custom installation.
 
 ## Installation versions and upgrades
 
-`inference-manager install vllm` also upgrades an existing managed backend. It
-selects the newest stable version allowed by any necessary backend compatibility range,
-dependency/platform constraints and every configured model/variant's selected
-patch alternatives. The bundled backends have no additional release-range caps.
+`inference-manager install vllm` resolves the configured patch alternatives, then
+asks which compatible backend version to install. The newest resolved match is
+selected by default; choose an older match or cancel before installation starts.
+This lists resolved recipe/patch combinations, not every historical package release.
+Other compatible locked dependencies are retained. Conflicting exact patch pins
+are rejected before invoking uv.
+For unattended installs, pass `--yes` to accept the newest compatible match.
 A conflict reports the requirements and their origins; patches
 are never silently disabled. A patch pinned to one version can hold an upgrade
 at that version. Only widen patch ranges after checking compatibility.
 
-An optional exact pin in the selected `.env` narrows the choice:
+Request an exact version for a single install:
+
+```bash
+inference-manager install vllm --version 0.34.0
+```
+
+`--version` overrides the saved version pin for this invocation only; it does not
+rewrite `.env`. Patch alternatives are selected for that version, and incompatible
+patches or recipe dependencies cause an error, not a silent version substitution.
+Omit the option to choose among compatible matches (restricted by any saved pin). It requires exactly
+one managed backend, and does not change model selection or sampling settings.
+
+For a persistent exact pin, use the selected `.env`:
 
 ```dotenv
-INFERENCE_MANAGER_VLLM_VERSION=0.28.0
+INFERENCE_MANAGER_VLLM_VERSION=0.34.0
 # INFERENCE_MANAGER_LLAMA_CPP_VERSION=0.4.0
 # INFERENCE_MANAGER_COMFYUI_VERSION=0.3.0
 ```
 
-Remove the pin to restore newest-compatible selection on the next explicit
+Remove the pin to return to the recipe's compatible locked version on the next
 installation. The backend recipe's `[tool.inference-manager]` declaration defines
 the supported range separately from the shipped lock; alternative accelerator
 recipes can have different ranges and indexes. No version resolution occurs on
 normal launch.
+
+The CUDA recipes pin vLLM nightly `0.34.0rc1.dev1205+g8d5e012ab` and FlashInfer
+0.7.4, with CUDA 13.0 compiler/headers. The official wheel URLs are pinned to
+commit `8d5e012ab97fb267da35b23941538f8a523b7fc2` for reproducibility.
+This vLLM build requires Model Runner V2 and defaults to
+64-token blocks and extensible KV cache sizing. FlashInfer includes
+the graph-mask fix from PR #5176, so its backport is no longer selected.
+The selected patches target this stack. The optional 0.32 diagnostic and
+experimental patches still require their original versions.
+CPU-only patch checks do not establish GPU stability.
+After updating the home recipe and patch files, run `inference-manager install vllm`;
+uninstalling first is unnecessary. Restart the manager after installation and replay
+the failing request once the GPU is visible again.
+
+CPU-offload fixes #52771/#52807 are native in the current release; their old
+`qwen/kv_offload_group_trimming` backports are removed.
 
 Native backends select stable versioned release tags and record exact commits.
 Existing `REF`/`COMMIT` overrides must identify a compatible release tag/commit;
@@ -152,8 +296,8 @@ compatibility. Custom repositories still use their configured source URL.
 
 New environments and locks are staged, verified, then activated. Failed resolution,
 custom-node conflicts or failed native verification leave the active installation
-usable. `inference-manager rollback BACKEND` verifies and restores the retained
-generation, including compatibility with currently configured patches. Runtime and
+usable. `inference-manager install BACKEND --version VERSION` installs a compatible
+older release after confirmation. Runtime and
 patch identity changes invalidate affected memory estimates automatically.
 No installed runtime, model file or home-directory configuration is automatically
 upgraded by a manager source update.
@@ -268,8 +412,8 @@ ComfyUI needs an explicit `memory.service_budget_gib: {GPU-example: 16}` for
 sharing across arbitrary graphs. A measurement from one graph cannot establish
 a general service budget. Native headroom controls are soft limits.
 
-`inference-manager memory chat` shows estimates and calibration.
-`inference-manager memory --recalibrate chat` clears learned measurements; a resident
+`inference-manager info --memory chat` shows estimates and calibration.
+`inference-manager info --recalibrate chat` clears learned measurements; a resident
 must be idle. Reload to measure startup again. Profiles also need resetting
 after manual runtime edits that leave installed package metadata unchanged.
 
@@ -318,9 +462,24 @@ an existing compatible `nvcc`; `INFERENCE_MANAGER_LLAMA_CPP_ACCELERATOR=cpu` sel
 CPU build. The optional `INFERENCE_MANAGER_VLLM_RECIPE=sm120` selects the specialized
 recipe; the default does not impose SM120.
 
+Both vLLM CUDA recipes select compiler, runtime headers, CRT and CCCL together
+through NVIDIA's `cuda-toolkit[nvcc,cccl]==13.0.3.0` package. The toolkit's own
+dependency metadata defines the matching component versions; upgrades must
+resolve those requirements together with vLLM and Torch.
+
+Before activating a CUDA runtime, verification compiles and links a small kernel using
+the selected toolkit and FlashInfer's bundled CCCL headers. Compiler and header
+major/minor versions must match, and the host compiler must accept them. This
+check also runs on rollback. The default and SM120 recipes both provide CUDA's
+linker aliases. Custom host toolchains may need `LIBRARY_PATH` set to the directory
+containing the system driver's `libcuda.so`. `INFERENCE_MANAGER_CC` and `INFERENCE_MANAGER_CXX`
+apply to both verification and serving. An incompatible external `CUDA_HOME`
+or host compiler causes installation to fail without replacing the active
+runtime; the error includes the compiler diagnostics. ROCm skips this CUDA check.
+
 Installation verifies a new generation before activation. Existing external
-installations are preserved. `inference-manager rollback BACKEND` verifies and selects
-the previous generation. ComfyUI retains persistent model/data locations and
+installations are preserved. Use `inference-manager install BACKEND --version VERSION`
+to select an older compatible release. ComfyUI retains persistent model/data locations and
 custom nodes; unresolved dependency conflicts prevent activation. Custom-node
 `install.py` scripts still use their native installation procedure.
 
@@ -346,7 +505,7 @@ Install the renamed distribution with `uv tool install .` and use
 command and module are no longer shipped.
 
 Installation migrates the previous `~/.llm-control/` home into
-`~/.inference-manager/` with a backup and validation before activation. Existing
+`~/.inference-manager/` with validation before activation and an optional backup. Existing
 configuration, custom patches and relative paths are preserved during relocation.
 Explicit external model caches and backend installations remain external.
 

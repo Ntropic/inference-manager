@@ -178,9 +178,9 @@ def catalog_requirements(config_dir: Path, backend: str, *, installed=None) -> t
 
 
 # audit: purpose=dependencies.inspect; effects=filesystem; role=shared-helper
-def patch_constraints(groups, *, installed=None, choices=None) -> tuple[dict[str, str], dict[str, list[str]]]:
+def patch_constraints(groups, *, installed=None, choices=None, overrides=None) -> tuple[dict[str, str], dict[str, list[str]]]:
     """Intersect selected implementations, never alternatives of the same patch."""
-    from .monkey_patches import patch_requirements, select_patch
+    from .monkey_patches import patch_requirements, patch_overrides, select_patch
 
     requirements, origins = {}, {}
     for selector, group in groups:
@@ -194,6 +194,9 @@ def patch_constraints(groups, *, installed=None, choices=None) -> tuple[dict[str
             raise RuntimeError(f'{selector}: patch variants require installed versions or installation resolution')
         for path in files:
             targets = patch_requirements(path)
+            declared = patch_overrides(path)
+            if overrides is not None:
+                overrides.update(combine_requirements(overrides, declared))
             requirements = combine_requirements(requirements, targets)
             for package in targets:
                 origins.setdefault(package, [])
@@ -236,40 +239,87 @@ def source_release(policy: dict, constraints: Mapping[str, str], prefix: str, en
 
 
 # audit: purpose=runtime.install,dependencies.inspect; effects=filesystem,network,process; role=shared-helper
-def resolve_recipe(plugin, project: Path, destination: Path, config_dir: Path, env: Mapping[str, str], uv: str) -> tuple[Path, dict[str, str], dict]:
-    """Resolve alternatives with uv, keeping the newest compatible backend solution."""
+def resolve_recipe(plugin, project: Path, destination: Path, config_dir: Path, env: Mapping[str, str], uv: str, *, choose_version=None) -> tuple[Path, dict[str, str], dict]:
+    """Resolve alternatives with uv, preferring the compatible locked backend."""
     import itertools
     import shutil
     import tempfile
+    from .monkey_patches import select_patch
+    from .config import backend_env_prefix
 
     catalog = catalog_patch_groups(config_dir, plugin.NAME)
     groups = dict.fromkeys(tuple(group) for _, group in catalog if len(group) > 1)
     if not groups:
-        constraints, origins = patch_constraints(catalog)
-        return _resolve_recipe(plugin, project, destination, env, uv, constraints, origins)
-    if not tomllib.loads((project / 'pyproject.toml').read_text()).get('tool', {}).get('inference-manager'):
+        overrides = {}
+        constraints, origins = patch_constraints(catalog, overrides=overrides)
+        result = _resolve_recipe(plugin, project, destination, env, uv, constraints, origins, overrides=overrides)
+        if choose_version is not None:
+            recipe, child, metadata = result
+            native = metadata.get('source') or {}
+            version = native.get('version') or resolved_versions(recipe, plugin, child, uv).get(metadata.get('package', plugin.NAME), 'recipe lock')
+            if choose_version([version]) != version:
+                raise RuntimeError('install aborted: invalid version selection')
+        return result
+    policy = tomllib.loads((project / 'pyproject.toml').read_text()).get('tool', {}).get('inference-manager')
+    if not policy:
         raise RuntimeError('patch variants require a backend version-resolution policy')
+    pin = env.get(backend_env_prefix(plugin.NAME) + '_VERSION')
     best, errors = None, []
+    candidates = {}
+    locked = {item['name']: item['version'] for item in tomllib.loads((project / 'uv.lock').read_text())['package']}
+    try:
+        preferred = [tuple(next(iter(select_patch(dict.fromkeys(group), locked))) for group in groups)]
+    except RuntimeError:
+        preferred = []
+    seen = set()
     destination.parent.mkdir(parents=True, exist_ok=True)
     # ponytail: enumerate variant combinations; add solver-level alternatives if catalogs make this costly.
     with tempfile.TemporaryDirectory(prefix='patch-resolution-', dir=destination.parent) as temporary:
-        for index, combination in enumerate(itertools.product(*groups)):
-            constraints, origins = patch_constraints(catalog, choices=dict(zip(groups, combination)))
+        for index, combination in enumerate(itertools.chain(preferred, itertools.product(*groups))):
+            overrides = {}
+            constraints, origins = patch_constraints(catalog, choices=dict(zip(groups, combination)), overrides=overrides)
+            if pin:
+                constraints = combine_requirements(constraints, {policy['package']: str(Version(pin))})
+            identity = (tuple(sorted(constraints.items())), tuple(sorted(overrides.items())))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            # Exact pins can prove a combination impossible without invoking uv.
+            conflict = False
+            for package, wanted in constraints.items():
+                specifiers = SpecifierSet(wanted)
+                pins = [spec.version for spec in specifiers if spec.operator == '==' and '*' not in spec.version]
+                if pins and not any(specifiers.contains(pin, prereleases=True) for pin in pins):
+                    errors.append(f'incompatible patch requirements: {package}{wanted}')
+                    conflict = True
+                    break
+            if conflict:
+                continue
             candidate = Path(temporary) / str(index)
             try:
-                _, child, metadata = _resolve_recipe(plugin, project, candidate, env, uv, constraints, origins)
+                _, child, metadata = _resolve_recipe(plugin, project, candidate, env, uv, constraints, origins, overrides=overrides)
                 versions = resolved_versions(candidate, plugin, child, uv)
                 if native := metadata.get('source'):
                     versions[metadata['package']] = native['version']
                 _, selected_origins = patch_constraints(catalog, installed=versions)
                 version = Version(versions[metadata['package']])
-                if best is None or version > best[0]:
-                    best = (version, candidate, child, metadata)
+                preference = (str(version) == locked.get(metadata['package']), version)
+                metadata['patch_origins'] = selected_origins
+                candidates.setdefault(version, (preference, candidate, child, metadata))
+                if best is None or preference > best[0]:
+                    best = (preference, candidate, child, metadata)
                     metadata['patch_origins'] = selected_origins
+                if choose_version is None and (preference[0] or pin):
+                    break
             except (RuntimeError, subprocess.SubprocessError) as exc:
                 errors.append(str(exc))
         if best is None:
             raise RuntimeError('no compatible patch/backend combination:\n' + '\n'.join(dict.fromkeys(errors)))
+        if choose_version is not None:
+            selected = choose_version([str(version) for version in sorted(candidates, reverse=True)])
+            if selected not in {str(version) for version in candidates}:
+                raise RuntimeError('install aborted: invalid version selection')
+            best = candidates[Version(selected)]
         _, candidate, child, metadata = best
         shutil.copytree(candidate, destination, dirs_exist_ok=True)
     metadata['recipe'] = str(destination)
@@ -300,7 +350,7 @@ def resolved_versions(project: Path, plugin, env: Mapping[str, str], uv: str) ->
 
 
 # audit: purpose=runtime.install,dependencies.inspect; effects=filesystem,network,process; role=internal
-def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, str], uv: str, constraints: dict, origins: dict) -> tuple[Path, dict[str, str], dict]:
+def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, str], uv: str, constraints: dict, origins: dict, *, overrides=None) -> tuple[Path, dict[str, str], dict]:
     """Resolve an installation copy; shipped declarations and active runtimes stay untouched."""
     import shutil
     from .config import backend_env_prefix
@@ -308,11 +358,17 @@ def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, 
 
     manifest = tomllib.loads((project / 'pyproject.toml').read_text())
     policy = manifest.get('tool', {}).get('inference-manager', {})
+    overrides = overrides or {}
+    override_names = {canonicalize_name(Requirement(name).name) for name in overrides}
     if not policy:
+        if overrides:
+            raise RuntimeError('dependency overrides require a backend version-resolution policy')
         return project, dict(env), {}
     policy = {**policy, 'package': canonicalize_name(policy['package'])}
     prefix = backend_env_prefix(plugin.NAME)
     package = policy['package']
+    if package in override_names:
+        raise ValueError('dependency overrides cannot override the backend version policy')
     supported = SpecifierSet(policy.get('versions', ''))
     constraints = combine_requirements(constraints, {package: str(supported)})
     if pin := env.get(prefix + '_VERSION'):
@@ -324,6 +380,19 @@ def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, 
     destination.mkdir(parents=True)
     for name in ('pyproject.toml', 'uv.lock'):
         shutil.copy2(project / name, destination / name)
+    if overrides:
+        if 'override-dependencies' in manifest.get('tool', {}).get('uv', {}):
+            raise ValueError('recipe already declares dependency overrides; merge them explicitly first')
+        values = [name + constraints[canonicalize_name(Requirement(name).name)] for name in sorted(overrides)]
+        path = destination / 'pyproject.toml'
+        text = path.read_text()
+        declaration = 'override-dependencies = ' + json.dumps(values) + '\n'
+        if '[tool.uv]' in text:
+            text = text.replace('[tool.uv]', '[tool.uv]\n' + declaration, 1)
+        else:
+            text += '\n[tool.uv]\n' + declaration
+        path.write_text(text)
+        print('Explicit patch dependency overrides: ' + ', '.join(values), flush=True)
     requirements = {canonicalize_name(req.name): req for item in manifest['project']['dependencies'] if (req := Requirement(item))}
     requested = []
     for name, wanted in constraints.items():
@@ -333,7 +402,7 @@ def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, 
         specifier = SpecifierSet(wanted)
         if req and req.url:
             continue  # Preserve wheel URL/hash; final version verification still applies.
-        if req and name != package:
+        if req and name != package and name not in override_names:
             specifier &= req.specifier
         extra = '[' + ','.join(sorted(req.extras)) + ']' if req and req.extras else ''
         marker = '; ' + str(req.marker) if req and req.marker else ''
@@ -343,15 +412,51 @@ def _resolve_recipe(plugin, project: Path, destination: Path, env: Mapping[str, 
         if requested:
             _run([uv, 'add', '--frozen', '--raw', '--project', str(destination), *requested], env=child, cwd=destination)
         prereleases = ['--prerelease-package', package + '=disallow'] if not source else []
-        _run([uv, 'lock', '--upgrade', '--resolution', 'highest', '--prerelease', 'if-necessary',
+        _run([uv, 'lock', '--prerelease', 'if-necessary',
               *prereleases, '--project', str(destination), '--python', str(getattr(plugin, 'PYTHON_VERSION', '3.12'))],
              env=child, cwd=destination)
     except RuntimeError as exc:
         raise RuntimeError(f'{exc}\nCompatibility requirements: {constraints}\nSelected by: {origins}') from exc
-    return destination, child, {'package': package, 'supported': str(supported), 'requirements': constraints, 'patch_origins': origins, 'source': source, 'recipe': str(destination)}
+    return destination, child, {'package': package, 'supported': str(supported), 'requirements': constraints, 'dependency_overrides': {name: constraints[canonicalize_name(Requirement(name).name)] for name in overrides}, 'patch_origins': origins, 'source': source, 'recipe': str(destination)}
 
 
 # audit: purpose=runtime.verify; effects=filesystem,process; role=shared-helper
+def verify_overridden_dependencies(runtime: Path, overrides: Mapping[str, str], env: Mapping[str, str], uv: str) -> None:
+    """Keep uv's full check; allow only recorded version-pin exceptions.
+
+    Unknown diagnostics fail closed rather than hiding a new class of problem.
+    No installed distribution metadata is modified.
+    """
+    expected = {canonicalize_name(Requirement(name).name): wanted for name, wanted in overrides.items()}
+    installed = installed_versions(python_executable(runtime), expected, env=env, cwd=runtime)
+    check_versions(expected, installed)
+    result = subprocess.run(
+        [uv, 'pip', 'check', '--color', 'never', '--python', str(python_executable(runtime))],
+        env=dict(env), cwd=runtime, capture_output=True, text=True, check=False,
+    )
+    if result.returncode == 0:
+        return
+    diagnostics = result.stdout + result.stderr
+    count, accepted = None, []
+    for line in diagnostics.splitlines():
+        if not line or re.fullmatch(r'Using Python .+ environment at: .+|Checked \d+ packages? in .+', line):
+            continue
+        if match := re.fullmatch(r'Found (\d+) incompatibilit(?:y|ies)', line):
+            count = int(match[1])
+            continue
+        match = re.fullmatch(r'The package `[^`]+` requires `([^`]+)`, but `([^`]+)` is installed', line)
+        if match:
+            requirement = Requirement(match[1])
+            name = canonicalize_name(requirement.name)
+            if name in expected and installed[name] == match[2] and version_constraint(expected[name]).contains(match[2], prereleases=True):
+                accepted.append(line)
+                continue
+        raise RuntimeError('dependency verification failed:\n' + diagnostics)
+    if result.returncode != 1 or not accepted or count != len(accepted):
+        raise RuntimeError('dependency verification failed:\n' + diagnostics)
+    print('Verified dependencies; accepted explicit runtime overrides:\n' + '\n'.join(accepted), flush=True)
+
+
 def verify_resolution(runtime: Path, source: Path, env: Mapping[str, str]) -> None:
     """Recheck current patch selections as well as the generation's recorded requirements."""
     from .runtime import read_json_object

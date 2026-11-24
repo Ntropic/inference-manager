@@ -9,28 +9,12 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = (
-    ROOT / ".inference-manager" / "backends" / "vllm" / "install.sh",
-    ROOT / ".inference-manager" / "backends" / "llama_cpp" / "install.sh",
-)
-
-
-@pytest.mark.parametrize("script", SCRIPTS)
-def test_installer_shell_syntax_and_help(script: Path) -> None:
-    subprocess.run(["bash", "-n", script], check=True)
-    completed = subprocess.run(
-        [script, "--help"],
-        check=True,
-        text=True,
-        capture_output=True,
-    )
-    assert "--rebuild" in completed.stdout
-    assert "--no-start" not in completed.stdout
+VLLM_BACKEND = ROOT / ".inference-manager" / "backends" / "vllm"
 
 
 def test_pytorch_index_is_scoped_to_pytorch_packages() -> None:
     project = tomllib.loads(
-        (SCRIPTS[0].parent / "recipes/sm120/pyproject.toml").read_text()
+        (VLLM_BACKEND / "recipes/sm120/pyproject.toml").read_text()
     )
     index = project["tool"]["uv"]["index"][0]
     assert index["explicit"] is True
@@ -38,23 +22,13 @@ def test_pytorch_index_is_scoped_to_pytorch_packages() -> None:
 
 
 def test_vllm_installer_pins_cuda_build_toolchain() -> None:
-    installer = SCRIPTS[0].read_text(encoding="utf-8")
-    project = (SCRIPTS[0].parent / "recipes/sm120/pyproject.toml").read_text(
+    project = (VLLM_BACKEND / "recipes/sm120/pyproject.toml").read_text(
         encoding="utf-8"
     )
-    env = (ROOT / ".inference-manager" / ".env.example").read_text(encoding="utf-8")
 
-    for package in (
-        "nvidia-cuda-runtime",
-        "nvidia-cuda-nvcc",
-        "nvidia-cuda-crt",
-        "nvidia-cuda-cccl",
-        "nvidia-nvvm",
-    ):
-        assert f'"{package}==13.0.' in project
-        assert package.upper().replace("-", "_") not in env
-    assert "INFERENCE_MANAGER_VLLM_RECIPE=sm120" in installer
-    assert "nvidia-cuda-nvcc" not in (SCRIPTS[0].parent / "pyproject.toml").read_text()
+    assert '"cuda-toolkit[nvcc,cccl]==13.0.3.0"' in project
+    assert '"cuda-toolkit[nvcc,cccl]==13.0.3.0"' in (VLLM_BACKEND / "pyproject.toml").read_text()
+    assert "nvidia-cuda-nvcc" not in (VLLM_BACKEND / "pyproject.toml").read_text()
 
 
 def test_systemd_template_has_only_renderable_paths() -> None:
@@ -74,7 +48,7 @@ def test_systemd_template_has_only_renderable_paths() -> None:
     assert "{" not in rendered
     assert "/home/" not in template
     assert ".venv" + "-pr" not in template
-    assert "WorkingDirectory=/tmp/checkout" in rendered
+    assert "WorkingDirectory=/tmp/config" in rendered
     assert "EnvironmentFile=/tmp/config/.env" in rendered
     assert 'ExecStart="/tmp/checkout/.venv/bin/python" -m inference_manager.app' in rendered
     assert "CUDA_HOME" not in rendered
@@ -135,51 +109,43 @@ def test_checkout_bootstrap_uses_an_isolated_uv_tool(monkeypatch) -> None:
     monkeypatch.setattr(builtins, "__import__", import_without_dependencies)
     monkeypatch.setattr(globals_["shutil"], "which", lambda _: "/usr/bin/uv")
     monkeypatch.setattr(globals_["os"], "execvpe", execute)
-    monkeypatch.setattr(globals_["sys"], "argv", ["inference-manager", "install", "vllm"])
+    monkeypatch.setattr(globals_["sys"], "argv", ["inference-manager", "--help"])
     with pytest.raises(SystemExit) as result:
         launcher["run"]()
     assert result.value.code == 0
-    assert calls == [["/usr/bin/uv", "tool", "run", "--python", "3.12", "--from", str(ROOT), "inference-manager", "install", "vllm"]]
+    assert calls == [["/usr/bin/uv", "tool", "run", "--python", "3.12", "--from", str(ROOT), "inference-manager", "--help"]]
 
 
-@pytest.mark.parametrize(
-    "arguments,action",
-    [([], "install"), (["--rebuild"], "install"), (["--rollback"], "rollback")],
-)
-@pytest.mark.parametrize("script,backend", list(zip(SCRIPTS, ("vllm", "llama.cpp"))))
-def test_legacy_installers_delegate_without_touching_shared_runtime(
-    tmp_path, arguments, action, script, backend
-):
-    command = [action, backend, *(["--rebuild"] if arguments == ["--rebuild"] else [])]
-    interpreter = tmp_path / "fake python"
-    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
-    interpreter.chmod(0o755)
-    previous = tmp_path / ".venv.previous"
-    previous.mkdir()
-    sentinel = previous / "keep"
-    sentinel.write_text("existing runtime", encoding="utf-8")
-    result = subprocess.run(
-        [script, *arguments],
-        env={**os.environ, "INFERENCE_MANAGER_PYTHON": str(interpreter)},
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.splitlines() == ["-m", "inference_manager.cli.main", *command]
-    assert sentinel.read_text() == "existing runtime"
-    assert not (tmp_path / ".venv").exists()
+@pytest.mark.parametrize("failure", [False, True])
+def test_install_bootstraps_permanent_manager_then_forwards_arguments(monkeypatch, tmp_path, failure):
+    launcher = runpy.run_path(str(ROOT / "inference-manager"))
+    globals_ = launcher["run"].__globals__
+    calls = []
+    arguments = ["install", "--service"]
+    monkeypatch.setattr(globals_["sys"], "argv", ["inference-manager", *arguments])
+    monkeypatch.setattr(globals_["shutil"], "which", lambda _: "/usr/bin/uv")
 
+    def install(command, *, check):
+        assert check
+        calls.append(command)
+        if failure:
+            raise subprocess.CalledProcessError(7, command)
 
-def test_obsolete_vllm_accept_flag_keeps_previous_runtimes(tmp_path):
-    backup = tmp_path / ".venv.previous"
-    backup.mkdir()
-    result = subprocess.run(
-        [SCRIPTS[0], "--accept-upgrade"],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert "retained" in result.stdout
-    assert backup.is_dir()
+    def directory(command, *, text):
+        assert text and command == ["/usr/bin/uv", "tool", "dir", "--bin"]
+        return str(tmp_path / "tool bin") + "\n"
+
+    def execute(program, command):
+        expected = str(tmp_path / "tool bin" / ("inference-manager.exe" if os.name == "nt" else "inference-manager"))
+        assert program == expected and command == [expected, *arguments]
+        calls.append(command)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(globals_["subprocess"], "run", install)
+    monkeypatch.setattr(globals_["subprocess"], "check_output", directory)
+    monkeypatch.setattr(globals_["os"], "execv", execute)
+    with pytest.raises(SystemExit) as result:
+        launcher["run"]()
+    assert result.value.code == (7 if failure else 0)
+    assert calls[0] == ["/usr/bin/uv", "tool", "install", "--python", "3.12", "--force", str(ROOT)]
+    assert len(calls) == (1 if failure else 2)

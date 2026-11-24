@@ -34,7 +34,7 @@ def mock_install_configuration(monkeypatch):
 @pytest.mark.parametrize(
     ("arguments", "path", "payload"),
     [
-        (["one", "two@small"], "/control/memory", {"names": ["one", "two@small"]}),
+        (["--memory", "one", "two@small"], "/control/memory", {"names": ["one", "two@small"]}),
         (["--recalibrate", "one"], "/control/memory/recalibrate", {"name": "one"}),
     ],
 )
@@ -52,16 +52,16 @@ def test_memory_cli_forwards_selectors_and_recalibration(
             }
         ),
     )
-    assert CONTROL["main"](["memory", *arguments]) == 0
+    assert CONTROL["main"](["info", *arguments]) == 0
     assert calls == [("POST", path, payload)]
     assert json.loads(capsys.readouterr().out) == {"fits": None}
 
 
 def test_memory_cli_rejects_ad_hoc_reserve_and_mixed_operations():
     with pytest.raises(SystemExit):
-        CONTROL["main"](["memory", "--reserve-gib", "2"])
-    with pytest.raises(SystemExit, match="without comparison names"):
-        CONTROL["main"](["memory", "one", "--recalibrate", "two"])
+        CONTROL["main"](["info", "--memory", "--reserve-gib", "2"])
+    with pytest.raises(SystemExit):
+        CONTROL["main"](["info", "--memory", "one", "--recalibrate", "two"])
 
 
 def test_backend_metrics_uses_public_auth(monkeypatch) -> None:
@@ -151,6 +151,7 @@ def test_install_interactively_dispatches_selected_backends(
     calls = []
     backends = {
         name: SimpleNamespace(
+            NAME=name,
             DISPLAY_NAME=name,
             install=lambda root, config_dir, selected_env, *, rebuild, name=name: (
                 calls.append((name, root, config_dir, selected_env, rebuild)) or 0
@@ -160,8 +161,8 @@ def test_install_interactively_dispatches_selected_backends(
     }
     globals_ = CONTROL["cmd_install"].__globals__
     monkeypatch.setattr(CONTROL["sys"], "stdin", TTY())
-    monkeypatch.setitem(globals_, "install_config_dir", lambda: config)
-    monkeypatch.setitem(globals_, "load_backends", lambda: backends)
+    monkeypatch.setitem(globals_, "install_config_dir", lambda **_: config)
+    monkeypatch.setitem(globals_, "load_backends", lambda **_: backends)
     monkeypatch.setitem(
         globals_, "validate_install_env", lambda _config, _backends=None: env
     )
@@ -176,7 +177,7 @@ def test_install_interactively_dispatches_selected_backends(
         globals_, "read_env", lambda _: {"INFERENCE_MANAGER_BACKEND_API_KEY": "secret"}
     )
     monkeypatch.setitem(globals_, "config_environment", lambda _: env)
-    assert CONTROL["main"](["install", "--rebuild"]) == 0
+    assert CONTROL["main"](["install", "--rebuild", "--yes"]) == 0
     assert calls == [
         ("vllm", CONTROL["ROOT"], config, env, True),
         ("third", CONTROL["ROOT"], config, env, True),
@@ -361,6 +362,31 @@ def test_monitor_line_is_compact() -> None:
         line.replace("Waiting: 0 reqs,", "Waiting: 0 reqs, Deferred: 2 reqs,")
     )
     assert deferred and CONTROL["format_monitor_line"](deferred)
+
+
+@pytest.mark.parametrize('extra', ['', 'Deferred: 2 reqs, ', 'Preemptions: 3, ',
+                                   'Deferred: 2 reqs, Preemptions: 3, ',
+                                   'Finished: 0 reqs, ',
+                                   'Deferred: 2 reqs, Preemptions: 3, Finished: 4 reqs, '])
+@pytest.mark.parametrize('prefix', [None, 0.0, 81.2])
+def test_monitor_optional_fields(extra, prefix):
+    line = (
+        '(APIServer pid=3016456) INFO 10-06 12:15:17 [loggers.py:320] Engine 000: '
+        'Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 16.6 tokens/s, '
+        f'Running: 1 reqs, Waiting: 0 reqs, {extra}GPU KV cache usage: 2.6%'
+    )
+    if prefix is not None:
+        line += f', Prefix cache hit rate: {prefix}%'
+    # Other cache statistics must not be mistaken for the local prefix rate.
+    line += ', External prefix cache hit rate: 42.0%, MM cache hit rate: 60.0%'
+    values = vllm_backend.monitor_line(line)
+    assert values is not None
+    assert values['generation'] == 16.6
+    assert values['active'] == 1
+    assert values['prefix_hit'] == prefix
+    row = CONTROL['format_monitor_line'](values).split(' │ ')
+    assert row[-2].strip() == ('-' if prefix is None else f'{prefix:.1f}')
+    assert vllm_backend.monitor_line('unrelated log message') is None
 
 
 def test_kernel_events_compact_repeated_numeric_variants() -> None:
@@ -665,10 +691,12 @@ def test_resident_controls_forward_named_targets(monkeypatch, capsys, arguments,
     assert capsys.readouterr().out
 
 
-def test_info_watch_uses_status_without_backend_metrics(monkeypatch, capsys):
+def test_info_watch_is_compact_and_delegates_backend_details(monkeypatch, capsys):
     calls = []
     payload = {
-        "selected_model": "one",
+        "selected_model": "one", "loaded_model": None, "backend_status": "ready",
+        "record": {"backend": "fake", "args": {"secret-detail": "not printed"}},
+        "backend_launch_status": {'gpu_memory': {'devices': [{'uuid': 'GPU-a', 'name': 'test GPU'}]}},
         "residents": [{"model": "one", "backend": "fake", "instance_id": "resident", "state": "offloaded",
                        "offload_mode": "release", "gpu_ids": ["GPU-a"], "active_requests": 0,
                        "current": {"gpu_gib": [["GPU-a", 1.5]]},
@@ -677,8 +705,22 @@ def test_info_watch_uses_status_without_backend_metrics(monkeypatch, capsys):
         "waiting": [{"request_id": "request", "name": "two", "kind": "inference", "reason": "GPU occupied"}],
     }
     globals_ = CONTROL["cmd_info"].__globals__
-    monkeypatch.setitem(globals_, "request", lambda method, path: calls.append((method, path)) or payload)
-    monkeypatch.setitem(globals_, "read_backend_metrics", lambda: pytest.fail("status requested native metrics"))
+    def request(method, path, *, timeout):
+        assert timeout == 5
+        assert path == '/control/models/current'
+        calls.append((method, path))
+        return payload
+    monkeypatch.setitem(globals_, 'request', request)
+    def metrics(_selector):
+        output = capsys.readouterr().out  # Printed before fetching details.
+        assert 'Loaded: none' in output and 'GPU: test GPU' in output
+        assert 'secret-detail' not in output and 'Current:' not in output
+        return 'native metrics'
+    monkeypatch.setitem(globals_, 'read_backend_metrics', metrics)
+    def info(current, text):
+        assert current is payload and text == 'native metrics'
+        return ['Compact backend detail']
+    monkeypatch.setitem(globals_, 'load_backends', lambda: {'fake': SimpleNamespace(info=info)})
 
     def sleep(_interval):
         if len(calls) == 2:
@@ -686,12 +728,64 @@ def test_info_watch_uses_status_without_backend_metrics(monkeypatch, capsys):
 
     monkeypatch.setattr(globals_["time"], "sleep", sleep)
     assert CONTROL["main"](["info", "--watch", "--interval", "0.1"]) == 0
-    assert calls == [("GET", "/control/status")] * 2
+    assert calls == [('GET', '/control/models/current')] * 2
     output = capsys.readouterr().out
-    assert "offloaded (release)" in output
-    assert "GPU-a (1.50 GiB)" in output
-    assert "1/3 operations, paused" in output
-    assert "GPU occupied" in output
+    assert output == 'Compact backend detail\n'
+
+
+def test_info_json_only_fetches_requested_current_status(monkeypatch, capsys):
+    globals_ = CONTROL['cmd_info'].__globals__
+    def request(method, path, *, timeout):
+        assert path == '/control/models/current' and timeout == 5
+        return {'selected_model': 'one', 'loaded_model': None}
+    monkeypatch.setitem(globals_, 'request', request)
+    assert CONTROL['main'](['info', '--json']) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['selected_model'] == 'one'
+    assert report == {'selected_model': 'one', 'loaded_model': None}
+
+
+def test_vllm_info_restores_cache_summary():
+    payload = {'record': {'name': 'one'}, 'backend_launch_status': {
+        'args': {'kv-offloading-size': 16}, 'memory_profile': {'allocated_kv_cache_gib': 8}}}
+    text = '\n'.join([
+        'vllm:kv_cache_usage_perc 0.25',
+        'vllm:cache_config_info{kv_cache_size_tokens="100000"} 1',
+        'vllm:kv_offload_cpu_cache_usage_perc 0.5',
+        'vllm:kv_offload_load_bytes_total 1073741824',
+        'vllm:kv_offload_store_bytes_total 2147483648',
+    ])
+    lines = vllm_backend.info(payload, text)
+    assert lines == [
+        'GPU KV cache: 2.00/8.00 GiB active (25.0%); capacity 100,000 tokens',
+        'CPU KV offload: 16.00 GiB configured (resident occupancy unavailable); capacity ~200,000 tokens',
+        'CPU transfer pressure: 8.00 GiB pinned (50.0%)',
+        'KV transferred: 2.00 GiB GPU→CPU, 1.00 GiB CPU→GPU',
+    ]
+    assert vllm_backend.info({}, '') == ['GPU KV cache: unavailable', 'CPU KV offload: disabled']
+
+
+def test_info_timeout_is_reported_without_a_traceback(monkeypatch):
+    globals_ = CONTROL['cmd_info'].__globals__
+    def request(*args, **kwargs):
+        assert kwargs['timeout'] == 5
+        raise globals_['requests'].Timeout('manager timed out')
+    monkeypatch.setitem(globals_, 'request', request)
+    with pytest.raises(SystemExit, match='status request failed: manager timed out'):
+        CONTROL['main'](['info'])
+
+
+def test_readable_info_preserves_allocations_and_hides_nested_hashes():
+    original = {'request_id': 'task-hash', 'resident': {'instance_id': 'resident-hash',
+                'identity': 'config-hash', 'gpu_ids': ['GPU-a', 'GPU-b'],
+                'estimates': {'GPU-a': 1.5, 'GPU-b': 2.5}}}
+    devices = [{'uuid': 'GPU-a', 'name': 'RTX 5090', 'index': 0},
+               {'uuid': 'GPU-b', 'name': 'RTX 5090', 'index': 1}]
+    result = CONTROL['readable_info'](original, devices)
+    assert result == {'resident': {'gpu_ids': ['RTX 5090 (GPU 0)', 'RTX 5090 (GPU 1)'],
+                                  'estimates': {'RTX 5090 (GPU 0)': 1.5, 'RTX 5090 (GPU 1)': 2.5}}}
+    assert original['request_id'] == 'task-hash'
+    assert CONTROL['readable_info']({'gpu_ids': ['GPU-missing']}, []) == {'gpu_ids': ['GPU-missing']}
 
 
 @pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])

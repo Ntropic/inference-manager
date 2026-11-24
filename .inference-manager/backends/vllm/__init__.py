@@ -56,7 +56,7 @@ PYTHON_VERSION = "3.12"
 RESERVED_ARGS = frozenset({"model", "host", "port", "served-model-name", "api-key"})
 # Retain the obsolete key only to reject it with migration guidance, not drop it.
 MODEL_KEYS = frozenset({"vision_device", "monkey_patches", "vllm_patches"})
-VARIANT_KEYS = frozenset({"launch_env", "monkey_patches", "vllm_patches"})
+VARIANT_KEYS = frozenset({"launch_env", "monkey_patches", "vllm_patches", "inherit_monkey_patches", "vision_device"})
 SLEEP_LEVELS = frozenset({1, 2})
 OFFLOAD_MODES = ("sleep-1", "sleep-2")
 INTERNAL_ROUTES = frozenset(
@@ -112,8 +112,10 @@ _MONITOR_RE = re.compile(
     r"Avg generation throughput: (?P<generation>[\d.]+) tokens/s, "
     r"Running: (?P<active>\d+) reqs, Waiting: (?P<queued>\d+) reqs, "
     r"(?:Deferred: \d+ reqs, )?"
-    r"GPU KV cache usage: (?P<gpu_kv_usage>[\d.]+)%, "
-    r"Prefix cache hit rate: (?P<prefix_hit>[\d.]+)%"
+    r"(?:Preemptions: \d+, )?"
+    r"(?:Finished: \d+ reqs, )?"
+    r"GPU KV cache usage: (?P<gpu_kv_usage>[\d.]+)%"
+    r"(?:, Prefix cache hit rate: (?P<prefix_hit>[\d.]+)%)?"
 )
 
 SUPERVISOR_ENV = frozenset(
@@ -248,6 +250,10 @@ def validate_record(record: dict[str, Any]) -> None:
         raise ValueError("vision_device must be 'cpu' when provided")
     for name, item in [(None, record), *(record.get("variants") or {}).items()]:
         label = f"variant '{name}' " if name is not None else ""
+        if item.get("vision_device") not in {None, "cpu"}:
+            raise ValueError(f"{label}vision_device must be 'cpu' when provided")
+        if "inherit_monkey_patches" in item and not isinstance(item["inherit_monkey_patches"], bool):
+            raise ValueError(f"{label}inherit_monkey_patches must be a boolean")
         if "vllm_patches" in item:
             raise ValueError(f"{label}vllm_patches is obsolete; run inference-manager migrate-config")
         blocked = {
@@ -278,12 +284,19 @@ def merge_variant(
     record: Mapping[str, Any], variant: Mapping[str, Any]
 ) -> dict[str, Any]:
     merged = dict(record)
+    if "vision_device" in variant:
+        merged["vision_device"] = variant["vision_device"]
     merged["launch_env"] = {
         **(record.get("launch_env") or {}),
         **(variant.get("launch_env") or {}),
     }
+    if not variant.get("inherit_monkey_patches", True):
+        merged["monkey_patches"] = variant.get("monkey_patches", [])
+        return merged
     if "monkey_patches" in variant:
         merged["monkey_patches"] = variant["monkey_patches"]
+        if variant["monkey_patches"] == []:
+            return merged
     return merge_record(record, merged)
 
 
@@ -558,8 +571,13 @@ def resolve_environment(env: Mapping[str, str], config_dir: Path) -> dict[str, s
 # audit: purpose=environment.resolve; effects=filesystem; role=plugin-hook
 def prepare_environment(env: Mapping[str, str]) -> dict[str, str]:
     import inference_manager
+    from inference_manager.config import resolve_path
 
     child = dict(env)
+    for setting, names in (("INFERENCE_MANAGER_CC", ("CC",)), ("INFERENCE_MANAGER_CXX", ("CXX", "CUDAHOSTCXX"))):
+        if value := child.get(setting):
+            compiler = str(resolve_path(Path(child.get("INFERENCE_MANAGER_CONFIG_DIR") or "."), value))
+            child.update({name: compiler for name in names})
     child["INFERENCE_MANAGER_PACKAGE_DIR"] = str(Path(inference_manager.__file__).resolve().parent)
     for name in SUPERVISOR_ENV:
         child.pop(name, None)
@@ -576,8 +594,6 @@ def prepare_environment(env: Mapping[str, str]) -> dict[str, str]:
         "INFERENCE_MANAGER_VLLM_CUDA_HOME", child.get("INFERENCE_MANAGER_CUDA_HOME")
     )
     if cuda_home:
-        from inference_manager.config import resolve_path
-
         cuda_home = str(
             resolve_path(Path(child.get("INFERENCE_MANAGER_CONFIG_DIR") or "."), cuda_home)
         )
@@ -871,8 +887,19 @@ def wrap_command(command: list[str], env: dict[str, str]) -> list[str]:
             str(Path(env.get("INFERENCE_MANAGER_CONFIG_DIR") or Path.home() / ".inference-manager") / "state/logs"),
         )
     )
+    tensor_ops = env.pop("INFERENCE_MANAGER_COMPUTE_SANITIZER_TENSOR_OPS", "") == "1"
     if env.pop("INFERENCE_MANAGER_COMPUTE_SANITIZER", "") != "1":
         return command
+    skip_args = []
+    if calibration := env.get('INFERENCE_MANAGER_PREFILL_CALIBRATION'):
+        ready = Path(calibration + '.ready')
+        if not ready.exists():
+            return command
+        measured = json.loads(ready.read_text())
+        count = measured['launches']
+        if type(count) is not int or count <= 0 or count != len(measured['calls']):
+            raise RuntimeError('invalid measured sanitizer launch count')
+        skip_args = ['--launch-skip', str(count)]
     if not sanitizer.is_file():
         raise RuntimeError(f"compute-sanitizer not found: {sanitizer}")
     raw_filters = env.pop("INFERENCE_MANAGER_COMPUTE_SANITIZER_KERNELS", "")
@@ -889,9 +916,12 @@ def wrap_command(command: list[str], env: dict[str, str]) -> list[str]:
         raise RuntimeError(
             "INFERENCE_MANAGER_COMPUTE_SANITIZER_KERNELS must be a JSON list of names"
         )
-    log_path = log_dir / "compute-sanitizer.log"
+    log_name = (f"compute-sanitizer.{time.time_ns()}.{os.getpid()}.log"
+                if tensor_ops else "compute-sanitizer.log")
+    log_path = log_dir / log_name
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.unlink(missing_ok=True)
+    if not tensor_ops:
+        log_path.unlink(missing_ok=True)
     filter_args = [
         item
         for name in filters
@@ -911,7 +941,9 @@ def wrap_command(command: list[str], env: dict[str, str]) -> list[str]:
         "yes",
         "--log-file",
         str(log_path),
+        *(["--check-tensor-ops", "yes"] if tensor_ops else []),
         *filter_args,
+        *skip_args,
         *command,
     ]
 
@@ -1187,8 +1219,50 @@ def metrics(text: str, model: str) -> dict[str, Any]:
     return result
 
 
+# audit: purpose=ui.format; effects=pure; role=plugin-hook
+def info(payload: dict, text: str) -> list[str]:
+    """Compact cache summary from launch measurements and native metrics."""
+    launch = payload.get('backend_launch_status') or {}
+    record = payload.get('record') or {}
+    memory = launch.get('memory_profile') or {}
+    args = launch.get('args') or record.get('args') or {}
+    model = (launch.get('served_names') or [record.get('name')])[0]
+    values = metrics(text, model)
+    total = memory.get('allocated_kv_cache_gib') or memory.get('available_kv_cache_gib')
+    usage = values.get('kv_cache_usage')
+    tokens = values.get('kv_cache_tokens')
+    if total is not None and usage is not None:
+        line = f'GPU KV cache: {total * usage:.2f}/{total:.2f} GiB active ({usage * 100:.1f}%)'
+    elif total is not None:
+        line = f'GPU KV cache: {total:.2f} GiB total (live occupancy unavailable)'
+    elif usage is not None:
+        line = f'GPU KV cache: {usage * 100:.1f}% active (total unavailable)'
+    else:
+        line = 'GPU KV cache: unavailable'
+    if tokens is not None:
+        line += f'; capacity {int(tokens):,} tokens'
+    lines = [line]
+    cpu = float(args.get('kv-offloading-size') or 0)
+    if cpu <= 0:
+        return lines + ['CPU KV offload: disabled']
+    line = f'CPU KV offload: {cpu:.2f} GiB configured (resident occupancy unavailable)'
+    if tokens is not None and total and total > 0:
+        line += f'; capacity ~{round(tokens * cpu / total):,} tokens'
+    lines.append(line)
+    busy, read, write = (values.get(key) for key in ('cpu_kv_busy', 'cpu_kv_read', 'cpu_kv_write'))
+    if busy is not None:
+        line = f'CPU transfer pressure: {cpu * busy:.2f} GiB pinned ({busy * 100:.1f}%'
+        if read is not None and write is not None:
+            line += f'; read {read * 100:.1f}%, write {write * 100:.1f}%'
+        lines.append(line + ')')
+    loaded, stored = values.get('kv_load_bytes'), values.get('kv_store_bytes')
+    if loaded is not None or stored is not None:
+        lines.append(f'KV transferred: {(stored or 0) / 2**30:.2f} GiB GPU→CPU, {(loaded or 0) / 2**30:.2f} GiB CPU→GPU')
+    return lines
+
+
 # audit: purpose=metrics.parse; effects=pure; role=plugin-hook
-def monitor_line(line: str) -> dict[str, str | float | int] | None:
+def monitor_line(line: str) -> dict[str, str | float | int | None] | None:
     match = _MONITOR_RE.search(line)
     if not match:
         return None
@@ -1200,5 +1274,5 @@ def monitor_line(line: str) -> dict[str, str | float | int] | None:
         "active": int(values["active"]),
         "queued": int(values["queued"]),
         "gpu_kv_usage": float(values["gpu_kv_usage"]),
-        "prefix_hit": float(values["prefix_hit"]),
+        "prefix_hit": float(values["prefix_hit"]) if values["prefix_hit"] is not None else None,
     }

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-from enum import StrEnum
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -33,47 +32,6 @@ def _function(module, path, name, cls=None):
     return getattr(module, name)
 
 
-def test_nvfp4_scale_validation_preserves_fp8_and_rejects_vector_scales(monkeypatch):
-    class Strategy(StrEnum):
-        TENSOR = "tensor"
-        ATTN_HEAD = "attn_head"
-        TENSOR_GROUP = "tensor_group"
-
-    module = ModuleType("compressed_tensors_review")
-    module.QuantizationStrategy = Strategy
-    module.Any = object
-    path = (
-        SITE
-        / "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py"
-    )
-    original = _function(
-        module, path, "validate_kv_cache_scheme", "CompressedTensorsKVCacheMethod"
-    )
-    cls = type("KVMethod", (), {"validate_kv_cache_scheme": staticmethod(original)})
-    package = ModuleType("vllm.model_executor.layers.quantization.compressed_tensors")
-    package.compressed_tensors = SimpleNamespace(CompressedTensorsKVCacheMethod=cls)
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    patch = load_module(PATCH_ROOT / "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", PATCH_ROOT)
-    patch._patch_compressed_tensors()
-    validate = cls.validate_kv_cache_scheme
-    patch._patch_compressed_tensors()
-    assert cls.validate_kv_cache_scheme is validate
-
-    base = {"type": "float", "num_bits": 4, "strategy": "tensor", "symmetric": True}
-    assert validate(base) is None
-    assert base["num_bits"] == 4
-    for strategy in ("attn_head", "tensor_group", None):
-        with pytest.raises(NotImplementedError, match="scalar"):
-            validate(base | {"strategy": strategy})
-    for scheme in (
-        None,
-        base | {"num_bits": 8},
-        base | {"num_bits": 8, "strategy": "attn_head"},
-    ):
-        assert validate(scheme) == original(scheme)
-    for changes in ({"type": "int"}, {"symmetric": False}, {"num_bits": 3}):
-        with pytest.raises(NotImplementedError):
-            validate(base | changes)
 
 
 def _patched_gdn(monkeypatch):
@@ -112,7 +70,7 @@ def _patched_gdn(monkeypatch):
     flashinfer = ModuleType("flashinfer.gdn_prefill")
     flashinfer.chunk_gated_delta_rule = kernel
     monkeypatch.setitem(sys.modules, flashinfer.__name__, flashinfer)
-    patch = load_module(PATCH_ROOT / "sm120/nvfp4_kv_sm120/patch_nvfp4_kv_sm120.py", PATCH_ROOT)
+    patch = load_module(PATCH_ROOT / "sm120/_deferred/local_gdn_output.py", PATCH_ROOT)
     patch._patch_gdn_prefill_output(module)
     return module, calls, reference_forward, reference_core
 

@@ -102,24 +102,24 @@ def test_plugin_cli_prefers_existing_home_even_over_config_env(tmp_path, monkeyp
             raise ValueError('local edit')
         return {'installed_files': 0, 'removed_files': 0, 'config_dir': str(target), 'commit': 'abc'}
     monkeypatch.setattr(plugins, 'install_github', install)
-    assert cli.completion_candidates(['plugin', '']) == ['install', 'update']
-    assert cli.completion_candidates(['plugin', 'install', '--r']) == ['--ref']
-    assert cli.main(['plugin', 'install', 'https://github.com/acme/bundle', '--ref', 'v1']) == 0
+    assert cli.completion_candidates(['add-plugin', '--u']) == ['--update']
+    assert cli.completion_candidates(['add-plugin', '--r']) == ['--ref']
+    assert cli.main(['add-plugin', 'https://github.com/acme/bundle', '--ref', 'v1']) == 0
     installed = home / '.inference-manager'
     installed.mkdir()
-    assert cli.main(['plugin', 'install', 'https://github.com/acme/bundle']) == 0
-    assert [call[1:] for call in calls] == [(shipped, 'v1', False), (installed, 'HEAD', False)]
-    assert cli.main(['plugin', 'update', 'https://github.com/acme/bundle', '--ref', 'v2']) == 0
+    assert cli.main(['add-plugin', 'https://github.com/acme/bundle']) == 0
+    assert [call[1:] for call in calls] == [(shipped, 'v1', False), (installed, None, False)]
+    assert cli.main(['add-plugin', '--update', 'https://github.com/acme/bundle', '--ref', 'v2']) == 0
     assert calls[-1][1:] == (installed, 'v2', True)
     receipts = installed / 'state/plugins/acme'
     receipts.mkdir(parents=True)
     for name in ('broken', 'bundle'):
         (receipts / f'{name}.json').write_text('{}')
-    assert cli.main(['plugin', 'update']) == 1
+    assert cli.main(['add-plugin', '--update']) == 1
     assert [call[0] for call in calls[-2:]] == ['https://github.com/acme/broken', 'https://github.com/acme/bundle']
     assert all(call[1:] == (installed, None, True) for call in calls[-2:])
     with pytest.raises(SystemExit, match='--ref requires'):
-        cli.main(['plugin', 'update', '--ref', 'v3'])
+        cli.main(['add-plugin', '--update', '--ref', 'v3'])
 
 
 def test_update_tracks_saved_ref_and_recovers_changed_added_and_deleted_files(bundle, monkeypatch):
@@ -137,7 +137,7 @@ def test_update_tracks_saved_ref_and_recovers_changed_added_and_deleted_files(bu
     subprocess.run(['git', 'add', '.'], cwd=source, check=True)
     subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                     'commit', '-qm', 'update bundle'], cwd=source, check=True)
-    with pytest.raises(ValueError, match='use plugin update'):
+    with pytest.raises(ValueError, match='use add-plugin --update'):
         plugins.install_github(url, target, ref='release', env=env)
     (target / patch).write_text((target / patch).read_text() + '# local edit\n')
     with pytest.raises(ValueError, match='local content'):

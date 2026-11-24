@@ -12,36 +12,97 @@ Local inference management for **vLLM, llama.cpp and ComfyUI**.
 > **425 tokens/s** aggregate at 16 concurrent requests, and a **713,758-token GPU KV pool**.
 > Throughput and capacity are separate results. See [Benchmarks](#benchmarks).
 
-Optional vLLM monkey patches adapt **unmerged upstream PRs** for NVFP4 stability
-and functionality, especially **NVFP4 KV cache on consumer Blackwell**
-([#46329](https://github.com/vllm-project/vllm/pull/46329),
-[#50288](https://github.com/vllm-project/vllm/pull/50288)). Additional modifications
-address quantized drafts, cache handling and FlashInfer workspace synchronization.
-See [attribution and upstream status](THIRD_PARTY_NOTICES.md).
+Optional vLLM monkey patches provide upstream backports and local workarounds
+for NVFP4, quantized drafts, cache handling and FlashInfer synchronization.
+Source references, modification notes and applicable upstream licenses live
+alongside the [individual patches](.inference-manager/monkey_patches/), in their
+headers, `ATTRIBUTION.md` and `LICENSE*` files. These upstream terms remain in
+force alongside inference-manager's [GPL-3.0-only license](LICENSE).
+
+## Diagnostic request history
+
+Set `INFERENCE_MANAGER_REQUEST_HISTORY_DIR` to an absolute private directory in
+your home configuration's `.env`, then restart the manager. This opt-in recorder
+stores the exact forwarded JSON and response bytes for chat completions,
+completions and Responses API calls (including tool content and usage). It does
+not record authentication headers or execute tools. Each record includes an
+ordered ID, timestamps, backend instance ID and model arguments.
+
+Retention is at most 2,000 requests. A 2 GiB disk budget reserves two thirds for
+SQLite page overhead and transaction journals; payloads rotate sooner. Oldest
+completed requests are removed first, never active requests. Backend connection
+errors, HTTP 5xx, stream error events or missing completion markers freeze
+recording and rotation. An unfinished request at startup also freezes history.
+This is conservative: a freeze indicates evidence to inspect, not proof of a GPU
+crash. Oversized/too many active requests freeze capture as incomplete. Disk
+errors stop recording with a warning, without stopping inference.
+
+List records, then export one into a **new** directory:
+
+```bash
+python tools/export_request_history.py ~/.inference-manager/request-history/history.sqlite3
+python tools/export_request_history.py ~/.inference-manager/request-history/history.sqlite3 --id 123 --out /tmp/request-123
+```
+
+The exported `request.json` is accepted by `tools/replay_last_call.py` for chat
+completion replay. `response.bin` contains the exact response stream. Keep the
+database private: conversations and tool results may contain secrets. Files are
+0600 in a 0700 directory. Response writes are buffered in 64 KiB batches; abrupt
+manager/host death may lose that final buffer. Backend failures flush it normally.
+After reviewing a frozen capture, stop the manager and move the entire history
+directory to a safe location before restarting to create fresh history. Archived
+copies are outside the recorder's budget. WebSockets/native APIs are not captured.
 
 ## Installation
 
-Requires Python 3.12 and [uv 0.12.3 or newer](https://docs.astral.sh/uv/getting-started/installation/).
+Requires Python 3 to run the checkout launcher and [uv 0.12.3 or newer](https://docs.astral.sh/uv/getting-started/installation/).
 Clone the repository into the `inference-manager` directory, then install the
 command:
 
 ```bash
 git clone <repository-url> inference-manager
 cd inference-manager
-uv tool install .
-inference-manager install
+./inference-manager install
 inference-manager serve
 ```
 
+The checkout launcher installs or refreshes the manager as an isolated uv tool
+with Python 3.12, then forwards the install arguments to that installed command.
+uv obtains Python 3.12 if needed. The existing backend environments stay separate.
+Ensure uv's tool executable directory is on your PATH to use `inference-manager`
+directly. `./inference-manager install --service` bootstraps the manager and
+repairs/starts its service without reinstalling backends.
+
 Add a repository containing backends, monkey patches or model catalogs with
-`inference-manager plugin install https://github.com/OWNER/REPOSITORY`.
-Use `inference-manager plugin update URL` to update one, or `inference-manager plugin update` to update all installed repositories.
+`inference-manager add-plugin https://github.com/OWNER/REPOSITORY`.
+Use `inference-manager add-plugin --update URL` to update one, or `inference-manager add-plugin --update` to update all installed repositories.
 Bundles go to the home configuration when present; see [plugin installation](docs/plugins.md#github-bundles).
 
-The installer selects backends, a default GPU and public ports. For a specific
+The installer has two screens, in this order:
+
+1. Update bundled **backends, models and monkey patches** (all checked by default,
+   including upgrades). Custom additions remain; optional backups default to off.
+2. After reloading the updated backend definitions, select backend installations
+   and integrations (all unchecked). Leave this screen empty to update files only.
+
+Updating files does not reinstall an engine or restart the service. Bundled model
+names and backend defaults replace matching declarations; additional model names
+and variants remain. `.env`, root `config.yaml`, weights and runtimes are preserved.
+Use `--no-copy-backends`, `--no-copy-models` or `--no-copy-patches` to opt out of
+individual updates. `--yes` accepts the enabled updates without the first screen.
+See [update and backup rules](docs/configuration.md#bundled-updates).
+
+When installing a backend, the installer selects a default GPU and public ports. For a specific
 backend, use `inference-manager install vllm`, `inference-manager install llama.cpp` or
 `inference-manager install comfyui`. Foreground operation needs no systemd; Linux user
 service integration is optional.
+
+To request a specific backend version, use `inference-manager install vllm --version 0.34.0`.
+The requested version must satisfy the selected recipe and all configured patches;
+the option applies to this install only and does not change saved version pins.
+After resolution, the installer offers compatible versions and asks you to choose,
+with the newest match selected by default. Cancel to leave the runtime unchanged;
+use `--yes` for unattended acceptance. Saved version pins restrict the choices.
 
 The manager supports Linux, Windows and macOS without Torch or CUDA. Backend
 support depends on the platform. Linux has NVIDIA and AMD discovery and VRAM
@@ -64,7 +125,51 @@ Previously named `llm-control`: the command is now `inference-manager` and Pytho
 imports use `inference_manager`. Existing configuration and installed runtimes
 remain supported; see [rename compatibility](docs/configuration.md#rename-compatibility).
 
+### Reinstalling the manager
+
+`inference-manager install --service` installs or repairs and starts the Linux
+user service using the current manager interpreter and package location. It does
+not reinstall backends. Run it after moving a checkout or replacing the manager
+installation. Interactive installation also allows selecting only the service.
+
+For a manager installed with `uv tool`, uninstall and reinstall with:
+
+```bash
+inference-manager uninstall
+uv tool uninstall inference-manager
+cd /path/to/inference-manager
+./inference-manager install --service
+inference-manager info --watch
+```
+
+`uninstall` stops and removes the user service, the checkout command link when
+owned by this checkout, and the installer-marked Bash configuration block. It
+preserves configuration, model weights and backend runtimes. `uv tool uninstall`
+removes the Python package separately; omit that step for a checkout that was
+never installed as a tool. For pip installations, use that environment's
+`python -m pip uninstall inference-manager` instead.
+
+Startup uses `default_model` and `autoload` from the selected `config.yaml`.
+Reinstallation preserves those settings. With `autoload: true`, the service
+loads the configured default model; otherwise use `inference-manager load MODEL`.
+Use `inference-manager serve` instead of service installation for foreground use.
+
 ## Usage
+
+`inference-manager -h` groups commands into information/monitoring, models,
+manager/setup, and benchmarks/profiling. Plain `info` shows the compact model,
+loaded/API state, engine status, GPU name and backend-specific cache summary.
+`--watch` refreshes it; `--json` returns the raw current-model response instead.
+Status requests time out after five seconds, and the basic summary prints before
+fetching optional native metrics. Detailed reports require `info --current`,
+`info --memory [NAME ...]`, or `info --overhead`; they are not dumped by default.
+Use `logs -f` for service logs or `logs --kernel --output PATH` for a kernel
+failure report. `reload` restarts the user service after confirmation and
+interrupts active requests; `unload` stops only a model resident.
+Select an older compatible backend with `install BACKEND --version VERSION`;
+there is no separate `rollback` or `cleanup` command.
+For Bash completions, use `source <(inference-manager add-completions bash)`;
+the interactive installer can add this to `.bashrc`.
 
 Start `inference-manager serve`, then use another terminal. The bundled Qwen3.8 models use vLLM:
 
@@ -72,7 +177,7 @@ Start `inference-manager serve`, then use another terminal. The bundled Qwen3.8 
 inference-manager ls
 inference-manager load qwen3.8:27b
 inference-manager info --watch
-inference-manager memory
+inference-manager info --memory
 inference-manager unload qwen3.8:27b
 ```
 

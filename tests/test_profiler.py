@@ -1467,3 +1467,28 @@ def test_profile_checkpoints_replace_partial_rows_once(tmp_path, monkeypatch, re
     assert all(row["status"] == "ok" for row in rows)
     assert len(artifacts["table"].read_text().splitlines()) == len(rows) + 1
     assert len(artifacts["exceptions"].read_text().splitlines()) == 1
+
+
+def test_native_vllm_benchmark_uses_selected_runtime_and_stdin(monkeypatch, tmp_path):
+    import json
+    from inference_manager import config, registry
+
+    monkeypatch.setattr(config, 'find_config_dir', lambda: tmp_path)
+    monkeypatch.setattr(config, 'config_environment', lambda _: {})
+    monkeypatch.setattr(config, 'huggingface_cache_dir', lambda *_: tmp_path)
+    class FakeRegistry:
+        def __init__(self, *_): pass
+        def get_model(self, selector):
+            assert selector == 'model@variant'
+            return {'name': selector}
+        def resolve_configuration(self, record):
+            return {'paths': {'runtime': str(tmp_path / 'runtime')}, 'environment': {'TEST': 'value'}}
+    monkeypatch.setattr(registry, 'Registry', FakeRegistry)
+    def run(command, **kwargs):
+        assert command[0] == str(tmp_path / 'runtime/bin/python')
+        assert json.loads(kwargs['input']) == ['--model', 'model@variant', '--header', 'Authorization=secret']
+        assert 'secret' not in str(command)
+        assert kwargs['env']['TEST'] == 'value'
+        return SimpleNamespace(returncode=0, stdout='{"completed": 1}', stderr='')
+    monkeypatch.setattr(vllm_profiling.subprocess, 'run', run)
+    assert vllm_profiling.run_native_vllm_bench(['--model', 'model@variant', '--header', 'Authorization=secret']) == {'completed': 1}

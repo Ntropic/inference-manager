@@ -312,11 +312,16 @@ def _verify(plugin, runtime, source, env, *, uv=None, no_python_env=False):
         paths={"runtime": str(runtime), "source": str(source)},
     )
     if not no_python_env and uv:
-        _run(
-            [uv, "pip", "check", "--python", str(python_executable(runtime))],
-            env=env,
-            cwd=runtime,
-        )
+        overrides = read_json_object(runtime / 'resolution.json').get('dependency_overrides', {})
+        if overrides:
+            from .dependencies import verify_overridden_dependencies
+            verify_overridden_dependencies(runtime, overrides, env, uv)
+        else:
+            _run(
+                [uv, "pip", "check", "--python", str(python_executable(runtime))],
+                env=env,
+                cwd=runtime,
+            )
     if plugin.verify_runtime(runtime, source, env) is False:
         raise RuntimeInstallError(f"{plugin.NAME} runtime verification failed")
     from .dependencies import verify_resolution
@@ -331,6 +336,7 @@ def install_backend(
     *,
     rebuild: bool = False,
     no_python_env: bool = False,
+    choose_version=None,
 ) -> dict[str, Any]:
     """Install a new immutable generation; callers persist returned env updates.
 
@@ -410,8 +416,11 @@ def install_backend(
         if not no_python_env:
             from .dependencies import resolve_recipe
             project, child, resolution = resolve_recipe(
-                plugin, project, runtime.with_name(generation + '.recipe'), config_dir, child, uv
+                plugin, project, runtime.with_name(generation + '.recipe'), config_dir, child, uv,
+                choose_version=choose_version,
             )
+        elif choose_version is not None:
+            choose_version(['native-only recipe'])
         if no_python_env:
             runtime.mkdir()
         else:
