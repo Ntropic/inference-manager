@@ -8,7 +8,7 @@ Manage local inference servers through one API and CLI.
 - Queue requests, manage GPU memory, and run backends in isolated environments.
 
 > [!TIP]
-> **RTX 5090 · Inkling-2-Mini pruned:** **11,410 prefill / 443 decode tok/s** and a **457,889-token GPU KV pool** with DSpark, CPU vision and CPU KV offload. See [benchmarks](#benchmarks).
+> **RTX 5090 · Inkling-2-Mini pruned:** **426 output tok/s across four concurrent requests** and a **457,889-token GPU KV pool** with DSpark, CPU vision and CPU KV offload. See [benchmarks](#benchmarks).
 
 ## Installation
 
@@ -54,21 +54,30 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Benchmarks
 
-One RTX 5090 (32 GB); Inkling-2-Mini with FP8 KV, DSpark, CPU vision, 16 GiB CPU KV offload and [vLLM PR #69181](https://github.com/vllm-project/vllm/pull/69181).
+**Inkling-2-Mini**
 
-| Metric | Original | Pruned |
+NVFP4 with 7-token DSpark on one RTX 5090 (32 GB).
+
+| Metric | Original | [Pruned](https://huggingface.co/Ntropic/Inkling-2-Mini-latin-all/tree/main) |
 | --- | ---: | ---: |
 | Prefill | 10,984 tok/s | 11,410 tok/s |
-| Decode | 426 tok/s | 443 tok/s |
+| Output throughput, 1 request at a time | 234 tok/s | 261 tok/s |
+| Output throughput, 4 concurrent requests total | 431 tok/s | 426 tok/s |
 | GPU KV capacity | 388,916 tokens | 457,889 tokens |
 
-Synthetic 8K input / 512-token output, one request, two trials. Draft acceptance was high; workload speeds vary. The GPU KV pool is shared between requests; the configured context limit was 262,144 tokens. See [BENCHMARKS.md](BENCHMARKS.md) for more results.
 
-## Diagnostic request history
+**Qwen3.8-27B Quasar**
 
-Set `INFERENCE_MANAGER_REQUEST_HISTORY_DIR` to a private absolute path in `.env` and restart to enable recording. Requests and responses are sensitive; authentication headers are excluded. The recorder retains up to 2,000 requests within a 2 GiB budget and freezes on errors or incomplete captures.
+NVFP4 with MTP3 on one RTX 5090 (32 GB).
 
-List or export records with `python tools/export_request_history.py ~/.inference-manager/request-history/history.sqlite3`.
+| Metric | Original | [Pruned](https://huggingface.co/Ntropic/Qwen3.8-27B-QUASAR-NVFP4-MTP-latin-all/tree/main) |
+| --- | ---: | ---: |
+| Output throughput, 1 request | 78 tok/s | 95 tok/s |
+| Output throughput, 4 requests total | 180 tok/s | 155 tok/s |
+| Output throughput, 16 requests total | 308 tok/s | 351 tok/s |
+| GPU KV capacity | 475,742 tokens | 565,551 tokens |
+
+
 
 ## Documentation
 

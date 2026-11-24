@@ -65,7 +65,12 @@ def profile_requests(
         tokens / duration if duration else 0
         for tokens, duration in zip(input_tokens, durations, strict=True)
     ]
-    tg_rates = [float(trial.get("output_throughput") or 0) for trial in trials]
+    if mode == "tg":
+        decode_windows = [_decode_window(trial) for trial in trials]
+        tg_rates = [tokens / seconds for tokens, seconds in decode_windows]
+    else:
+        decode_windows = [(tokens, duration) for tokens, duration in zip(output_tokens, durations, strict=True)]
+        tg_rates = [float(trial.get("output_throughput") or 0) for trial in trials]
     drafts = [int(trial.get("spec_decode_num_drafts") or 0) for trial in trials]
     draft_tokens = [int(trial.get("spec_decode_draft_tokens") or 0) for trial in trials]
     accepted = [int(trial.get("spec_decode_accepted_tokens") or 0) for trial in trials]
@@ -101,8 +106,8 @@ def profile_requests(
             "prefill_seconds": sum(durations),
             "pp_tps": mean(pp_rates),
             "pp_tps_std": std(pp_rates),
-            "decode_tokens": sum(output_tokens),
-            "decode_seconds": sum(durations),
+            "decode_tokens": sum(tokens for tokens, _ in decode_windows),
+            "decode_seconds": sum(seconds for _, seconds in decode_windows),
             "tg_tps": mean(tg_rates),
             "tg_tps_std": std(tg_rates),
         },
@@ -128,6 +133,22 @@ def profile_requests(
             },
         },
     }
+
+
+def _decode_window(trial: Mapping[str, Any]) -> tuple[int, float]:
+    """Bound generation across requests; other requests may still be prefilling."""
+    starts = trial["start_times"]
+    ttfts = trial["ttfts"]
+    latencies = trial["latencies"]
+    lengths = trial["output_lens"]
+    if not starts or len(starts) != len(ttfts) or len(starts) != len(latencies) or len(starts) != len(lengths):
+        raise ValueError("vLLM benchmark did not return complete per-request timings")
+    first = min(start + ttft for start, ttft in zip(starts, ttfts, strict=True))
+    last = max(start + latency for start, latency in zip(starts, latencies, strict=True))
+    tokens = sum(max(length - 1, 0) for length in lengths)
+    if last <= first or tokens <= 0:
+        raise ValueError("vLLM benchmark returned an empty decode window")
+    return tokens, last - first
 
 
 # audit: purpose=benchmark.run; effects=filesystem,network,state,unknown; role=internal
@@ -171,6 +192,7 @@ def run_vllm_bench_serve_once(
         "inf",
         "--ignore-eos",
         "--disable-tqdm",
+        "--save-detailed",
         "--request-id-prefix",
         f"inference-manager-{os.getpid()}-{time.time_ns()}-",
     ]

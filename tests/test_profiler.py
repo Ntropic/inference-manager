@@ -451,6 +451,10 @@ def test_native_vllm_benchmark_metrics(monkeypatch) -> None:
             "total_input_tokens": 2048,
             "total_output_tokens": 512,
             "output_throughput": 256,
+            "start_times": [0, 0, 0, 0],
+            "ttfts": [1, 1, 1, 1],
+            "latencies": [2, 2, 2, 2],
+            "output_lens": [128, 128, 128, 128],
             "spec_decode_num_drafts": 100,
             "spec_decode_draft_tokens": 800,
             "spec_decode_accepted_tokens": 175,
@@ -474,7 +478,8 @@ def test_native_vllm_benchmark_metrics(monkeypatch) -> None:
         headers={"Authorization": "Bearer test-key"},
     )
 
-    assert result["phases"]["tg_tps"] == 256
+    assert result["phases"]["tg_tps"] == 508
+    assert result["phases"]["decode_seconds"] == 4
     assert result["speculative"]["avg_accepted"] == 1.75
     assert result["speculative"]["mean_accept_len"] == 2.75
     assert seen["calls"] == 4
@@ -501,6 +506,10 @@ def test_native_vllm_benchmark_repeats_and_reports_sample_deviation(
             "total_input_tokens": 100 * sample,
             "total_output_tokens": 128,
             "output_throughput": 10 * sample,
+            "start_times": [0, 0, 0, 0],
+            "ttfts": [0, 0, 0, 0],
+            "latencies": [12.4 / sample] * 4,
+            "output_lens": [32, 32, 32, 32],
             "spec_decode_num_drafts": 10,
             "spec_decode_draft_tokens": 80,
             "spec_decode_accepted_tokens": sample,
