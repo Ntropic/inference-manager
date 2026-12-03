@@ -1,0 +1,7 @@
+models:
+  inkling2:mini-basalt:
+    backend: basalt
+    load_target: /models/models/Inkling-2-Mini-Basalt/Inkling-2-Mini-NVFP4-MX8.basalt
+    args:
+      max-context: 262144
+      kv: fp8

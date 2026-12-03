@@ -1,0 +1,592 @@
+Apply after loop-mtp-vision-ecb51af3.patch on Basalt ecb51af3855689338516ceeb2944c1bc69c49d16.
+
+diff --git a/src/models/qwen4exp/load/decode.cpp b/src/models/qwen4exp/load/decode.cpp
+index 8cf14ec3..aa11366c 100644
+--- a/src/models/qwen4exp/load/decode.cpp
++++ b/src/models/qwen4exp/load/decode.cpp
+@@ -231,7 +231,7 @@ int decode(Context& context) {
+             return 1;
+         }
+         // a loop adapter's prompt (prefill.cpp left it to the windows): [0, p) read S at a time, every token committed
+-        if (basalt::kernels::loop_adapter().on() && p > 0) {
++        if (basalt::kernels::loop_adapter().on() && o.prefill_chunk <= 0 && p > 0) {
+             const Clock::time_point tw = Clock::now();
+             ver.set_head_sampling(false);
+             std::vector<int32_t> win((size_t) o.spec), nxt((size_t) o.spec);
+diff --git a/src/models/qwen4exp/load/prefill.cpp b/src/models/qwen4exp/load/prefill.cpp
+index dcb286f0..d5b33ded 100644
+--- a/src/models/qwen4exp/load/prefill.cpp
++++ b/src/models/qwen4exp/load/prefill.cpp
+@@ -33,9 +33,8 @@ int prefill(Context& context) {
+     double prefill_batched_ms = 0;
+     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
+     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+-    // a loop adapter: the batched prompt path has no extra passes yet, so decode reads the prompt in its windows
+-    const bool loop_read = basalt::kernels::loop_adapter().on() && n_prompt > 1;
+-    if (o.prefill_chunk > 0 && n_prompt > 1 && !loop_read) {
++    const bool loop_read = basalt::kernels::loop_adapter().on() && o.prefill_chunk <= 0 && n_prompt > 1;
++    if (o.prefill_chunk > 0 && n_prompt > 1) {
+         void* borrow = nullptr;
+         uint64_t borrow_bytes = 0;
+         if (!host_res.empty() && d_res != nullptr) {
+diff --git a/src/models/qwen4exp/load/prompt_split.cpp b/src/models/qwen4exp/load/prompt_split.cpp
+index c05d87f9..378ab2f2 100644
+--- a/src/models/qwen4exp/load/prompt_split.cpp
++++ b/src/models/qwen4exp/load/prompt_split.cpp
+@@ -1,4 +1,5 @@
+ #include "basalt/core/prompt_stage.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
+ 
+@@ -25,7 +26,8 @@ int split_plan(Context& context) {
+     // while the RAM is still free.
+     std::vector<std::unique_ptr<PromptStage>> pstages;
+     if (split_want) {
+-        const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
++        const char* off = kernels::loop_adapter().on() ? "the loop adapter and its recurrent states live on the primary GPU"
++                        : o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
+                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
+         if (off == nullptr && main_link_gbps <= 0) main_link_gbps = basalt::core::probe_h2d_gbps();   // (a set --pcie-frac skips it)
+         for (size_t j = o.peer_devices.size(); off == nullptr && j-- > 0;) {
+diff --git a/src/models/qwen4exp/prefill/combine.cpp b/src/models/qwen4exp/prefill/combine.cpp
+index c135a2c3..01ef9625 100644
+--- a/src/models/qwen4exp/prefill/combine.cpp
++++ b/src/models/qwen4exp/prefill/combine.cpp
+@@ -25,7 +25,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
+         owner.stats_.cpu_share = m.cpu_share_now;
+     }
+     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
+-    if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
++    if (!(l == 0 && ple_on)) copy_ahead(chunk.next_layer());   // layer 1's upload of its PLE rows goes first
+     moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+     return true;
+ }
+diff --git a/src/models/qwen4exp/prefill/expert_fp4.cpp b/src/models/qwen4exp/prefill/expert_fp4.cpp
+index 534d698e..3f7d644e 100644
+--- a/src/models/qwen4exp/prefill/expert_fp4.cpp
++++ b/src/models/qwen4exp/prefill/expert_fp4.cpp
+@@ -25,8 +25,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
+     fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs);
+     const auto& f = lay.fmt[(size_t) l];
+     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
+-    size_t k = seq_start[(size_t) l];
+-    const size_t kend = seq_start[(size_t) l + 1];
++    size_t k = seq_start[chunk.visit];
++    const size_t kend = seq_start[chunk.visit + 1];
+     for (int32_t e = 0; e < E;) {
+         fp4::Batch b;
+         const int32_t e0 = e;
+diff --git a/src/models/qwen4exp/prefill/expert_fused.cpp b/src/models/qwen4exp/prefill/expert_fused.cpp
+index 3ec05fb8..2a443ebc 100644
+--- a/src/models/qwen4exp/prefill/expert_fused.cpp
++++ b/src/models/qwen4exp/prefill/expert_fused.cpp
+@@ -23,8 +23,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
+     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
+     // the routing did not pick has no tiles; its ring slot is given back with its batch.
+     const size_t per = (size_t) std::max(1, m.ring / 3);
+-    size_t k = seq_start[(size_t) l];
+-    const size_t kend = seq_start[(size_t) l + 1];
++    size_t k = seq_start[chunk.visit];
++    const size_t kend = seq_start[chunk.visit + 1];
+     for (int32_t e = 0; e < m.g->n_expert;) {
+         fused::Batch b;
+         b.e0 = e;
+diff --git a/src/models/qwen4exp/prefill/expert_stream.cpp b/src/models/qwen4exp/prefill/expert_stream.cpp
+index 26b76685..fa2a09bb 100644
+--- a/src/models/qwen4exp/prefill/expert_stream.cpp
++++ b/src/models/qwen4exp/prefill/expert_stream.cpp
+@@ -119,8 +119,8 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
+     } else {
+         // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
+         // pick only gives its slot back
+-        size_t k = seq_start[(size_t) l];
+-        const size_t kend = seq_start[(size_t) l + 1];
++        size_t k = seq_start[experts.chunk.visit];
++        const size_t kend = seq_start[experts.chunk.visit + 1];
+         auto release_to = [&](int32_t e_stop) {
+             while (k < kend && seq[k].e < e_stop) {
+                 if (gg_nslots > 0) flush();   // the open group's slots get their event first
+diff --git a/src/models/qwen4exp/prefill/gdn.cpp b/src/models/qwen4exp/prefill/gdn.cpp
+index 7f803e3b..c0c9e19a 100644
+--- a/src/models/qwen4exp/prefill/gdn.cpp
++++ b/src/models/qwen4exp/prefill/gdn.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ 
+ namespace basalt::prefill {
++using kernels::LoopTarget;
+ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
+@@ -21,12 +22,17 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
+     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
+     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
++    add(LoopTarget::GdnQkv, m.mixed, N, m.qkv, C);
++    add(LoopTarget::GdnZ, m.mixed, N, m.z, ZV);
++    add(LoopTarget::GdnA, m.mixed, N, m.ab, 2 * HV);
++    add(LoopTarget::GdnB, m.mixed, N, m.ab + HV, 2 * HV);
+     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, m.cs);
+     // the conv input is dead after the conv: the recurrence's scratch
+-    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs);
++    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs,
++                   kernels::GdnGate::Sigmoid, lora(LoopTarget::GdnOut) ? m.hbuf : nullptr);
+     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+-    ++gdn_index;
++    add(LoopTarget::GdnOut, m.hbuf, ZV, m.bo, N);
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/prefill/inputs.cpp b/src/models/qwen4exp/prefill/inputs.cpp
+index 0b1d9b1b..59696e02 100644
+--- a/src/models/qwen4exp/prefill/inputs.cpp
++++ b/src/models/qwen4exp/prefill/inputs.cpp
+@@ -81,7 +81,6 @@ bool Prefill::Run::Chunk::inputs() {
+     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
+     cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
+                     cudaMemcpyHostToDevice, m.cs);
+-    for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index fddbccf2..f07cee4e 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -13,7 +13,7 @@ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::layer(int64_t l) {
+     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
+-    if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
++    if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(visit, run.visits.size(), T, p0);
+     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
+     const core::LayerView v(*m.wt, l);
+     if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
+@@ -38,7 +38,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         }
+         // the attention half reads only the BF16 and FP16 images of the mixed rows
+         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
++               half == 0 && !run.adapter.on() ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+ 
+         if (half == 0 && !core::is_qsa_layer(g, l)) {
+@@ -52,7 +52,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
+         // control vector)
+         const int64_t nl = half == 0 ? l : l + 1;
+-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
++        const bool fuse = nl < LE && !(half == 1 && step().materialize_after) && !(half == 1 && nl == 1 && ple_on) &&
+                           !(half == 1 && basalt::kernels::cvec().covers(l));
+         const core::WeightRef* wnn = nullptr;
+         if (fuse) {
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+index 98193c48..5567b1ff 100644
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -1,4 +1,5 @@
+ #include "state.hpp"
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "layout.hpp"
+ #include "basalt/ggml/ggml.h"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+@@ -280,6 +281,12 @@ bool Prefill::carve(size_t T, void* alloc) {
+     core::SessionState& ss = *m.ss;
+     bool ok = true;
+     m.R = o.take<float>(T * D, ok);
++    const auto& adapter = kernels::loop_adapter();
++    if (adapter.on()) {
++        m.loop_anchor = o.take<float>(T * D, ok);
++        m.loop_exit = o.take<float>(T * D, ok);
++        if (adapter.cd_ref_first && adapter.cd_omega != 0.0f) m.loop_first = o.take<float>(T * D, ok);
++    }
+     m.inj = o.take<float>(T * HC, ok);
+     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
+     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+@@ -412,6 +419,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
+     auto f = [&](size_t n) { o.take<float>(n, ok); };
+     // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo (the hyper-connection rows live in the region).
+     f(T * D);
++    const auto& adapter = kernels::loop_adapter();
++    if (adapter.on()) {
++        f(T * D); f(T * D);
++        if (adapter.cd_ref_first && adapter.cd_omega != 0.0f) f(T * D);
++    }
+     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index 651b3d61..e0175d49 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+ #include "run.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -21,6 +22,7 @@
+ #include <string>
+ 
+ namespace basalt::prefill {
++using kernels::LoopTarget;
+ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+@@ -37,6 +39,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
++    add(LoopTarget::QsaQ, m.mixed, N, m.Qf, 2 * ZV);
++    add(LoopTarget::QsaK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim);
++    add(LoopTarget::QsaV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim);
+     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
+     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
+@@ -170,9 +175,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                                                    s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+         }
+     if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+-    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
++    if (lora(LoopTarget::QsaO)) {
++        kernels::native_qsa_gate_apply(m.attn, m.Qf, m.q, T * g.n_head, g.head_dim, cs);
++        to_f16(m.q, m.attn_h, T * ZV, cs);
++    } else {
++        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
++    }
+     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+-    ++qsa_index;
++    add(LoopTarget::QsaO, m.q, ZV, m.bo, N);
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/prefill/routing.cpp b/src/models/qwen4exp/prefill/routing.cpp
+index 3f383f11..ac3b5a07 100644
+--- a/src/models/qwen4exp/prefill/routing.cpp
++++ b/src/models/qwen4exp/prefill/routing.cpp
+@@ -13,6 +13,7 @@
+ #include <vector>
+ 
+ namespace basalt::prefill {
++using kernels::LoopTarget;
+ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+@@ -24,17 +25,18 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
+                           *wsd = need(v, "ffn_down_shexp.weight", err);
+     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
++    add(LoopTarget::Router, m.mixed, N, m.logits, g.n_expert);
+     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
+     if (!publish_route(l)) return false;
+-    if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
+-        const core::LayerView vn(*m.wt, l + 1);
++    if (ahead_n > 0 && next_layer() < LE) {   // the next layer's routing guessed (the logits are free again)
++        const core::LayerView vn(*m.wt, next_layer());
+         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
+         std::string e2;
+         if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
+             route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, m.cs);
+             copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
+-            guess_for = l + 1;
++            guess_for = next_layer();
+         }
+     }
+     if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+@@ -57,13 +59,13 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
+                       l, p0);
+     cudaStreamSynchronize(m.cs);
+     core::progress_at("reading the prompt (batched): layer", l, p0);
+-    if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
++    if (guess_for == experts.chunk.next_layer()) {   // the guessed rows per expert of the next layer
+         m.guess_rows.assign((size_t) m.g->n_expert, 0);
+         for (int64_t i = 0; i < T * K; ++i) {
+             const int32_t e = m.guess_host[(size_t) i];
+             if (e >= 0 && e < (int32_t) m.g->n_expert) ++m.guess_rows[(size_t) e];
+         }
+-        m.guess_layer = l + 1;
++        m.guess_layer = guess_for;
+     }
+     std::fill(m.cnt.begin(), m.cnt.end(), 0);
+     for (int64_t i = 0; i < T * K; ++i) {
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+index 90882c73..bfc23620 100644
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -68,8 +68,26 @@ bool Prefill::Run::Chunk::execute() {
+     if (!inputs()) return false;
+     if (!start_stream()) return false;
+     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+-    for (int64_t l = LB; l < LE; ++l) {
+-        if (!layer(l)) return false;
++    const size_t bytes = (size_t) T * D * sizeof(float);
++    const auto save = [&](float* dst) {
++        if (cudaMemcpyAsync(dst, m.R, bytes, cudaMemcpyDeviceToDevice, cs) == cudaSuccess) return true;
++        err = "prefill: could not save loop residual";
++        return false;
++    };
++    for (visit = 0; visit < run.visits.size(); ++visit) {
++        const auto& s = step();
++        qsa_index = s.qsa_slot;
++        gdn_index = s.gdn_slot;
++        if (s.entry_before) kernels::loop_entry(m.loop_anchor, m.loop_exit, m.R, s.pass, T, cs);
++        if (s.mixer_before) kernels::loop_mixer(m.R, m.loop_exit, s.pass, s.core_step, T, cs);
++        if (!layer(s.layer)) return false;
++        if (s.save_anchor_after && !save(m.loop_anchor)) return false;
++        if (s.save_exit_after) {
++            if (s.cd_after) kernels::loop_cd(m.R, run.adapter.cd_ref_first ? m.loop_first : m.loop_exit,
++                                             m.R, run.adapter.cd_omega, T, cs);
++            if (s.pass == 0 && m.loop_first && !save(m.loop_first)) return false;
++            if (s.pass + 1 < run.adapter.passes && !save(m.loop_exit)) return false;
++        }
+     }
+     return true;
+ }
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+index 865ffae3..2d3628b2 100644
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "state.hpp"
+ #include "layout.hpp"
+ #include "stream_copy.hpp"
+@@ -47,6 +48,8 @@ struct Prefill::Run {
+     core::SessionState& ss = *m.ss;
+     const Clock::time_point t_start = Clock::now();
+     const int64_t LB = owner.stage_lb_, LE = owner.stage_le_;
++    const kernels::LoopAdapter& adapter = kernels::loop_adapter();
++    const std::vector<kernels::LoopStep> visits = kernels::loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+     // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
+     const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
+     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
+@@ -75,6 +78,15 @@ struct Prefill::Run::Chunk {
+     struct Experts;
+     Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
+     bool execute();
++    size_t visit = 0;
++    const kernels::LoopStep& step() const { return run.visits[visit]; }
++    int64_t next_layer() const { return visit + 1 < run.visits.size() ? run.visits[visit + 1].layer : LE; }
++    const kernels::LoopLora* lora(kernels::LoopTarget target) const {
++        return run.adapter.lora(step().pass, step().layer, target);
++    }
++    void add(kernels::LoopTarget target, const float* x, int64_t x_ld, float* y, int64_t y_ld) const {
++        kernels::loop_lora_add(x, x_ld, y, y_ld, lora(target), T, false, cs);
++    }
+     bool inputs();
+     bool ple_land();
+     bool ple_layer(int64_t l);
+@@ -147,7 +159,7 @@ struct Prefill::Run::Chunk {
+     double iss_ms = 0;
+     int64_t iss_streamed = 0, iss_dma = 0;
+     struct RouteSnapshot {
+-        uint32_t* counts = nullptr;   // pinned host copy, one immutable row per layer
++        uint32_t* counts = nullptr;   // pinned host copy, one immutable row per visit
+         cudaStream_t stream = nullptr;
+         std::vector<cudaEvent_t> ready;
+         std::atomic<int64_t> recorded{-1};
+diff --git a/src/models/qwen4exp/prefill/shared_expert.cpp b/src/models/qwen4exp/prefill/shared_expert.cpp
+index 76549667..8a4dd46f 100644
+--- a/src/models/qwen4exp/prefill/shared_expert.cpp
++++ b/src/models/qwen4exp/prefill/shared_expert.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/kernels/dense_ops.hpp"
+ #include "run.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -5,6 +6,7 @@
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ 
+ namespace basalt::prefill {
++using kernels::LoopTarget;
+ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
+@@ -12,8 +14,13 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
+     // the shared expert and its scalar gate
+     if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+     if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
++    add(LoopTarget::ShGate, m.mixed, N, m.sgate, g.n_ff);
++    add(LoopTarget::ShUp, m.mixed, N, m.sup, g.n_ff);
++    if (lora(LoopTarget::ShDown))  // Dm is scratch until the routed experts run
++        kernels::swiglu_scaled(m.sgate, m.sup, nullptr, nullptr, m.Dm, T, g.n_ff, g.n_ff, cs);
+     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
+     if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
++    add(LoopTarget::ShDown, m.Dm, g.n_ff, m.shared, N);
+     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+     return true;
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+index 79cfab63..24de91a3 100644
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -40,6 +40,7 @@ struct Prefill::Impl {
+     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
+     uint16_t *xn16 = nullptr, *lo16 = nullptr;
++    float *loop_anchor = nullptr, *loop_exit = nullptr, *loop_first = nullptr;
+     float* mixed = nullptr;
+     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
+     float* bo = nullptr;
+diff --git a/src/models/qwen4exp/prefill/stream.cpp b/src/models/qwen4exp/prefill/stream.cpp
+index 35f6faa7..961c1a16 100644
+--- a/src/models/qwen4exp/prefill/stream.cpp
++++ b/src/models/qwen4exp/prefill/stream.cpp
+@@ -18,28 +18,28 @@ using namespace detail;
+ 
+ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
+     if (!route_snapshot.counts) return true;
+-    const size_t stride = (size_t) g.n_expert, offset = (size_t) layer * stride;
+-    if (cudaMemcpyAsync(route_snapshot.counts + offset, m.hist + offset, stride * sizeof(uint32_t),
++    const size_t stride = (size_t) g.n_expert;
++    if (cudaMemcpyAsync(route_snapshot.counts + visit * stride, m.hist + (size_t) layer * stride, stride * sizeof(uint32_t),
+                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+         err = "prefill: could not read routing counts";
+         return false;
+     }
+-    if (cudaEventRecord(route_snapshot.ready[(size_t) layer], cs) != cudaSuccess) {
++    if (cudaEventRecord(route_snapshot.ready[visit], cs) != cudaSuccess) {
+         cudaStreamSynchronize(cs);  // the copy still owns the host row until it finishes
+         err = "prefill: could not record routing readiness";
+         return false;
+     }
+-    route_snapshot.recorded.store(layer, std::memory_order_release);
++    route_snapshot.recorded.store(visit, std::memory_order_release);
+     return true;
+ }
+ 
+ bool Prefill::Run::Chunk::start_stream() {
+     if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
+-        const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
++        const size_t bytes = run.visits.size() * g.n_expert * sizeof(uint32_t);
+         route_snapshot.stream = cs;
+         uint32_t* counts = nullptr;
+         if (cudaMallocHost((void**) &counts, bytes) == cudaSuccess) {
+-            route_snapshot.ready.resize((size_t) g.n_layers, nullptr);
++            route_snapshot.ready.resize(run.visits.size(), nullptr);
+             bool ready = true;
+             for (cudaEvent_t& event : route_snapshot.ready) {
+                 if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
+@@ -53,21 +53,22 @@ bool Prefill::Run::Chunk::start_stream() {
+         }
+     }
+     if (stream_all) {
+-        seq_start.assign((size_t) g.n_layers + 1, 0);
++        seq_start.resize(run.visits.size() + 1);
+         std::vector<Stager::Job> js;
+-        for (int64_t l = LB; l < LE; ++l) {
+-            seq_start[(size_t) l] = seq.size();
++        for (size_t i = 0; i < run.visits.size(); ++i) {
++            const int64_t l = run.visits[i].layer;
++            seq_start[i] = seq.size();
+             for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                 if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                 int job = -1;
+                 const uint8_t* b = nullptr;
+                 if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer
+-                    seq.push_back({(int32_t) l, e, nullptr, -1, m.ring_peer->slot_ptr(l, e)});
++                    seq.push_back({(int32_t) i, e, nullptr, -1, m.ring_peer->slot_ptr(l, e)});
+                     continue;
+                 }
+                 if (const uint8_t* rp = remote_blob(l, e)) {   // no pinned host copy: from the other card's cache
+-                    seq.push_back({(int32_t) l, e, nullptr, -1, rp});
++                    seq.push_back({(int32_t) i, e, nullptr, -1, rp});
+                     continue;
+                 }
+                 {
+@@ -78,12 +79,10 @@ bool Prefill::Run::Chunk::start_stream() {
+                         js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_bytes(l)));
+                     }
+                 }
+-                seq.push_back({(int32_t) l, e, b, job, nullptr});
++                seq.push_back({(int32_t) i, e, b, job, nullptr});
+             }
+         }
+-        for (int64_t l = LE; l <= g.n_layers; ++l) {
+-            seq_start[(size_t) l] = seq.size();
+-        }
++        seq_start.back() = seq.size();
+         m.stager->start(std::move(js));
+     }
+     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
+@@ -107,7 +106,7 @@ bool Prefill::Run::Chunk::start_stream() {
+                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;
+                         return route_snapshot.counts + (size_t) layer * g.n_expert;
+                     });
+-                const size_t bytes = (size_t) lay0.blob_bytes(en.l);
++                const size_t bytes = (size_t) lay0.blob_bytes(run.visits[en.visit].layer);
+                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                 if (!skip) {
+                     if (en.pdev != nullptr) {
+diff --git a/src/models/qwen4exp/prefill/stream_copy.hpp b/src/models/qwen4exp/prefill/stream_copy.hpp
+index 2e16c924..30987b6e 100644
+--- a/src/models/qwen4exp/prefill/stream_copy.hpp
++++ b/src/models/qwen4exp/prefill/stream_copy.hpp
+@@ -5,7 +5,7 @@
+ namespace basalt::prefill::detail {
+ 
+ struct StreamEntry {
+-    int32_t l, e;
++    int32_t visit, e;
+     const uint8_t* blob;
+     int job;
+     const uint8_t* pdev;
+@@ -17,18 +17,18 @@ public:
+     bool skip(const StreamEntry& entry, bool has_snapshot, bool slot_live,
+               WaitForSlot wait_for_slot, RecordedLayer recorded_layer, ReadyCounts ready_counts) {
+         if (!has_snapshot || entry.job >= 0 || entry.pdev != nullptr) return false;
+-        if (layer_ != entry.l) {
+-            layer_ = entry.l;
++        if (visit_ != entry.visit) {
++            visit_ = entry.visit;
+             counts_ = nullptr;
+         }
+         // A reused slot already depends on its previous consumer. Wait there before probing routing.
+         if (!counts_ && slot_live) wait_for_slot();
+-        if (!counts_ && layer_ <= recorded_layer()) counts_ = ready_counts(layer_);
++        if (!counts_ && visit_ <= recorded_layer()) counts_ = ready_counts(visit_);
+         return counts_ && counts_[entry.e] == 0;
+     }
+ 
+ private:
+-    int32_t layer_ = -1;
++    int32_t visit_ = -1;
+     const uint32_t* counts_ = nullptr;
+ };
+ 
+diff --git a/src/models/qwen4exp/serve/prompt_windows.cpp b/src/models/qwen4exp/serve/prompt_windows.cpp
+index b96d6c22..9604544d 100644
+--- a/src/models/qwen4exp/serve/prompt_windows.cpp
++++ b/src/models/qwen4exp/serve/prompt_windows.cpp
+@@ -10,11 +10,10 @@ namespace basalt::models::qwen4exp::serve {
+ // a high fixed cost per run however few tokens it has (it streams every expert the chunk routes to that is
+ // not in VRAM over PCIe) and it borrows slots it must refill after; a window costs little per token, with
+ // the misses on the CPU.  Each part below is decided on its own, so a long first message is read batched
+-// and its header still goes through the windows.  Picture rows need the batched path.
++// and its header still goes through the windows.  The loop verifier also accepts picture rows.
+ bool QfnRequest::windows_ok(int64_t a, int64_t b) {
+-    // a loop adapter runs in the verify windows only (the batched path has no extra passes yet): every part goes there
+     const bool loop = basalt::kernels::loop_adapter().on();
+-    if ((in_slot && !solo_req) || (b - a > runtime_.o.short_read && !loop)) return false;   // (the verifier is bound to this request's state)
++    if ((in_slot && !solo_req) || b - a > runtime_.o.short_read) return false;   // (the verifier is bound to this request's state)
+     if (!loop && runtime_.sp.embd_rows != nullptr)
+         for (int64_t i = a; i < b; ++i)
+             if (runtime_.sp.embd_rows[i] != nullptr) return false;
+diff --git a/tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp b/tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp
+index 18b0608c..09677681 100644
+--- a/tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp
++++ b/tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp
+@@ -24,7 +24,7 @@ struct Routing {
+         return decision.skip(entry, snapshot, slot_live,
+             [&] {
+                 calls += 'W';
+-                if (ready_after_wait) ready = entry.l;
++                if (ready_after_wait) ready = entry.visit;
+             },
+             [&] {
+                 calls += 'R';

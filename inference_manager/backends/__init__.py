@@ -64,6 +64,7 @@ OPTIONAL_HOOKS = (
     "info",
     "merge_variant",
     "monitor_line",
+    "monitor_snapshot",
     "load_cli_payload",
     "doctor",
     "after_launch",

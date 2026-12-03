@@ -1,0 +1,188 @@
+Apply after loop-fused-decode-ecb51af3.patch on Basalt ecb51af3.
+
+diff --git a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+--- a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
++++ b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+@@ -68,6 +68,7 @@
+         const float* norm = nullptr;       ///< hc_dim; nullptr = no mixer before this core layer
+         const float* a = nullptr;          ///< mixer_rank x hc_dim
+         const float* b = nullptr;          ///< hc_dim x mixer_rank
++        const uint16_t *a_bf16 = nullptr, *b_bf16 = nullptr;
+         std::vector<LoopMixerPass> pass;   ///< [T - 1]
+     };
+     std::vector<Mixer> mixers;             ///< [core_end - core_start]
+diff --git a/src/models/qwen4exp/decode/loop_adapter_load.cpp b/src/models/qwen4exp/decode/loop_adapter_load.cpp
+--- a/src/models/qwen4exp/decode/loop_adapter_load.cpp
++++ b/src/models/qwen4exp/decode/loop_adapter_load.cpp
+@@ -29,6 +29,7 @@
+ using basalt::kernels::LoopTarget;
+ 
+ struct Tensor {
++    bool bf16 = false;
+     std::vector<int64_t> shape;
+     std::vector<float> v;
+     int64_t dim(size_t i) const { return i < shape.size() ? shape[i] : 0; }
+@@ -65,6 +66,7 @@
+             return false;
+         }
+         Tensor t;
++        t.bf16 = dt->s == "BF16";
+         uint64_t n = 1;
+         for (const Json& d : sh->items) { t.shape.push_back(d.i64()); n *= (uint64_t) d.i64(); }
+         const uint64_t a = of->items[0].u64(), b = of->items[1].u64();
+@@ -111,6 +113,17 @@
+         }
+         return d;
+     }
++    const uint16_t* up_bf16(const std::vector<float>& values) {
++        std::vector<uint16_t> bits(values.size());
++        std::transform(values.begin(), values.end(), bits.begin(), basalt::kernels::bf16_from_f32);
++        uint16_t* dst = nullptr;
++        const size_t bytes = bits.size() * sizeof(uint16_t);
++        if (cudaMalloc(&dst, bytes) != cudaSuccess ||
++            cudaMemcpy(dst, bits.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
++            cudaFree(dst); err = "loop adapter: BF16 mixer upload failed"; return nullptr;
++        }
++        return dst;
++    }
+     float* scratch(size_t n) {
+         float* d = nullptr;
+         if (cudaMalloc(&d, n * sizeof(float)) != cudaSuccess) { err = "loop adapter: device allocation failed"; return nullptr; }
+@@ -276,8 +289,15 @@
+         }
+         la.mixer_rank = r;
+         LoopAdapter::Mixer& mx = la.mixers[(size_t) i];
+-        mx.norm = u.up(nw->v); mx.a = u.up(ma->v); mx.b = u.up(mb->v);
+-        if (!mx.norm || !mx.a || !mx.b) return false;
++        mx.norm = u.up(nw->v);
++        if (!mx.norm) return false;
++        if (ma->bf16 && mb->bf16) {
++            mx.a_bf16 = u.up_bf16(ma->v); mx.b_bf16 = u.up_bf16(mb->v);
++            if (!mx.a_bf16 || !mx.b_bf16) return false;
++        } else {
++            mx.a = u.up(ma->v); mx.b = u.up(mb->v);
++            if (!mx.a || !mx.b) return false;
++        }
+         for (int p = 1; p < la.passes; ++p) {
+             std::vector<float> g, dk;
+             if (!gate(m + "gamma", m + "gamma_pass", m + "gamma_rem", p, g) ||
+diff --git a/src/models/qwen4exp/kernels/loop_adapter.cu b/src/models/qwen4exp/kernels/loop_adapter.cu
+--- a/src/models/qwen4exp/kernels/loop_adapter.cu
++++ b/src/models/qwen4exp/kernels/loop_adapter.cu
+@@ -2,6 +2,7 @@
+ #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ 
+ #include <cuda_runtime.h>
++#include <cuda_bf16.h>
+ 
+ #include <algorithm>
+ 
+@@ -59,30 +60,33 @@
+ }
+ 
+ // tmp[t][r] = A[r] . [x1[t]; x2[t]]  (x2 optional: A's rows are k1 + k2 wide).  grid (rank, n)
++template<class Weight>
+ __device__ __forceinline__ float project_row(const float* x1, int64_t ld1, int k1, const float* x2,
+-                                              int64_t ld2, int k2, const float* A, int r, int t, float* sm) {
+-    const float* a = A + (size_t) r * (k1 + k2);
++                                              int64_t ld2, int k2, const Weight* A, int r, int t, float* sm) {
++    const Weight* a = A + (size_t) r * (k1 + k2);
+     const float* p = x1 + (size_t) t * ld1;
+     float s = 0.0f;
+-    for (int k = threadIdx.x; k < k1; k += THREADS) s += p[k] * a[k];
++    for (int k = threadIdx.x; k < k1; k += THREADS) s += p[k] * float(a[k]);
+     if (x2 != nullptr) {
+         const float* q = x2 + (size_t) t * ld2;
+-        for (int k = threadIdx.x; k < k2; k += THREADS) s += q[k] * a[k1 + k];
++        for (int k = threadIdx.x; k < k2; k += THREADS) s += q[k] * float(a[k1 + k]);
+     }
+     return block_sum(s, sm);
+ }
+ 
++template<class Weight>
+ __global__ void proj_a_kernel(const float* __restrict__ x1, int64_t ld1, int k1, const float* __restrict__ x2,
+-                              int64_t ld2, int k2, const float* __restrict__ A, float* __restrict__ tmp, int rank) {
++                              int64_t ld2, int k2, const Weight* __restrict__ A, float* __restrict__ tmp, int rank) {
+     __shared__ float sm[THREADS / 32];
+     const int r = blockIdx.x, t = blockIdx.y;
+     const float s = project_row(x1, ld1, k1, x2, ld2, k2, A, r, t, sm);
+     if (threadIdx.x == 0) tmp[(size_t) t * rank + r] = s;
+ }
+ 
+-__device__ __forceinline__ float low_rank(const float* __restrict__ tr, const float* __restrict__ br, int rank) {
++template<class Weight>
++__device__ __forceinline__ float low_rank(const float* __restrict__ tr, const Weight* __restrict__ br, int rank) {
+     float acc = 0.0f;
+-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
++    for (int r = 0; r < rank; ++r) acc += tr[r] * float(br[r]);
+     return acc;
+ }
+ 
+@@ -129,7 +133,7 @@
+ // A pass uses one previous core exit for every mixer. Independent steps occupy
+ // grid.z; the normalized rows become their finished B(Ax) rows after the A launch.
+ struct MixerBatch {
+-    struct Weight { const float *norm, *a, *b; } weights[16];
++    struct Weight { const float *norm, *a, *b; const __nv_bfloat16 *a16, *b16; } weights[16];
+ };
+ __global__ void mixer_norm_batch(MixerBatch batch, const float* src, float* rows, int width, int hc) {
+     const auto& w = batch.weights[blockIdx.z];
+@@ -140,18 +144,20 @@
+ }
+ __global__ void mixer_a_batch(MixerBatch batch, const float* rows, float* tmp, int hd, int rank) {
+     const auto& w = batch.weights[blockIdx.z];
+-    if (!w.a) return;
++    if (!w.a && !w.a16) return;
+     __shared__ float sm[THREADS / 32];
+     rows += (size_t) blockIdx.z * gridDim.y * hd;
+-    const float v = project_row(rows, hd, hd, nullptr, 0, 0, w.a, blockIdx.x, blockIdx.y, sm);
++    const float v = w.a16 ? project_row(rows, hd, hd, nullptr, 0, 0, w.a16, blockIdx.x, blockIdx.y, sm)
++                          : project_row(rows, hd, hd, nullptr, 0, 0, w.a, blockIdx.x, blockIdx.y, sm);
+     if (threadIdx.x == 0) tmp[((size_t) blockIdx.z * gridDim.y + blockIdx.y) * rank + blockIdx.x] = v;
+ }
+ __global__ void mixer_b_batch(MixerBatch batch, const float* tmp, float* rows, int hd, int rank) {
+     const int j = blockIdx.x * blockDim.x + threadIdx.x;
+     const auto& w = batch.weights[blockIdx.z];
+-    if (j >= hd || !w.b) return;
++    if (j >= hd || (!w.b && !w.b16)) return;
+     const size_t row = (size_t) blockIdx.z * gridDim.y + blockIdx.y;
+-    rows[row * hd + j] = low_rank(tmp + row * rank, w.b + (size_t) j * rank, rank);
++    rows[row * hd + j] = w.b16 ? low_rank(tmp + row * rank, w.b16 + (size_t) j * rank, rank)
++                               : low_rank(tmp + row * rank, w.b + (size_t) j * rank, rank);
+ }
+ 
+ __global__ void apply_mixer_kernel(float* x, const float* projection, const float* g, const float* dk, int hd) {
+@@ -179,7 +185,8 @@
+ }
+ 
+ // x += dk x + g B tmp, in place.  grid (ceil(hc_dim / THREADS), n)
+-__global__ void mixer_combine_kernel(float* __restrict__ x, const float* __restrict__ tmp, const float* __restrict__ B,
++template<class Weight>
++__global__ void mixer_combine_kernel(float* __restrict__ x, const float* __restrict__ tmp, const Weight* __restrict__ B,
+                                      const float* __restrict__ g, const float* __restrict__ dk, int hd, int rank) {
+     const int j = blockIdx.x * THREADS + threadIdx.x, t = blockIdx.y;
+     if (j >= hd) return;
+@@ -276,8 +283,12 @@
+         const int m = std::min(la.chunk, n - t0);
+         const size_t off = (size_t) t0 * HD;
+         stream_norm_kernel<<<dim3(HC, m), THREADS, 0, cs>>>(src + off, mx.norm, la.ws_s, nullptr, N, HC);
+-        proj_a_kernel<<<dim3(R, m), THREADS, 0, cs>>>(la.ws_s, HD, HD, nullptr, 0, 0, mx.a, la.tmp, R);
+-        mixer_combine_kernel<<<dim3(blocks(HD), m), THREADS, 0, cs>>>(x + off, la.tmp, mx.b, mp.g, mp.dk, HD, R);
++        auto project = [&](auto a, auto b) {
++            proj_a_kernel<<<dim3(R, m), THREADS, 0, cs>>>(la.ws_s, HD, HD, nullptr, 0, 0, a, la.tmp, R);
++            mixer_combine_kernel<<<dim3(blocks(HD), m), THREADS, 0, cs>>>(x + off, la.tmp, b, mp.g, mp.dk, HD, R);
++        };
++        if (mx.a_bf16) project(reinterpret_cast<const __nv_bfloat16*>(mx.a_bf16), reinterpret_cast<const __nv_bfloat16*>(mx.b_bf16));
++        else project(mx.a, mx.b);
+     }
+ }
+ 
+@@ -292,7 +303,7 @@
+         MixerBatch batch{};
+         for (int k = 0; k < count; ++k) {
+             const auto& m = la.mixers[(size_t) first + k];
+-            batch.weights[k] = {m.norm, m.a, m.b};
++            batch.weights[k] = {m.norm, m.a, m.b, reinterpret_cast<const __nv_bfloat16*>(m.a_bf16), reinterpret_cast<const __nv_bfloat16*>(m.b_bf16)};
+         }
+         float* rows = scratch + (size_t) first * n * hd;
+         float* a = tmp + (size_t) first * n * rank;

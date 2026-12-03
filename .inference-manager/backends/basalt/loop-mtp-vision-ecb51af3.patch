@@ -1,0 +1,265 @@
+diff --git a/include/basalt/models/qwen4exp/decode/verify.hpp b/include/basalt/models/qwen4exp/decode/verify.hpp
+index 93d0ca4b..e68414f0 100644
+--- a/include/basalt/models/qwen4exp/decode/verify.hpp
++++ b/include/basalt/models/qwen4exp/decode/verify.hpp
+@@ -154,6 +154,7 @@ public:
+     /// kVerifyMaxT only bounds the graphs, not this verifier.
+     int max_t() const { return max_t_; }
+     /// The stream its windows and commits run on.
++    void stage_image_rows(const float* const* rows, int count);
+     cudaStream_t stream() const { return cs_; }
+ 
+     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
+@@ -634,6 +635,7 @@ private:
+     // device
+     void* arena_ = nullptr;
+     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
++    float *host_images_ = nullptr, *mapped_images_ = nullptr;
+     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+     // a loop adapter's residual checkpoints (T rows of hc * n_embd each): the anchor, the last pass's core exit and
+     // pass 0's (LoopCD's `first` reference); its raw GDN gate rows and the shared expert's FP32 activation
+diff --git a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+index 1d08a757..61f19430 100644
+--- a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
++++ b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+@@ -26,6 +26,7 @@
+ #include <vector>
+ 
+ namespace basalt::kernels {
++void loop_image_rows(float* embeddings, const float* staged, int width, int rows, void* stream);
+ 
+ enum class LoopTarget : int {
+     GdnQkv = 0, GdnZ, GdnA, GdnB, GdnOut,
+diff --git a/src/models/qwen4exp/decode/verify/commit.cpp b/src/models/qwen4exp/decode/verify/commit.cpp
+index bc48fcd8..2d8cf923 100644
+--- a/src/models/qwen4exp/decode/verify/commit.cpp
++++ b/src/models/qwen4exp/decode/verify/commit.cpp
+@@ -57,7 +57,7 @@ bool Verifier::finisher_on() const {
+            fin_blocks_ > 0;
+ }
+ 
+-bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
++bool Verifier::lazy_on() const { return !basalt::kernels::loop_adapter().on() && finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
+ 
+ // the stage's GDN layers after its first, the lazy ones
+ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
+diff --git a/src/models/qwen4exp/decode/verify/execution.cpp b/src/models/qwen4exp/decode/verify/execution.cpp
+index 1c8c8945..499fbb90 100644
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -29,6 +29,17 @@
+ namespace basalt::core {
+ using namespace verify_detail;
+ 
++void Verifier::stage_image_rows(const float* const* rows, int count) {
++    if (!host_images_) return;
++    unsigned mask = 0;
++    for (int i = 0; rows && i < count; ++i) {
++        if (!rows[i]) continue;
++        mask |= 1u << i;
++        std::copy_n(rows[i], g_->n_embd, host_images_ + 1 + i * g_->n_embd);
++    }
++    host_images_[0] = static_cast<float>(mask);
++}
++
+ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+     using namespace basalt::kernels;
+     const ModelGeometry& g = *g_;
+@@ -341,11 +352,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
+         if (dm_ != nullptr && dm_->warm != nullptr && k + 1 < steps) {   // the next layer's warm-up
+             CpuWarm& w = *dm_->warm;
+             warm_pool_->idle_stop();
+-            w.layer = (int) (l + 1);
++            w.layer = fl_.visits[(size_t) k + 1];
+             w.n_tok = std::min(n, (int) kVerifyMaxT);
+             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
++            w.res0 = dm_->shadow0.data() + (size_t) w.layer * g.n_expert;
++            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) w.layer * g.n_expert : nullptr;
+             w.arrive.store(0, std::memory_order_relaxed);
+             w.ready.store(0, std::memory_order_relaxed);
+             w.blob = nullptr;
+diff --git a/src/models/qwen4exp/decode/verify/expert_plan.cpp b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+index c576edd5..649c5f7a 100644
+--- a/src/models/qwen4exp/decode/verify/expert_plan.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+@@ -181,7 +181,7 @@ bool Verifier::dm_sync(std::string& err) {
+ unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->landed_pin != nullptr ? dm_->landed : nullptr; }
+ 
+ bool Verifier::landed_ok() const {
+-    if (landed_words() == nullptr || !landed_glue_) return false;
++    if (basalt::kernels::loop_adapter().on() || landed_words() == nullptr || !landed_glue_) return false;
+     for (int t = 1; t <= max_t_; ++t)
+         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr) return false;
+     if (device_ < 0 || device_ >= 64) return false;
+diff --git a/src/models/qwen4exp/decode/verify/expert_resources.cpp b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+index cd93f03e..f6b6f741 100644
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -36,7 +36,7 @@ bool Verifier::dm_init(std::string& err) {
+     const char* why = nullptr;
+     if (!lay.native) why = "the experts are not a native pack";
+     else if (all_resident_) why = "every expert is resident";
+-    else if (basalt::kernels::loop_adapter().on()) why = "a loop adapter runs (its visits repeat layers the tail counts once)";
++    else if (loop_adapter().on() && (peer_ || !xpeers_.empty())) why = "looped peer-ring scheduling is unavailable";
+     else if (hits_.h_res == nullptr) why = "no host residency table";
+     else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
+@@ -54,7 +54,7 @@ bool Verifier::dm_init(std::string& err) {
+     DecMoe* d = new DecMoe;
+     dm_ = d;
+     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
+-    d->rings = le_ - lb_;
++    d->rings = loop_schedule(g.n_layers, g.qsa_interval, lb_, le_).size();
+     d->x_stride = (size_t) (T * N);
+     d->xq_stride = (size_t) (T * (N / 32) * 36);
+     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+index c3efe3dd..9c9f79f0 100644
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -106,7 +106,7 @@ Verifier::~Verifier() {
+     if (skip_) cudaFree(skip_);
+     if (slot_off_d_) cudaFree(slot_off_d_);
+     if (arena_) cudaFree(arena_);
+-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
++    void* hosts[] = {host_images_, h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_};
+     for (void* h : hosts)
+         if (h) cudaFreeHost(h);
+@@ -202,6 +202,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+               mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
+               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
++    if (ok && loop_on) {
++        ok = mapped((1 + T * N) * sizeof(float), (void**) &host_images_, (void**) &mapped_images_);
++        if (ok) host_images_[0] = 0;
++    }
+     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
+     {
+diff --git a/src/models/qwen4exp/decode/verify/record_inputs.cpp b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+index 875fabfd..5efe646f 100644
+--- a/src/models/qwen4exp/decode/verify/record_inputs.cpp
++++ b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+@@ -78,6 +78,7 @@ bool Verifier::WindowRecorder::inputs() {
+         copy_from_mapped(v_.inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+     } else if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
+         ne->gather_dev(v_.tok_, T, v_.emb_, cs);
++        if (v_.mapped_images_) loop_image_rows(v_.emb_, v_.mapped_images_, N, T, cs);
+         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
+     } else {
+         const WeightRef* w = wt.find("token_embd.weight");
+@@ -92,6 +93,7 @@ bool Verifier::WindowRecorder::inputs() {
+         const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
+         embedding_gather_dev(codes, scales, offsets, v_.tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
+                              row_codes, row_groups, v_.emb_, cs);
++        if (v_.mapped_images_) loop_image_rows(v_.emb_, v_.mapped_images_, N, T, cs);
+         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
+     }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+index 78409251..92745818 100644
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -200,7 +200,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     stamp(l, 1);
+     if (gs_ring) {
+         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+-        const int64_t r = l - v_.lb_;
++        const int64_t r = ring_of(l) - 1;
+         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
+                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
+     }
+@@ -246,7 +246,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+     ring_fork = pk_ring;
+     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
+     glue_on = false;
+-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_multi && hc_fused_q8_rows_ok()) {
++    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && read_routes && !lora_any(l, LoopTarget::ShGate, LoopTarget::ShDown) && hc_fused_q8_rows_ok()) {
+         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
+@@ -265,7 +265,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
+                 if (glue_on) {   // the ring's block starts with the read and follows its counts
+                     h.xq = v_.nat_xq_;
+-                    h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);
++                    h.pub_ctr = v_.dm_->pub + 4 * (ring_of(l) - 1);
+                     h.next_early = true;
+                 }
+                 if (sh_read) {
+@@ -328,7 +328,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
+         ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
+         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+-        const int64_t r = l - v_.lb_;
++        const int64_t r = ring_of(l) - 1;
+         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+         ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
+diff --git a/src/models/qwen4exp/decode/verify/record_moe.cpp b/src/models/qwen4exp/decode/verify/record_moe.cpp
+index 6ed0b732..cf13f000 100644
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -111,7 +111,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
+             ga.plan = P; ga.xq = v_.nat_xq_;
+             { ga.ring_on = true; ga.ring = glue_ring; }
+             if (v_.dm_->landed_pin != nullptr) {
+-                ga.landed = v_.dm_->landed + (l - v_.lb_);
++                ga.landed = v_.dm_->landed + (ring - 1);
+                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
+                 ga.landed_stop = v_.dm_->m_w + 60;
+             }
+diff --git a/src/models/qwen4exp/kernels/loop_adapter.cu b/src/models/qwen4exp/kernels/loop_adapter.cu
+index e106d2d1..ba1232c0 100644
+--- a/src/models/qwen4exp/kernels/loop_adapter.cu
++++ b/src/models/qwen4exp/kernels/loop_adapter.cu
+@@ -8,6 +8,12 @@
+ namespace basalt::kernels {
+ namespace {
+ 
++__global__ void replace_image_rows(float* embeddings, const float* staged, int width) {
++    const int row = blockIdx.y;
++    if (!(static_cast<unsigned>(staged[0]) & (1u << row))) return;
++    const int x = blockIdx.x * blockDim.x + threadIdx.x;
++    if (x < width) embeddings[row * width + x] = staged[1 + row * width + x];
++}
+ constexpr int THREADS = 256;
+ constexpr float kEps = 1e-6f;   // loop_math.RMS_EPS
+ 
+@@ -298,4 +304,8 @@ std::vector<LoopStep> loop_schedule(int64_t n_layers, int64_t qsa_interval, int6
+     return out;
+ }
+ 
++void loop_image_rows(float* embeddings, const float* staged, int width, int rows, void* stream) {
++    replace_image_rows<<<dim3((width + 255) / 256, rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(embeddings, staged, width);
++}
++
+ }  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/serve/prompt_windows.cpp b/src/models/qwen4exp/serve/prompt_windows.cpp
+index d0187b03..b96d6c22 100644
+--- a/src/models/qwen4exp/serve/prompt_windows.cpp
++++ b/src/models/qwen4exp/serve/prompt_windows.cpp
+@@ -15,7 +15,7 @@ bool QfnRequest::windows_ok(int64_t a, int64_t b) {
+     // a loop adapter runs in the verify windows only (the batched path has no extra passes yet): every part goes there
+     const bool loop = basalt::kernels::loop_adapter().on();
+     if ((in_slot && !solo_req) || (b - a > runtime_.o.short_read && !loop)) return false;   // (the verifier is bound to this request's state)
+-    if (runtime_.sp.embd_rows != nullptr)
++    if (!loop && runtime_.sp.embd_rows != nullptr)
+         for (int64_t i = a; i < b; ++i)
+             if (runtime_.sp.embd_rows[i] != nullptr) return false;
+     return true;
+@@ -41,7 +41,10 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
+         runtime_.drive.d.layers = 0;
+         runtime_.drive.d.experts = 0;
+         runtime_.drive.d.failed = false;
+-        if (!runtime_.ver.run(T, win.data(), q, runtime_.win_pool_fn, runtime_.win_pool_user, outw.data(), e) || runtime_.drive.d.failed) {
++        runtime_.ver.stage_image_rows(runtime_.sp.embd_rows ? runtime_.sp.embd_rows + q : nullptr, T);
++        const bool ran = runtime_.ver.run(T, win.data(), q, runtime_.win_pool_fn, runtime_.win_pool_user, outw.data(), e);
++        runtime_.ver.stage_image_rows(nullptr, 0);
++        if (!ran || runtime_.drive.d.failed) {
+             if (runtime_.drive.d.failed && runtime_.drive.d.fail) e = runtime_.drive.d.fail;
+             return false;
+         }

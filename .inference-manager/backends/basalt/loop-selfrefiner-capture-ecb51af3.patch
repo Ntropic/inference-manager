@@ -1,0 +1,183 @@
+diff --git a/src/models/qwen4exp/load/prefill.cpp b/src/models/qwen4exp/load/prefill.cpp
+index d5b33ded..e5ecde6b 100644
+--- a/src/models/qwen4exp/load/prefill.cpp
++++ b/src/models/qwen4exp/load/prefill.cpp
+@@ -1,6 +1,7 @@
+ #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include <cstdlib>
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -32,6 +33,7 @@ int prefill(Context& context) {
+     basalt::prefill::Prefill prefill;
+     double prefill_batched_ms = 0;
+     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
++    const char* capture = std::getenv("SELFREFINER_BASALT_CAPTURE");
+     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+     const bool loop_read = basalt::kernels::loop_adapter().on() && o.prefill_chunk <= 0 && n_prompt > 1;
+     if (o.prefill_chunk > 0 && n_prompt > 1) {
+@@ -90,6 +92,53 @@ int prefill(Context& context) {
+                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
+             };
+         }
++        if (capture != nullptr) {
++            if (multi_gpu || n_batched != n_prompt - 1) {
++                return fatal_start_error("expert capture needs all conditioning positions on one GPU");
++            }
++            if (const char* layer = std::getenv("SELFREFINER_BASALT_CAPTURE_LAYER")) {
++                char* end = nullptr;
++                const auto value = std::strtol(layer, &end, 10);
++                if (layer == end || *end || value < 0 || value >= g.n_layers) {
++                    return fatal_start_error("invalid expert capture layer");
++                }
++            }
++            int64_t score_start = 0;
++            if (const char* start = std::getenv("SELFREFINER_BASALT_SCORE_START")) {
++                char* end = nullptr;
++                score_start = std::strtoll(start, &end, 10);
++                if (start == end || *end || score_start < 0 || score_start >= n_batched) {
++                    return fatal_start_error("invalid expert scoring start");
++                }
++            }
++            prefill.on_chunk = [&, score_start](const float* rows, int64_t T, int64_t p0, std::string& e) {
++                const auto path = std::string(capture) + ".logits";
++                const auto close = [](std::FILE* file) { std::fclose(file); };
++                std::unique_ptr<std::FILE, decltype(close)> f(std::fopen(path.c_str(), p0 == 0 ? "wbx" : "ab"), close);
++                const auto vocab = *context.n_vocab;
++                auto* logits = *context.d_logits;
++                std::vector<float> scores((size_t) vocab);
++                auto buffers = ss.block;
++                for (int64_t t = std::max<int64_t>(0, score_start - p0); f && t < T; ++t) {
++                    buffers.R = const_cast<float*>(rows + t * g.hc * g.n_embd);
++                    const bool ok = native_head.loaded()
++                        ? basalt::core::lm_head_mix(wt, g, buffers, main_cs, e) &&
++                          native_head.run(buffers.mixed, logits, main_cs, e)
++                        : basalt::core::lm_head(wt, g, buffers, logits, main_cs, e);
++                    if (!ok) return false;
++                    if (cudaMemcpyAsync(scores.data(), logits, scores.size() * sizeof(float),
++                                        cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(main_cs)) != cudaSuccess ||
++                        cudaStreamSynchronize(static_cast<cudaStream_t>(main_cs)) != cudaSuccess ||
++                        std::fwrite(scores.data(), sizeof(float), scores.size(), f.get()) != scores.size()) {
++                        e = "writing the Flash Next logit capture failed";
++                        return false;
++                    }
++                }
++                if (f && std::fflush(f.get()) == 0) return true;
++                e = "opening or flushing the Flash Next logit capture failed";
++                return false;
++            };
++        }
+         const Clock::time_point tp0 = Clock::now();
+         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+             return fatal_start_error(err);
+@@ -130,6 +179,7 @@ int prefill(Context& context) {
+                      (long long) ps.experts_cpu, ps.cpu_share, ps.ms_ple);
+     }
+ 
++    if (capture) return pos_start == n_batched && pos_start > 0 ? 0 : fatal_start_error("incomplete capture");
+     if (loop_read) {
+         pos_start = n_prompt - 1;
+         tok = o.tokens[(size_t) pos_start];
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index f07cee4e..8d2b7fb0 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -1,4 +1,5 @@
+ #include "run.hpp"
++#include "layout.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/core/progress.hpp"
+@@ -6,6 +7,9 @@
+ #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
+ #include <string>
+ 
+ namespace basalt::prefill {
+@@ -68,6 +72,52 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         }
+         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
+             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
++
++        const char* selected = std::getenv("SELFREFINER_BASALT_CAPTURE_LAYER");
++        const bool capture_layer = selected ? l == std::strtol(selected, nullptr, 10) : l + 1 == g.n_layers;
++        const char* trace = half == 1 && capture_layer ? std::getenv("SELFREFINER_BASALT_CAPTURE") : nullptr;
++        if (trace != nullptr) {
++            if (LB != 0 || stream_all || (owner.cpu_pool_ != nullptr && m.cpu_share_now > 0) ||
++                !mmq_plan().layer[(size_t) l] || !m.H || basalt::kernels::cvec().covers(l)) {
++                err = "expert capture requires single-GPU MMQ prefill with CPU share zero and no control vector";
++                return false;
++            }
++            const auto close = [](std::FILE* file) { std::fclose(file); };
++            std::unique_ptr<std::FILE, decltype(close)> f(std::fopen(trace, p0 == 0 ? "wbx" : "ab"), close);
++            const int64_t header[] = {1, l, T, N, HC, K, g.n_ff, g.n_expert};
++            std::vector<char> bytes;
++            auto write_device = [&](const void* data, size_t size) {
++                bytes.resize(size);
++                return cudaMemcpyAsync(bytes.data(), data, size, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
++                       cudaStreamSynchronize(m.cs) == cudaSuccess &&
++                       std::fwrite(bytes.data(), 1, size, f.get()) == size;
++            };
++            if (!f || std::fwrite(header, sizeof(header), 1, f.get()) != 1 ||
++                std::fwrite(tokens + c0, sizeof(int64_t), (size_t) T, f.get()) != (size_t) T ||
++                !write_device(m.ids, (size_t) T * K * sizeof(int32_t)) ||
++                !write_device(m.slot_dev, (size_t) T * K * sizeof(int32_t)) ||
++                !write_device(m.w, (size_t) T * K * sizeof(float)) ||
++                !write_device(m.H, (size_t) T * K * g.n_ff * sizeof(float)) ||
++                !write_device(m.inj, (size_t) T * HC * sizeof(float)) ||
++                !write_device(m.R, (size_t) T * D * sizeof(float)) ||
++                std::fflush(f.get()) != 0) {
++                err = "writing the Flash Next expert capture failed";
++                return false;
++            }
++            if (const auto* replay = std::getenv("SELFREFINER_BASALT_REPLAY_RESIDUALS")) {
++                const auto row_bytes = static_cast<std::streamoff>(D * sizeof(float));
++                std::ifstream input(replay, std::ios::binary | std::ios::ate);
++                if (!input || input.tellg() != run.n * row_bytes ||
++                    !input.seekg(p0 * row_bytes) ||
++                    !input.read(bytes.data(), T * row_bytes) ||
++                    cudaMemcpyAsync(m.R, bytes.data(), bytes.size(), cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
++                    cudaStreamSynchronize(m.cs) != cudaSuccess) {
++                    err = "replaying the Flash Next residual chunk failed";
++                    return false;
++                }
++                normed = false;
++            }
++        }
+     }
+     return true;
+ }
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+index bfc23620..58a5a021 100644
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "run.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -78,6 +80,17 @@ bool Prefill::Run::Chunk::execute() {
+         const auto& s = step();
+         qsa_index = s.qsa_slot;
+         gdn_index = s.gdn_slot;
++        if (s.entry_before && s.pass == 1) {
++            if (const char* path = std::getenv("SELFREFINER_MIXER_INPUTS")) {
++                std::vector<float> rows(bytes / sizeof(float));
++                if (cudaMemcpyAsync(rows.data(), m.loop_exit, bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
++                    cudaStreamSynchronize(cs) != cudaSuccess) { err = "reading mixer inputs"; return false; }
++                FILE* f = std::fopen(path, "ab");
++                if (!f) { err = "opening mixer input capture"; return false; }
++                bool ok = std::fwrite(rows.data(), 1, bytes, f) == bytes;
++                if (std::fclose(f) || !ok) { err = "writing mixer inputs"; return false; }
++            }
++        }
+         if (s.entry_before) kernels::loop_entry(m.loop_anchor, m.loop_exit, m.R, s.pass, T, cs);
+         if (s.mixer_before) kernels::loop_mixer(m.R, m.loop_exit, s.pass, s.core_step, T, cs);
+         if (!layer(s.layer)) return false;

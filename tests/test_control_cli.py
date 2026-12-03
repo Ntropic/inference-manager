@@ -341,6 +341,20 @@ def test_load_progress_omits_cache_incomplete_and_pid(capsys) -> None:
     assert "elapsed" in output
 
 
+def test_basalt_monitor_uses_vllm_columns() -> None:
+    assert CONTROL["format_basalt_monitor_line"]({"live": {"state": "idle"}}) is None
+    row = CONTROL["format_basalt_monitor_line"]({
+        "live": {"state": "generating", "prefill_tok_s_mean": 3100, "tok_s": 160.5,
+                 "slots": {"active": 1}, "queued": 0},
+        "totals": {"prompt": 4096, "reused": 2048},
+        "requests": [{"hit_rate": 0.93}],
+    })
+    assert len(row.splitlines()) == 1
+    assert [cell.strip() for cell in row.split(" │ ")][1:] == [
+        "0.0", "160.5", "1", "0", "-", "50.0", "-",
+    ]
+
+
 def test_monitor_line_is_compact() -> None:
     line = (
         "INFO 08-21 12:21:31 [loggers.py:310] Engine 000: "

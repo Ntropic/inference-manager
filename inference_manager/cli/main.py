@@ -266,6 +266,8 @@ def format_monitor_line(
     values: dict,
     cpu_pin_usage: float | None = None,
 ) -> str | None:
+    if not (float(values["prefill"]) or float(values["generation"])):
+        return None
     cpu_pin = (
         f"{cpu_pin_usage * 100:12.1f}" if cpu_pin_usage is not None else f"{'-':>12}"
     )
@@ -273,12 +275,30 @@ def format_monitor_line(
         f"{float(values['prefix_hit']):12.1f}"
         if values.get('prefix_hit') is not None else f"{'-':>12}"
     )
+    kv_usage = values.get("gpu_kv_usage")
+    gpu_kv = f"{float(kv_usage):13.1f}" if kv_usage is not None else f"{'-':>13}"
     return (
         f"{values['time']:<8} │ {float(values['prefill']):13.1f} │ "
         f"{float(values['generation']):16.1f} │ {values['active']:>6} │ "
-        f"{values['queued']:>6} │ {float(values['gpu_kv_usage']):13.1f} │ "
+        f"{values['queued']:>6} │ {gpu_kv} │ "
         f"{prefix_hit} │ {cpu_pin}"
     )
+
+
+def format_basalt_monitor_line(metrics: dict) -> str | None:
+    live = metrics.get("live") or {}
+    slots = live.get("slots") or {}
+    totals = metrics.get("totals") or {}
+    prompt = totals.get("prompt")
+    reused = totals.get("reused")
+    return format_monitor_line({
+        "time": f"{datetime.now():%H:%M:%S}",
+        "prefill": (live.get("prefill_tok_s_mean") or 0) if live.get("state") == "reading" else 0,
+        "generation": live.get("tok_s") or 0,
+        "active": slots.get("active", 0),
+        "queued": live.get("queued", 0),
+        "prefix_hit": 100 * reused / prompt if prompt and reused is not None else None,
+    })
 
 
 # audit: purpose=process.observe; effects=filesystem,network,process,terminal,unknown; role=entrypoint
@@ -286,8 +306,9 @@ def cmd_monitor(_: argparse.Namespace) -> int:
     current = request("GET", "/control/models/current")
     record = current.get("record") or {}
     plugin = load_backends().get(record.get("backend"))
+    basalt = record.get("backend") == "basalt"
     parse_line = getattr(plugin, "monitor_line", None)
-    if not parse_line:
+    if not basalt and not parse_line:
         raise SystemExit("active backend does not provide streaming monitor metrics")
     print(
         f"{'TIME':<8} │ {'PREFILL tok/s':>13} │ "
@@ -296,6 +317,16 @@ def cmd_monitor(_: argparse.Namespace) -> int:
         f"{'PREFIX HIT %':>12} │ {'CPU KV PIN %':>12}",
         flush=True,
     )
+    if basalt:
+        selector = record.get("selector") or record["name"]
+        path = f"/backends/{quote(selector, safe='')}/metrics"
+        try:
+            while True:
+                if row := format_basalt_monitor_line(request("GET", path, timeout=5)):
+                    print(row, flush=True)
+                time.sleep(10)
+        except KeyboardInterrupt:
+            return 0
     process = subprocess.Popen(
         [
             "journalctl",
@@ -315,7 +346,7 @@ def cmd_monitor(_: argparse.Namespace) -> int:
         assert process.stdout is not None
         for line in process.stdout:
             values = parse_line(line)
-            if not values:
+            if not values or not (values["prefill"] or values["generation"]):
                 continue
             model = record.get("name") or current.get("active_model") or ""
             parse_metrics = getattr(plugin, "metrics", None)

@@ -1,0 +1,98 @@
+models:
+  qwen3.8:flash-next-iq4-xs-basalt:
+    backend: basalt
+    load_target: /models/models/Qwen3.8-Flash-Next-Basalt/Qwen3.8-FN-UD-IQ4_XS.basalt
+    args:
+      max-context: 262144
+      kv: int8
+      ple-io: direct
+      vision: cpu
+    default_variant: looped-quasar-nvfp4
+    variants:
+      looped:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-loop-ecb51af3/bin/basalt-loop-batched
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-loop-ecb51af3/ckpt_final.safetensors
+          loop-passes: 2
+          spec: 8
+          expert-profile-save: /home/vllm/.inference-manager/state/qwen38-flash-next-iq4-xs-looped.prof
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+      looped-bf16:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-loop-bf16-ecb51af3/bin/basalt-loop-batched
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-loop-bf16-ecb51af3/mixers.safetensors
+          loop-passes: 2
+          spec: 8
+          expert-profile-save: /home/vllm/.inference-manager/state/qwen38-flash-next-iq4-xs-looped-bf16.prof
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+      looped-quasar-nvfp4:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-loop-quasar-nvfp4-ecb51af3/bin/basalt-loop-batched
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-loop-quasar-nvfp4-ecb51af3/mixers.safetensors
+          loop-passes: 2
+          spec: 8
+          expert-profile-save: /home/vllm/.inference-manager/state/qwen38-flash-next-iq4-xs-looped-quasar-nvfp4.prof
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+      looped-int4:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/int4.safetensors
+          loop-passes: 2
+          spec: 8
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+      looped-int3:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/int3.safetensors
+          loop-passes: 2
+          spec: 8
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+      looped-whole-quasar-nvfp4:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/all-runtime.safetensors
+          loop-passes: 2
+          spec: 8
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1
+
+  qwen3.8:flash-next-iq4-xs-pruned-basalt:
+    backend: basalt
+    load_target: /home/vllm/VocabPruner/Qwen3.8-FN-UD-IQ4_XS-latin-all/Qwen3.8-FN-UD-IQ4_XS-pruned.basalt
+    launch_env:
+      INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-0.6.2/bin/basalt
+    args:
+      max-context: 262144
+      kv: int8
+      ple-io: direct
+      vision: cpu
+      expert-profile: /home/vllm/VocabPruner/Qwen3.8-FN-UD-IQ4_XS-latin-all/qwen4exp-48x512.prof
+    default_variant: looped-quasar-nvfp4
+    variants:
+      looped-quasar-nvfp4:
+        launch_env:
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt
+        args:
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/all-runtime.safetensors
+          loop-passes: 2
+          spec: 8
+          prefill: auto:16384
+          vram-reserve-mib: 384
+          parallel: 1

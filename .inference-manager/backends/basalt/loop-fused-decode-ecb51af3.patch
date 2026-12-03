@@ -1,0 +1,482 @@
+Apply after loop-batched-prefill-ecb51af3.patch on Basalt ecb51af3.
+Build the basalt target for sm_120 and install it at the looped variant's engine path.
+
+diff --git a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+--- a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
++++ b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+@@ -23,6 +23,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <initializer_list>
+ #include <vector>
+ 
+ namespace basalt::kernels {
+@@ -106,6 +107,16 @@
+ /// y[t][0..out) += B (A x[t]) for n rows (row strides x_ld / y_ld).  No-op for a null or invalid update.
+ void loop_lora_add(const float* x, int64_t x_ld, float* y, int64_t y_ld, const LoopLora* lora, int n, bool side,
+                    void* stream);
++/// Decode: prepare all mixer projections once per pass in n * mixers.size() * (hc_dim + mixer_rank) floats.
++void loop_prepare_mixers(const float* previous, float* scratch, int n, void* stream);
++void loop_apply_mixer(float* x, const float* scratch, int pass, int step, int n, void* stream);
++/// Independent updates consuming the same input. Each output has its own row stride.
++struct LoopOutput {
++    const LoopLora* update;
++    float* y;
++    int64_t ld;
++};
++void loop_lora_group(const float* x, int64_t x_ld, std::initializer_list<LoopOutput> outputs, int n, bool side, void* stream);
+ /// LoopCD-Hidden over n rows of hc_dim: out = m + omega (m - ref), scaled to m's RMS over the whole row.
+ void loop_cd(const float* m, const float* ref, float* out, float omega, int n, void* stream);
+ /// The GDN gates from raw alpha / beta rows (n x hv): gate = softplus(alpha + dt) * ssm_a, beta = sigmoid(beta).
+diff --git a/src/models/qwen4exp/kernels/loop_adapter.cu b/src/models/qwen4exp/kernels/loop_adapter.cu
+--- a/src/models/qwen4exp/kernels/loop_adapter.cu
++++ b/src/models/qwen4exp/kernels/loop_adapter.cu
+@@ -39,10 +39,8 @@
+ }
+ 
+ // out[t][c][i] = x[t][c][i] / rms(x[t][c]) * w[c][i]; rms_out[t][c] = rms(x[t][c]) when given.  grid (hc, n)
+-__global__ void stream_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
+-                                   float* __restrict__ rms_out, int n_embd, int hc) {
+-    __shared__ float sm[THREADS / 32];
+-    const int c = blockIdx.x, t = blockIdx.y;
++__device__ __forceinline__ void stream_norm_row(const float* x, const float* w, float* out, float* rms_out,
++                                                int n_embd, int hc, int c, int t, float* sm) {
+     const size_t base = ((size_t) t * hc + c) * n_embd;
+     float s = 0.0f;
+     for (int i = threadIdx.x; i < n_embd; i += THREADS) { const float v = x[base + i]; s += v * v; }
+@@ -53,11 +51,16 @@
+         out[base + i] = x[base + i] * inv * w[(size_t) c * n_embd + i];
+ }
+ 
++__global__ void stream_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
++                                   float* __restrict__ rms_out, int n_embd, int hc) {
++    __shared__ float sm[THREADS / 32];
++    const int c = blockIdx.x, t = blockIdx.y;
++    stream_norm_row(x, w, out, rms_out, n_embd, hc, c, t, sm);
++}
++
+ // tmp[t][r] = A[r] . [x1[t]; x2[t]]  (x2 optional: A's rows are k1 + k2 wide).  grid (rank, n)
+-__global__ void proj_a_kernel(const float* __restrict__ x1, int64_t ld1, int k1, const float* __restrict__ x2,
+-                              int64_t ld2, int k2, const float* __restrict__ A, float* __restrict__ tmp, int rank) {
+-    __shared__ float sm[THREADS / 32];
+-    const int r = blockIdx.x, t = blockIdx.y;
++__device__ __forceinline__ float project_row(const float* x1, int64_t ld1, int k1, const float* x2,
++                                              int64_t ld2, int k2, const float* A, int r, int t, float* sm) {
+     const float* a = A + (size_t) r * (k1 + k2);
+     const float* p = x1 + (size_t) t * ld1;
+     float s = 0.0f;
+@@ -66,7 +69,14 @@
+         const float* q = x2 + (size_t) t * ld2;
+         for (int k = threadIdx.x; k < k2; k += THREADS) s += q[k] * a[k1 + k];
+     }
+-    s = block_sum(s, sm);
++    return block_sum(s, sm);
++}
++
++__global__ void proj_a_kernel(const float* __restrict__ x1, int64_t ld1, int k1, const float* __restrict__ x2,
++                              int64_t ld2, int k2, const float* __restrict__ A, float* __restrict__ tmp, int rank) {
++    __shared__ float sm[THREADS / 32];
++    const int r = blockIdx.x, t = blockIdx.y;
++    const float s = project_row(x1, ld1, k1, x2, ld2, k2, A, r, t, sm);
+     if (threadIdx.x == 0) tmp[(size_t) t * rank + r] = s;
+ }
+ 
+@@ -82,6 +92,74 @@
+     const int o = blockIdx.x * THREADS + threadIdx.x, t = blockIdx.y;
+     if (o >= out) return;
+     y[(size_t) t * ld + o] += low_rank(tmp + (size_t) t * rank, B + (size_t) o * rank, rank);
++}
++
++// Concatenate the launch grids, so even small gate projections only claim useful blocks.
++struct GroupItem {
++    LoopLora update;
++    float* y;
++    int64_t ld;
++    int rank_offset, block_offset;
++};
++struct LoraGroup {
++    GroupItem items[4];
++    int count, ranks;
++};
++
++__global__ void group_a_kernel(LoraGroup group, const float* x, int64_t ld, float* tmp) {
++    __shared__ float sm[THREADS / 32];
++    int i = group.count - 1;
++    while ((int) blockIdx.x < group.items[i].rank_offset) --i;
++    const auto& item = group.items[i];
++    const int row = blockIdx.x - item.rank_offset;
++    const float v = project_row(x, ld, item.update.in, nullptr, 0, 0, item.update.a, row, blockIdx.y, sm);
++    if (threadIdx.x == 0) tmp[(size_t) blockIdx.y * group.ranks + blockIdx.x] = v;
++}
++
++__global__ void group_b_kernel(LoraGroup group, const float* tmp, int first) {
++    int i = group.count - 1;
++    while ((int) blockIdx.x < group.items[i].block_offset) --i;
++    const auto& item = group.items[i];
++    const int o = (blockIdx.x - item.block_offset) * blockDim.x + threadIdx.x;
++    if (o >= item.update.out) return;
++    const float* tr = tmp + (size_t) blockIdx.y * group.ranks + item.rank_offset;
++    item.y[(size_t) (first + blockIdx.y) * item.ld + o] += low_rank(tr, item.update.b + (size_t) o * item.update.rank, item.update.rank);
++}
++
++// A pass uses one previous core exit for every mixer. Independent steps occupy
++// grid.z; the normalized rows become their finished B(Ax) rows after the A launch.
++struct MixerBatch {
++    struct Weight { const float *norm, *a, *b; } weights[16];
++};
++__global__ void mixer_norm_batch(MixerBatch batch, const float* src, float* rows, int width, int hc) {
++    const auto& w = batch.weights[blockIdx.z];
++    if (!w.norm) return;
++    __shared__ float sm[THREADS / 32];
++    rows += (size_t) blockIdx.z * gridDim.y * width * hc;
++    stream_norm_row(src, w.norm, rows, nullptr, width, hc, blockIdx.x, blockIdx.y, sm);
++}
++__global__ void mixer_a_batch(MixerBatch batch, const float* rows, float* tmp, int hd, int rank) {
++    const auto& w = batch.weights[blockIdx.z];
++    if (!w.a) return;
++    __shared__ float sm[THREADS / 32];
++    rows += (size_t) blockIdx.z * gridDim.y * hd;
++    const float v = project_row(rows, hd, hd, nullptr, 0, 0, w.a, blockIdx.x, blockIdx.y, sm);
++    if (threadIdx.x == 0) tmp[((size_t) blockIdx.z * gridDim.y + blockIdx.y) * rank + blockIdx.x] = v;
++}
++__global__ void mixer_b_batch(MixerBatch batch, const float* tmp, float* rows, int hd, int rank) {
++    const int j = blockIdx.x * blockDim.x + threadIdx.x;
++    const auto& w = batch.weights[blockIdx.z];
++    if (j >= hd || !w.b) return;
++    const size_t row = (size_t) blockIdx.z * gridDim.y + blockIdx.y;
++    rows[row * hd + j] = low_rank(tmp + row * rank, w.b + (size_t) j * rank, rank);
++}
++
++__global__ void apply_mixer_kernel(float* x, const float* projection, const float* g, const float* dk, int hd) {
++    const int j = blockIdx.x * blockDim.x + threadIdx.x;
++    if (j >= hd) return;
++    const size_t i = (size_t) blockIdx.y * hd + j;
++    const float v = x[i];
++    x[i] = v + dk[j] * v + g[j] * projection[i];
+ }
+ 
+ // out = a + tanh(g_s) (n_s(m) rms(a) - a) + g_m B tmp.  grid (ceil(hc_dim / THREADS), n)
+@@ -203,6 +281,34 @@
+     }
+ }
+ 
++void loop_prepare_mixers(const float* previous, float* scratch, int n, void* stream) {
++    const auto& la = g_loop;
++    const int steps = (int) la.mixers.size(), hd = (int) la.hc_dim, rank = la.mixer_rank;
++    if (steps == 0 || !rank || n <= 0) return;
++    float* tmp = scratch + (size_t) steps * n * hd;
++    const auto cs = static_cast<cudaStream_t>(stream);
++    for (int first = 0; first < steps; first += 16) {
++        const int count = std::min(16, steps - first);
++        MixerBatch batch{};
++        for (int k = 0; k < count; ++k) {
++            const auto& m = la.mixers[(size_t) first + k];
++            batch.weights[k] = {m.norm, m.a, m.b};
++        }
++        float* rows = scratch + (size_t) first * n * hd;
++        float* a = tmp + (size_t) first * n * rank;
++        mixer_norm_batch<<<dim3((unsigned) la.hc, n, count), THREADS, 0, cs>>>(batch, previous, rows, (int) la.n_embd, (int) la.hc);
++        mixer_a_batch<<<dim3(rank, n, count), THREADS, 0, cs>>>(batch, rows, a, hd, rank);
++        mixer_b_batch<<<dim3(blocks(hd), n, count), THREADS, 0, cs>>>(batch, a, rows, hd, rank);
++    }
++}
++
++void loop_apply_mixer(float* x, const float* scratch, int pass, int step, int n, void* stream) {
++    const int hd = (int) g_loop.hc_dim;
++    const auto& p = g_loop.mixers[(size_t) step].pass[(size_t) pass - 1];
++    const float* projection = scratch + (size_t) step * n * hd;
++    apply_mixer_kernel<<<dim3(blocks(hd), n), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(x, projection, p.g, p.dk, hd);
++}
++
+ void loop_lora_add(const float* x, int64_t x_ld, float* y, int64_t y_ld, const LoopLora* lora, int n, bool side,
+                    void* stream) {
+     const LoopAdapter& la = g_loop;
+@@ -215,6 +321,32 @@
+                                                                lora->a, tmp, lora->rank);
+         proj_b_add_kernel<<<dim3(blocks(lora->out), m), THREADS, 0, cs>>>(tmp, lora->b, y + (size_t) t0 * y_ld, y_ld,
+                                                                           lora->out, lora->rank);
++    }
++}
++
++void loop_lora_group(const float* x, int64_t x_ld, std::initializer_list<LoopOutput> outputs, int n, bool side, void* stream) {
++    if (n <= 0) return;
++    LoraGroup group{};
++    int output_blocks = 0;
++    for (const auto& dest : outputs) {
++        const auto* u = dest.update;
++        if (!u || !u->valid()) continue;
++        if (group.count == 4 || group.ranks + u->rank > 128) {
++            // The per-stream adapter scratch holds 128 rank values per row.
++            for (const auto& d : outputs) loop_lora_add(x, x_ld, d.y, d.ld, d.update, n, side, stream);
++            return;
++        }
++        group.items[group.count++] = {*u, dest.y, dest.ld, group.ranks, output_blocks};
++        group.ranks += u->rank;
++        output_blocks += blocks(u->out);
++    }
++    if (!group.count) return;
++    const auto cs = static_cast<cudaStream_t>(stream);
++    float* tmp = side ? g_loop.tmp_side : g_loop.tmp;
++    for (int first = 0; first < n; first += g_loop.chunk) {
++        const int rows = std::min(n - first, g_loop.chunk);
++        group_a_kernel<<<dim3(group.ranks, rows), THREADS, 0, cs>>>(group, x + (size_t) first * x_ld, x_ld, tmp);
++        group_b_kernel<<<dim3(output_blocks, rows), THREADS, 0, cs>>>(group, tmp, first);
+     }
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -161,25 +161,34 @@
+     if (lora_on) {   // the plain path with the updates: qkv, the gates from raw rows, z, then the output
+         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+         dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+-        loop_lora_add(xm, N, qkv, C, lora(l, LoopTarget::GdnQkv), n, false, cs);
+-        gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
++        dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+         const LoopLora *la = lora(l, LoopTarget::GdnA), *lb = lora(l, LoopTarget::GdnB);
+-        if (la != nullptr || lb != nullptr) {
++        if (la || lb) {
+             bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, v_.loop_alpha_, HV, N, HV, n, cs);
+             bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, v_.loop_beta_, HV, N, HV, n, cs);
+-            loop_lora_add(xm, N, v_.loop_alpha_, HV, la, n, false, cs);
+-            loop_lora_add(xm, N, v_.loop_beta_, HV, lb, n, false, cs);
++        }
++        loop_lora_group(xm, N, {{lora(l, LoopTarget::GdnQkv), qkv, C}, {lora(l, LoopTarget::GdnZ), v_.z_, ZV},
++                                {la, v_.loop_alpha_, HV}, {lb, v_.loop_beta_, HV}}, n, false, cs);
++        if (la || lb) {
+             loop_gdn_ab(v_.loop_alpha_, v_.loop_beta_, (const float*) wdt->data, (const float*) wsa->data, gate, beta,
+                         (int) HV, n, cs);
+         } else {
+             gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                          (const float*) wsa->data, gate, beta, (int) N, (int) HV, n, cs);
+         }
+-        dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+-        loop_lora_add(xm, N, v_.z_, ZV, lora(l, LoopTarget::GdnZ), n, false, cs);
+-        gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
+-                            (int) HV, T, nullptr, cs, 0);
+-        native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
++        if (!v_.batch_rec_ && dec_gdn_rec_supported((int) N) && n <= kVerifyMaxT) {
++            DecRecArgs ra;
++            ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.z = v_.z_;
++            ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
++            ra.y = v_.y_; ra.yq = v_.xq_;
++            ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
++            dec_gdn_rec(ra, n, cs);
++        } else {
++            gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
++            gdn_step_norm_multi(state, hb, (int) C, gate, beta, v_.z_, (const float*) wnm->data, EPS, v_.y_, (int) HK,
++                                (int) HV, T, nullptr, cs, 0);
++            native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
++        }
+         dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+         loop_lora_add(v_.y_, ZV, v_.bo_, N, lora(l, LoopTarget::GdnOut), n, false, cs);
+         goto gdn_done;
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -170,8 +170,8 @@
+         stamp(l, 7);
+         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+-        loop_lora_add(xm, N, v_.kcur_, NKV * HD, lora(l, LoopTarget::QsaK), n, false, cs);
+-        loop_lora_add(xm, N, v_.vcur_, NKV * HD, lora(l, LoopTarget::QsaV), n, false, cs);
++        loop_lora_group(xm, N, {{lora(l, LoopTarget::QsaK), v_.kcur_, NKV * HD},
++                                {lora(l, LoopTarget::QsaV), v_.vcur_, NKV * HD}}, n, false, cs);
+     }
+     if (fused_pre || fused_q4) {
+         kv_post(kv_post_args(), cs);
+diff --git a/src/models/qwen4exp/kernels/shared_expert.cu b/src/models/qwen4exp/kernels/shared_expert.cu
+--- a/src/models/qwen4exp/kernels/shared_expert.cu
++++ b/src/models/qwen4exp/kernels/shared_expert.cu
+@@ -136,8 +136,7 @@
+     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+     native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+-    loop_lora_add(x, n_embd, gate, n_ff, lora_gate, n_tok, true, stream);
+-    loop_lora_add(x, n_embd, up, n_ff, lora_up, n_tok, true, stream);
++    loop_lora_group(x, n_embd, {{lora_gate, gate, n_ff}, {lora_up, up, n_ff}}, n_tok, true, stream);
+     const int nh = (int) (n_ff * n_tok);
+     native_swiglu_kernel<<<(unsigned) ((nh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, h, nh);
+     native_quantize_q8_1(h, nw.q8_1, (int) n_ff, n_tok, stream);
+diff --git a/tests/models/qwen4exp/kernels/loop_adapter_parity.cpp b/tests/models/qwen4exp/kernels/loop_adapter_parity.cpp
+--- a/tests/models/qwen4exp/kernels/loop_adapter_parity.cpp
++++ b/tests/models/qwen4exp/kernels/loop_adapter_parity.cpp
+@@ -183,6 +183,39 @@
+         }
+         check("low-rank update", host(dy, (size_t) T * yld), want);
+     }
++    // Several outputs share an input, including a missing target and strided tails.
++    // Rank 16 exercises the combined launch; rank 65 exercises its scratch limit.
++    for (const int rank : {16, 65}) {
++        const int in = 2560, out = 513, xld = in + 8, yld = out + 9;
++        LoopLora update{dev(rnd((size_t) rank * in)), dev(rnd((size_t) out * rank)), in, out, rank};
++        float* x = dev(rnd((size_t) T * xld));
++        const auto initial = rnd((size_t) T * yld);
++        float *ref = dev(initial), *a = dev(initial), *b = dev(initial), *c = dev(initial);
++        loop_lora_add(x, xld, ref, yld, &update, T, false, nullptr);
++        loop_lora_group(x, xld, {{&update, a, yld}, {nullptr, nullptr, 0}, {&update, b, yld}, {&update, c, yld}},
++                        T, true, nullptr);
++        const auto expected = host(ref, initial.size());
++        for (auto dest : {a, b, c}) fails += (host(dest, initial.size()) != expected);
++    }
++    // Test a second group of mixers, holes, distinct pass gates and a row count beyond la.chunk.
++    {
++        auto extended = la;
++        extended.mixers.resize(18);
++        extended.mixers[17] = la.mixers[2];
++        loop_adapter_install(extended);
++        float* scratch = nullptr;
++        cudaMalloc(&scratch, (size_t) T * extended.mixers.size() * (HD + MR) * sizeof(float));
++        loop_prepare_mixers(d_state, scratch, T, nullptr);
++        for (int step : {0, 2, 17}) for (int pass = 1; pass < PASSES; ++pass) {
++            float *a = dev(anchor), *b = dev(anchor);
++            loop_mixer(a, d_state, pass, step, T, nullptr);
++            loop_apply_mixer(b, scratch, pass, step, T, nullptr);
++            fails += (host(a, anchor.size()) != host(b, anchor.size()));
++            cudaFree(a); cudaFree(b);
++        }
++        cudaFree(scratch);
++        loop_adapter_install(la);
++    }
+     // ---- LoopCD over the whole stack
+     {
+         const float w = 0.15f;
+diff --git a/src/kernels/cuda/gdn_window.cu b/src/kernels/cuda/gdn_window.cu
+--- a/src/kernels/cuda/gdn_window.cu
++++ b/src/kernels/cuda/gdn_window.cu
+@@ -91,7 +91,7 @@
+ struct RecSmem : RecSmemCore<M> {
+     float oc[M][32];
+     float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
+-    uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
++    uint4 wab[2][GIN ? 1 : 32 * NJ];   // unused with supplied gates
+ };
+ 
+ template<int NJ, int M>
+@@ -268,7 +268,12 @@
+     }
+     pdl_wait();
+ #if !DM_REC_NO_CLUSTERS
+-    if constexpr (!SPLIT) asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
++    if constexpr (!SPLIT) {
++        // The computed-gate path already arrived above. Supplied gates still need
++        // every cluster rank resident before the later remote shared-memory writes.
++        if constexpr (GIN) cluster->sync();
++        else asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
++    }
+ #endif
+     if constexpr (GIN) {   // thread t's gates, read by thread t and, past the barriers below, the block
+         if (tid < T) { sm.g[tid] = gin_a[(size_t) tid * a.h_v + gh]; sm.b[tid] = gin_b[(size_t) tid * a.h_v + gh]; }
+@@ -331,7 +336,7 @@
+             a.h[(size_t) t * C + ck] = yk[t];
+         }
+     }
+-    if (tid < T) {   // the gates, for the commit
++    if (tid < T && (!GIN || SPLIT)) {   // supplied cluster gates already occupy the commit buffers
+         if (rank == 0) a.gate[(size_t) tid * a.h_v + gh] = sm.g[tid];
+         if (rank == 1) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
+     }
+@@ -431,11 +436,11 @@
+ }
+ 
+ #if !DM_REC_NO_CLUSTERS
+-template<int MAXT, int NJ>
++template<int MAXT, int NJ, bool GIN = false>
+ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+-    __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
++    __shared__ RecSmem<NJ, rec_rows(MAXT), false, GIN> sm;
+     cg::cluster_group cl = cg::this_cluster();
+-    rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
++    rec_block<MAXT, NJ, false, false, GIN>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl, a.gate, a.beta);
+ }
+ #endif  // !DM_REC_NO_CLUSTERS
+ 
+@@ -562,6 +567,7 @@
+     else by_rows<K, 10>(max_t, launch);
+ }
+ template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
++template<int MAXT, int NJ> struct GatedRecK { static constexpr auto f = rec_kernel<MAXT, NJ, true>; };
+ template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+ template<int MAXT, int NJ> struct SplitSegK { static constexpr auto f = rec_split_seg_kernel<MAXT, NJ>; };
+@@ -574,7 +580,9 @@
+     }
+     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
+     const cudaStream_t s = (cudaStream_t) stream;
+-    by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
++    auto launch = [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); };
++    if (a.w_alpha) by_width<RecK>(a.n_embd, n_tok, launch);
++    else by_width<GatedRecK>(a.n_embd, n_tok, launch);
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+ }
+diff --git a/include/basalt/kernels/gdn_window.hpp b/include/basalt/kernels/gdn_window.hpp
+--- a/include/basalt/kernels/gdn_window.hpp
++++ b/include/basalt/kernels/gdn_window.hpp
+@@ -28,7 +28,7 @@
+     const float* qkv = nullptr;      // raw projections, token t at qkv + t * C
+     const float* conv_w = nullptr;   // [C][4]
+     const float* x = nullptr;        // the block input (fp32), token t at x + t * n_embd
+-    const uint16_t* w_alpha = nullptr;   // bf16 [h_v][n_embd]
++    const uint16_t* w_alpha = nullptr;   // bf16 [h_v][n_embd]; null in dec_gdn_rec uses precomputed a.gate and a.beta
+     const uint16_t* w_beta = nullptr;
+     const float* dt = nullptr;
+     const float* ssm_a = nullptr;
+diff --git a/src/models/qwen4exp/decode/verify/lifecycle.cpp b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -236,7 +236,11 @@
+         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+         if (loop_on) {
+-            loop_anchor_ = b.take<float>(T * HC * N); loop_exit_ = b.take<float>(T * HC * N);
++            loop_anchor_ = b.take<float>(T * HC * N);
++            const auto& adapter = basalt::kernels::loop_adapter();
++            const size_t mixer_floats = adapter.mixer_rank > 0 ? adapter.mixers.size() * (HC * N + adapter.mixer_rank) : 0;
++            // Each verifier owns its previous core exit and the mixer projections derived from it.
++            loop_exit_ = b.take<float>(T * (HC * N + mixer_floats));
+             loop_m0_ = b.take<float>(T * HC * N);
+             loop_alpha_ = b.take<float>(T * HV); loop_beta_ = b.take<float>(T * HV);
+             loop_sh_h_ = b.take<float>(T * (uint64_t) g.n_ff);
+diff --git a/src/models/qwen4exp/decode/verify/record_layer.cpp b/src/models/qwen4exp/decode/verify/record_layer.cpp
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -54,8 +54,12 @@
+     if (loop) {   // the previous visit's write is in R when that visit materialized it (loop_after)
+         pending = si > 0 && !plan[si - 1].materialize_after;
+         const LoopStep& sp = step();
+-        if (sp.entry_before) loop_entry(v_.loop_anchor_, v_.loop_exit_, Rt(0), sp.pass, n, cs);
+-        if (sp.mixer_before) loop_mixer(Rt(0), v_.loop_exit_, sp.pass, sp.core_step, n, cs);
++        float* mixer_rows = v_.loop_exit_ + (size_t) v_.max_t_ * HC * N;
++        if (sp.entry_before) {
++            loop_entry(v_.loop_anchor_, v_.loop_exit_, Rt(0), sp.pass, n, cs);
++            loop_prepare_mixers(v_.loop_exit_, mixer_rows, n, cs);
++        }
++        if (sp.mixer_before) loop_apply_mixer(Rt(0), mixer_rows, sp.pass, sp.core_step, n, cs);
+     }
+     // this visit's low-rank updates: their projections take the plain paths
+     const bool gdn_lora = lora_any(l, LoopTarget::GdnQkv, LoopTarget::GdnOut);
+diff --git a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+--- a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+@@ -290,6 +290,18 @@
+             d += cmp_f("h", r.h, n.h, (size_t) T * C, ma);
+             d += cmp_b("yq", r.yq, n.yq, native_q8_1_bytes(ZV, T));
+             d += cmp_f("out", r.bo, n.bo, (size_t) T * N, ma);
++            if (g_gdnf == 1) {
++                // Use the reference gates in their commit buffers, as an adapted layer does.
++                DecRecArgs a;
++                a.state = L.state; a.qkv = r.qkv; a.conv_w = L.conv_w; a.z = r.z; a.gamma = L.gamma;
++                a.h = n.h; a.gate = r.gate; a.beta = r.beta; a.y = n.y; a.yq = n.yq;
++                a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = EPS;
++                dec_gdn_rec(a, T, s);
++                CK(cudaStreamSynchronize(s));
++                d += cmp_f("supplied gates h", r.h, n.h, (size_t) T * C, ma);
++                d += cmp_f("supplied gates y", r.y, n.y, (size_t) T * ZV, ma);
++                d += cmp_b("supplied gates yq", r.yq, n.yq, native_q8_1_bytes(ZV, T));
++            }
+             inv += cmp_f("h@8", w8.h, n.h, (size_t) T * C, ma);
+             inv += cmp_b("yq@8", w8.yq, n.yq, native_q8_1_bytes(ZV, T));
+             inv += cmp_f("out@8", w8.bo, n.bo, (size_t) T * N, ma);

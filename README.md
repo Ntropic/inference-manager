@@ -4,11 +4,11 @@ Manage local inference servers through one API and CLI.
 
 - **vLLM:** language and vision models; CUDA and ROCm on Linux.
 - **llama.cpp:** language models; CPU, CUDA, ROCm and Metal.
+- **Basalt** runs Flash-Next language and vision models on Linux x86-64 with CUDA.
 - **ComfyUI:** image workflows through its browser, API and WebSockets.
 - Queue requests, manage GPU memory, and run backends in isolated environments.
 
-> [!TIP]
-> **RTX 5090 · Inkling-2-Mini pruned:** **426 output tok/s across four concurrent requests** and a **457,889-token GPU KV pool** with DSpark, CPU vision and CPU KV offload. See [benchmarks](#benchmarks).
+
 
 ## Installation
 
@@ -21,7 +21,7 @@ cd inference-manager
 ```
 
 - Run `inference-manager serve` in a terminal, or `inference-manager install --service` for a Linux user service.
-- Install a backend with `inference-manager install <backend>` (`vllm`, `llama.cpp`, or `comfyui`); add plugins with `inference-manager add-plugin URL`.
+- Install a backend with `inference-manager install <backend>` (`vllm`, `llama.cpp`, `basalt`, or `comfyui`); add plugins with `inference-manager add-plugin URL`.
 - Configuration lives in `~/.inference-manager/`. See [configuration](docs/configuration.md) and [plugins](docs/plugins.md).
 
 ## Usage
@@ -53,6 +53,20 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - ComfyUI uses `/backends/<service>/`; management routes include `/control/status` and `/control/models`. See the [API reference](docs/api.md).
 
 ## Benchmarks
+
+**Qwen 3.8 Flash-Next**
+
+QUASAR NVFP4 loop adapter with two loop passes and 8-token MTP on one RTX 5090 (32 GB) and an AMD Ryzen 9 7950X (48 GB DDR5).
+
+| Metric | Original | Pruned |
+| --- | ---: | ---: |
+| Whole-adapter prefill | 1,584 tok/s | 1,535 tok/s |
+| Whole-adapter output throughput, 1 request | 192.7 tok/s | 198.1 tok/s |
+| Output throughput, 4 concurrent clients, 1 serving slot (end to end) | 69.9 tok/s | 63.6 tok/s |
+| Batched decode, 4 serving slots | Unsupported | Unsupported |
+| Draft acceptance | 69.7% | 72.5% |
+
+With only the mixer matrices quantized to QUASAR NVFP4, the original base reached **2,503 tok/s prefill** and **203.2 tok/s decode** in a separate benchmark.
 
 **Inkling-2-Mini**
 

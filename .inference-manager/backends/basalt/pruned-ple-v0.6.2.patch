@@ -1,0 +1,215 @@
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+index cb9e54d..3922efa 100644
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -24,6 +24,7 @@
+ 
+ #include <cstdint>
+ #include <string>
++#include <vector>
+ 
+ namespace basalt::kernels {
+ 
+@@ -66,6 +67,8 @@ struct PleConsts {
+     uint64_t mult[NGRAM_SIZE];
+     uint64_t vocab[PLE_N_HEADS];
+     uint64_t offset[PLE_N_HEADS];
++    std::vector<int32_t> original_token_ids;
++    int32_t original_eos_id = PLE_EOS_TOKEN_ID;
+ };
+ PleConsts ple_artifact_consts();
+ 
+diff --git a/src/core/model_file.cpp b/src/core/model_file.cpp
+index fdf81d2..f76b11d 100644
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -223,7 +223,7 @@ struct JsonParser {
+         v.f = std::strtod(tok.c_str(), nullptr);
+         return true;
+     }
+-    bool value(Json& v, int depth) {
++    bool value(Json& v, int depth, size_t array_keep = Json::kJsonArrayKeep) {
+         if (depth > 64) return fail("nesting too deep");
+         ws();
+         if (p >= end) return fail("unexpected end");
+@@ -242,7 +242,9 @@ struct JsonParser {
+                 if (p >= end || *p != ':') return fail("expected ':'");
+                 ++p;
+                 Json child;
+-                if (!value(child, depth + 1)) return false;
++                const size_t keep = key == "qwen4exp.ple.original_token_ids"
++                    ? size_t{1} << 20 : Json::kJsonArrayKeep;
++                if (!value(child, depth + 1, keep)) return false;
+                 v.members[std::move(key)] = std::move(child);
+                 ws();
+                 if (p < end && *p == ',') { ++p; continue; }
+@@ -258,7 +260,7 @@ struct JsonParser {
+             for (;;) {
+                 Json child;
+                 if (!value(child, depth + 1)) return false;
+-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
++                if (v.items.size() < array_keep) v.items.push_back(std::move(child));
+                 ++v.count;
+                 ws();
+                 if (p < end && *p == ',') { ++p; continue; }
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+index 0572c7d..f8c5cc8 100644
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -54,21 +54,25 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
+ }
+ 
+ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
++    const auto original_id = [&](int32_t token) {
++        if (token < 0 || c.original_token_ids.empty()) return token;
++        return c.original_token_ids.at(static_cast<size_t>(token));
++    };
+     const int n_prev = NGRAM_SIZE - 1;
+     for (int i = 0; i < n_tokens; ++i) {
+         int64_t ctx[NGRAM_SIZE];
+-        ctx[0] = tokens[i];
++        ctx[0] = original_id(tokens[i]);
+         bool cut = false;
+         for (int s = 1; s < NGRAM_SIZE; ++s) {
+             // `prev` is OLDEST FIRST, so predecessor `s` positions back is entry (n_prev - s): s=1 reads the
+             // NEWEST.  Reading index (s-1) instead walks the window backwards, which still produces indices
+             // in range and so cannot be caught by a range check - only by an oracle.
+-            const int32_t t = cut ? TOKEN_NULL : prev[i * n_prev + (n_prev - s)];
++            const int32_t t = cut ? TOKEN_NULL : original_id(prev[i * n_prev + (n_prev - s)]);
+             // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
+             // itself EOS.  Storing first and then cutting would leave position s holding the real token while
+             // position s+1 became EOS - one token of history too much.
+-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
+-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
++            cut = cut || t < 0 || t == c.original_eos_id;
++            ctx[s] = cut ? c.original_eos_id : t;
+         }
+         for (int n = 2; n <= NGRAM_SIZE; ++n) {
+             const uint64_t mixed = ngram_mixed(ctx, c.mult, n);
+diff --git a/src/models/qwen4exp/load/context.hpp b/src/models/qwen4exp/load/context.hpp
+index b355b00..6eddfd9 100644
+--- a/src/models/qwen4exp/load/context.hpp
++++ b/src/models/qwen4exp/load/context.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "basalt/core/loader.hpp"
+ #include "basalt/model/stage_tuner.hpp"
++#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "helpers.hpp"
+ 
+@@ -36,6 +37,8 @@ struct Context {
+     std::string* err = nullptr;
+     double* main_link_gbps = nullptr;
+     basalt::core::ModelGeometry* g = nullptr;
++    int64_t checkpoint_vocab_size = 0;
++    const basalt::kernels::PleConsts* ple_consts = nullptr;
+     int64_t* K = nullptr;
+     std::set<std::string>* skip = nullptr;
+     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
+diff --git a/src/models/qwen4exp/load/model.cpp b/src/models/qwen4exp/load/model.cpp
+index 3ab50f4..188a500 100644
+--- a/src/models/qwen4exp/load/model.cpp
++++ b/src/models/qwen4exp/load/model.cpp
+@@ -2,6 +2,7 @@
+ #include "basalt/model/rope_flags.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include "../meta.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -15,6 +16,7 @@ int model(Context& context) {
+     basalt::core::LoadProgress::planning();
+     basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
+     int64_t K = 10;
++    auto ple_consts = basalt::kernels::ple_artifact_consts();
+     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
+     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
+     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
+@@ -28,6 +30,28 @@ int model(Context& context) {
+                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
+                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
++                context.checkpoint_vocab_size = describe_meta(model_gguf).n_vocab;
++                if (const auto* map = model_gguf.get("qwen4exp.ple.original_token_ids")) {
++                    const auto* eos = model_gguf.get("qwen4exp.ple.eos_token_id");
++                    const auto unsigned_integer = [](const basalt::MetaValue& value) {
++                        return value.type == basalt::MetaType::U32 || value.type == basalt::MetaType::U64;
++                    };
++                    if (map->type != basalt::MetaType::ARRAY ||
++                        map->items.size() != static_cast<size_t>(context.checkpoint_vocab_size) ||
++                        eos == nullptr || !unsigned_integer(*eos) || eos->u >= map->items.size()) {
++                        throw std::runtime_error("invalid Flash-Next PLE token ID map or EOS token");
++                    }
++                    auto& ids = ple_consts.original_token_ids;
++                    ids.reserve(map->items.size());
++                    for (const auto& entry : map->items) {
++                        if (!unsigned_integer(entry) || entry.u > INT32_MAX)
++                            throw std::runtime_error("invalid original PLE token ID");
++                        ids.push_back(static_cast<int32_t>(entry.u));
++                    }
++                    ple_consts.original_eos_id = ids[eos->u];
++                } else if (context.checkpoint_vocab_size != 248320) {
++                    throw std::runtime_error("a nonstandard Flash-Next vocabulary requires a PLE token ID map");
++                }
+                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
+             } catch (const std::exception& e) {
+                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
+@@ -65,7 +89,7 @@ int model(Context& context) {
+         }
+         const basalt::core::ModelGeometry g0;
+         const auto embed_t0 = std::chrono::steady_clock::now();
+-        if (!native_embed.load(o.native_shards, g0.n_embd, 248320, reads, err)) {
++        if (!native_embed.load(o.native_shards, g0.n_embd, context.checkpoint_vocab_size, reads, err)) {
+             return fatal_start_error(err);
+         }
+         basalt::core::set_native_embed(&native_embed);
+@@ -138,6 +162,7 @@ int model(Context& context) {
+     if (!o.expert_profile_save.empty()) profile_loaded = profile;
+ 
+     context.g = &g;
++    context.ple_consts = &ple_consts;
+     context.K = &K;
+     context.skip = &skip;
+     context.profile = &profile;
+diff --git a/src/models/qwen4exp/load/sessions.cpp b/src/models/qwen4exp/load/sessions.cpp
+index bf3f0a0..1e3c771 100644
+--- a/src/models/qwen4exp/load/sessions.cpp
++++ b/src/models/qwen4exp/load/sessions.cpp
+@@ -397,6 +397,8 @@ int sessions(Context& context) {
+     const basalt::core::WeightRef* wo = wt.find("output.weight");
+     if (wo == nullptr) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
+     const int64_t n_vocab = wo->ne1;
++    if (n_vocab != context.checkpoint_vocab_size)
++        return fatal_start_error("Flash-Next output head row count differs from the tokenizer vocabulary");
+     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
+     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
+     if (o.serve && o.grammar) {
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+index af81a90..7c17417 100644
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -106,7 +106,7 @@ int vision(Context& context) {
+             return 1;
+         }
+         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
++        ss.ple.consts = *context.ple_consts;
+         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+         ss.ple.table = &ple_table;
+         ss.ple.token = &ss.ple_token;
+diff --git a/src/models/qwen4exp/meta.hpp b/src/models/qwen4exp/meta.hpp
+index 0de2008..7b021cf 100644
+--- a/src/models/qwen4exp/meta.hpp
++++ b/src/models/qwen4exp/meta.hpp
+@@ -47,6 +47,9 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
+     d.n_expert_used = 10;
+     d.n_ff_exp = def.n_ff;
+     d.n_vocab = 248320;
++    if (const MetaValue* tokens = g.get("tokenizer.ggml.tokens")) {
++        if (tokens->type == MetaType::ARRAY && tokens->count > 0) d.n_vocab = (int64_t) tokens->count;
++    }
+     if (const MetaValue* v = g.get("qwen4exp.expert_count")) d.n_expert = (int64_t) v->u;
+     if (const MetaValue* v = g.get("qwen4exp.expert_used_count")) d.n_expert_used = (int64_t) v->u;
+     return d;

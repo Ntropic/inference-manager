@@ -1,0 +1,145 @@
+Apply after loop-nvfp4-mixers-ecb51af3.patch.
+
+diff --git a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+--- a/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
++++ b/include/basalt/models/qwen4exp/kernels/loop_adapter.hpp
+@@ -67,6 +67,7 @@
+     struct Mixer {
+         const uint8_t *packed_a = nullptr, *packed_b = nullptr;
+         float scale_a = 0, scale_b = 0;
++        int integer_bits = 0;
+         const float* norm = nullptr;       ///< hc_dim; nullptr = no mixer before this core layer
+         const float* a = nullptr;          ///< mixer_rank x hc_dim
+         const float* b = nullptr;          ///< hc_dim x mixer_rank
+diff --git a/src/models/qwen4exp/decode/loop_adapter_load.cpp b/src/models/qwen4exp/decode/loop_adapter_load.cpp
+--- a/src/models/qwen4exp/decode/loop_adapter_load.cpp
++++ b/src/models/qwen4exp/decode/loop_adapter_load.cpp
+@@ -32,6 +32,7 @@
+     std::vector<int64_t> shape;
+     std::vector<float> v;
+     std::vector<uint8_t> packed;
++    int integer_bits = 0;
+     int64_t dim(size_t i) const { return i < shape.size() ? shape[i] : 0; }
+ };
+ 
+@@ -69,7 +70,11 @@
+         uint64_t n = 1;
+         for (const Json& d : sh->items) { t.shape.push_back(d.i64()); n *= (uint64_t) d.i64(); }
+         const uint64_t a = of->items[0].u64(), b = of->items[1].u64();
+-        const bool packed = dt->s == "U8" && (name.ends_with(".mixer.mix_a") || name.ends_with(".mixer.mix_b"));
++        std::string key = name;
++        if (dt->s == "U8" && (key.ends_with(".int3") || key.ends_with(".int4"))) {
++            t.integer_bits = key.back() - '0'; key.resize(key.size() - 5);
++        }
++        const bool packed = dt->s == "U8" && (key.ends_with(".mixer.mix_a") || key.ends_with(".mixer.mix_b"));
+         const int esz = packed ? 1 : dt->s == "F32" ? 4 : (dt->s == "BF16" || dt->s == "F16") ? 2 : 0;
+         if (esz == 0 || b < a || b - a != n * (uint64_t) esz) {
+             err = p.string() + ": " + name + " is " + dt->s + " of an unexpected size";
+@@ -80,12 +85,14 @@
+         f.read(raw.data(), (std::streamsize) raw.size());
+         if (!f) { err = p.string() + ": truncated at " + name; return false; }
+         if (packed) {
+-            if (t.shape.size() != 2 || t.dim(0) <= 0 || t.dim(1) <= 0 || t.dim(1) % 9) {
++            const int bytes = t.integer_bits ? t.integer_bits * 4 + 2 : 9;
++            if (t.shape.size() != 2 || t.dim(0) <= 0 || t.dim(1) <= 0 || t.dim(1) % bytes) {
+                 err = "invalid packed mixer dimensions"; return false;
+             }
+-            t.shape[1] = t.dim(1) / 9 * 16;
++            t.shape[1] = t.dim(1) / bytes * (t.integer_bits ? 32 : 16);
+             t.packed.assign(raw.begin(), raw.end());
+-            out.emplace(name, std::move(t)); continue;
++            if (!out.emplace(key, std::move(t)).second) { err = "duplicate mixer"; return false; }
++            continue;
+         }
+         t.v.resize((size_t) n);
+         if (esz == 4) {
+@@ -288,9 +295,11 @@
+         LoopAdapter::Mixer& mx = la.mixers[(size_t) i];
+         mx.norm = u.up(nw->v);
+         if (!ma->packed.empty() || !mb->packed.empty()) {
++            if (ma->integer_bits != mb->integer_bits) { err = "inconsistent mixer formats"; return false; }
++            mx.integer_bits = ma->integer_bits;
+             auto upload = [&](const Tensor* tensor, const char* scale_name, const uint8_t*& ptr, float& scale) {
+-                const Tensor* sc = need(m + scale_name, 1);
+-                if (!sc || tensor->packed.empty() || !(sc->v[0] > 0) || !std::isfinite(sc->v[0])) {
++                const Tensor* sc = mx.integer_bits ? nullptr : need(m + scale_name, 1);
++                if (tensor->packed.empty() || (!mx.integer_bits && (!sc || !(sc->v[0] > 0) || !std::isfinite(sc->v[0])))) {
+                     err = "invalid packed mixer scale or missing matrix"; return false;
+                 }
+                 uint8_t* d = nullptr;
+@@ -298,7 +307,7 @@
+                     cudaMemcpy(d, tensor->packed.data(), tensor->packed.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                     cudaFree(d); err = "packed mixer upload failed"; return false;
+                 }
+-                ptr = d; scale = sc->v[0]; return true;
++                ptr = d; scale = sc ? sc->v[0] : 1; return true;
+             };
+             if (!upload(ma, "mix_a.scale", mx.packed_a, mx.scale_a) || !upload(mb, "mix_b.scale", mx.packed_b, mx.scale_b)) return false;
+         } else { mx.a = u.up(ma->v); mx.b = u.up(mb->v); }
+diff --git a/src/models/qwen4exp/kernels/loop_adapter.cu b/src/models/qwen4exp/kernels/loop_adapter.cu
+--- a/src/models/qwen4exp/kernels/loop_adapter.cu
++++ b/src/models/qwen4exp/kernels/loop_adapter.cu
+@@ -130,7 +130,7 @@
+ // A pass uses one previous core exit for every mixer. Independent steps occupy
+ // grid.z; the normalized rows become their finished B(Ax) rows after the A launch.
+ struct MixerBatch {
+-    struct Weight { const float *norm, *a, *b; const uint8_t *pa, *pb; float sa, sb; } weights[16];
++    struct Weight { const float *norm, *a, *b; const uint8_t *pa, *pb; float sa, sb; int integer_bits; } weights[16];
+ };
+ __global__ void mixer_norm_batch(MixerBatch batch, const float* src, float* rows, int width, int hc) {
+     const auto& w = batch.weights[blockIdx.z];
+@@ -140,7 +140,17 @@
+     stream_norm_row(src, w.norm, rows, nullptr, width, hc, blockIdx.x, blockIdx.y, sm);
+ }
+ // Each group stores eight E2M1 bytes followed by its E4M3 scale.
+-__device__ float mixer_weight(const uint8_t* bytes, int index, float scale) {
++__device__ float mixer_weight(const uint8_t* bytes, int index, float scale, int bits) {
++    if (bits) {
++        const int payload = 4 * bits;
++        const uint8_t* group = bytes + (index / 32) * (payload + 2);
++        const int bit = (index % 32) * bits;
++        const int offset = bit / 8;
++        const int pair = group[offset] | (int(group[offset + 1]) << 8);
++        const int code = ((pair >> (bit % 8)) & ((1 << bits) - 1)) - ((1 << (bits - 1)) - 1);
++        const uint16_t scale_bits = group[payload] | (uint16_t(group[payload + 1]) << 8);
++        return float(code) * __half2float(__ushort_as_half(scale_bits));
++    }
+     constexpr float levels[8] = {0,.5f,1,1.5f,2,3,4,6};
+     const uint8_t* group = bytes + (index / 16) * 9;
+     const int code = (group[(index % 16) / 2] >> ((index & 1) * 4)) & 15;
+@@ -155,7 +165,7 @@
+     float v = 0;
+     if (w.pa) {
+         for (int k = threadIdx.x; k < hd; k += THREADS)
+-            v += rows[blockIdx.y * hd + k] * mixer_weight(w.pa, blockIdx.x * hd + k, w.sa);
++            v += rows[blockIdx.y * hd + k] * mixer_weight(w.pa, blockIdx.x * hd + k, w.sa, w.integer_bits);
+         v = block_sum(v, sm);
+     } else v = project_row(rows, hd, hd, nullptr, 0, 0, w.a, blockIdx.x, blockIdx.y, sm);
+     if (threadIdx.x == 0) tmp[((size_t) blockIdx.z * gridDim.y + blockIdx.y) * rank + blockIdx.x] = v;
+@@ -167,7 +177,7 @@
+     const size_t row = (size_t) blockIdx.z * gridDim.y + blockIdx.y;
+     if (w.pb) {
+         float v = 0;
+-        for (int k = 0; k < rank; ++k) v += tmp[row * rank + k] * mixer_weight(w.pb, j * rank + k, w.sb);
++        for (int k = 0; k < rank; ++k) v += tmp[row * rank + k] * mixer_weight(w.pb, j * rank + k, w.sb, w.integer_bits);
+         rows[row * hd + j] = v; return;
+     }
+     rows[row * hd + j] = low_rank(tmp + row * rank, w.b + (size_t) j * rank, rank);
+@@ -297,7 +307,7 @@
+         stream_norm_kernel<<<dim3(HC, m), THREADS, 0, cs>>>(src + off, mx.norm, la.ws_s, nullptr, N, HC);
+         if (mx.packed_a) {
+             MixerBatch b{};
+-            b.weights[0] = {mx.norm, nullptr, nullptr, mx.packed_a, mx.packed_b, mx.scale_a, mx.scale_b};
++            b.weights[0] = {mx.norm, nullptr, nullptr, mx.packed_a, mx.packed_b, mx.scale_a, mx.scale_b, mx.integer_bits};
+             mixer_a_batch<<<dim3(R,m),THREADS,0,cs>>>(b,la.ws_s,la.tmp,HD,R);
+             mixer_b_batch<<<dim3(blocks(HD),m),THREADS,0,cs>>>(b,la.tmp,la.ws_s,HD,R);
+             apply_mixer_kernel<<<dim3(blocks(HD),m),THREADS,0,cs>>>(x+off,la.ws_s,mp.g,mp.dk,HD);
+@@ -319,7 +329,7 @@
+         MixerBatch batch{};
+         for (int k = 0; k < count; ++k) {
+             const auto& m = la.mixers[(size_t) first + k];
+-            batch.weights[k] = {m.norm, m.a, m.b, m.packed_a, m.packed_b, m.scale_a, m.scale_b};
++            batch.weights[k] = {m.norm, m.a, m.b, m.packed_a, m.packed_b, m.scale_a, m.scale_b, m.integer_bits};
+         }
+         float* rows = scratch + (size_t) first * n * hd;
+         float* a = tmp + (size_t) first * n * rank;
