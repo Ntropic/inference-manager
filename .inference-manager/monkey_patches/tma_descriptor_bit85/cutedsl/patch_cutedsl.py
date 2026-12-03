@@ -27,6 +27,7 @@ NEW_SYMBOL = 'im_cutedsl_encode_tiled_bit85'
 SIGNATURE = '!llvm.func<i32 (ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, i32, i32, i32, i32)>'
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _inline_tma_ops(module_text):
     """Count CuTe IR descriptor operations; never edits their opaque fields."""
     return sum(module_text.count(name) for name in (
@@ -36,6 +37,7 @@ def _inline_tma_ops(module_text):
     ))
 
 
+# audit: purpose=patch.transform; effects=state; role=internal
 def redirect(module):
     """Change the known host-call symbol only, never opaque descriptor bytes/IR."""
     from cutlass._mlir import ir
@@ -55,6 +57,7 @@ def redirect(module):
         return True
 
 
+# audit: purpose=patch.transform; effects=filesystem,process,state; role=internal
 def build_helper(runtime, headers, workspace):
     """Compile a tiny CPU helper; CUDA code generation and GPU access not used."""
     directory = Path(__file__).parent
@@ -73,6 +76,7 @@ def build_helper(runtime, headers, workspace):
     return library
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     if os.environ.get('INFERENCE_MANAGER_B12X_TMA_BIT85') != '1':
         return
@@ -126,6 +130,7 @@ def apply():
     coverage = os.environ.get('INFERENCE_MANAGER_TMA_COVERAGE') == '1'
     counts = {'modules': 0, 'redirected': 0, 'inline_ops': 0}
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @functools.wraps(original)
     def jit(self, module, opt_level=2, shared_libs=()):
         redirected = redirect(module)

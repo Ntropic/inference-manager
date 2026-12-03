@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch as mock_patch
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 ROOT = Path(__file__).resolve().parents[1]

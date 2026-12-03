@@ -1,0 +1,56 @@
+--- a/src/models/qwen4exp/decode/loop_adapter_load.cpp
++++ b/src/models/qwen4exp/decode/loop_adapter_load.cpp
+@@ -74,7 +74,8 @@
+         if (dt->s == "U8" && (key.ends_with(".int3") || key.ends_with(".int4"))) {
+             t.integer_bits = key.back() - '0'; key.resize(key.size() - 5);
+         }
+-        const bool packed = dt->s == "U8" && (key.ends_with(".mixer.mix_a") || key.ends_with(".mixer.mix_b"));
++        const bool mixer = key.ends_with(".mixer.mix_a") || key.ends_with(".mixer.mix_b");
++        const bool packed = dt->s == "U8" && (mixer || root.get(key + ".scale"));
+         const int esz = packed ? 1 : dt->s == "F32" ? 4 : (dt->s == "BF16" || dt->s == "F16") ? 2 : 0;
+         if (esz == 0 || b < a || b - a != n * (uint64_t) esz) {
+             err = p.string() + ": " + name + " is " + dt->s + " of an unexpected size";
+@@ -86,10 +87,11 @@
+         if (!f) { err = p.string() + ": truncated at " + name; return false; }
+         if (packed) {
+             const int bytes = t.integer_bits ? t.integer_bits * 4 + 2 : 9;
+-            if (t.shape.size() != 2 || t.dim(0) <= 0 || t.dim(1) <= 0 || t.dim(1) % bytes) {
+-                err = "invalid packed mixer dimensions"; return false;
++            if (t.shape.empty() || t.shape.size() > 2 || (mixer && t.shape.size() != 2) ||
++                t.dim(0) <= 0 || t.shape.back() <= 0 || t.shape.back() % bytes) {
++                err = "invalid packed adapter dimensions: " + name; return false;
+             }
+-            t.shape[1] = t.dim(1) / bytes * (t.integer_bits ? 32 : 16);
++            t.shape.back() = t.shape.back() / bytes * (t.integer_bits ? 32 : 16);
+             t.packed.assign(raw.begin(), raw.end());
+             if (!out.emplace(key, std::move(t)).second) { err = "duplicate mixer"; return false; }
+             continue;
+@@ -114,6 +116,28 @@
+         }
+         out.emplace(name, std::move(t));
+     }
++    for (auto& [name, t] : out) {
++        if (t.packed.empty() || name.ends_with(".mixer.mix_a") || name.ends_with(".mixer.mix_b")) continue;
++        const auto scale = out.find(name + ".scale");
++        if (t.integer_bits || scale == out.end() || scale->second.v.size() != 1 ||
++            !std::isfinite(scale->second.v[0]) || scale->second.v[0] <= 0) {
++            err = "invalid NVFP4 scale: " + name; return false;
++        }
++        constexpr float fp4[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
++        const size_t groups = t.packed.size() / 9;
++        t.v.resize(groups * 16);
++        for (size_t g = 0; g < groups; ++g) {
++            const uint8_t* block = t.packed.data() + g * 9;
++            const unsigned v = block[8], e = (v >> 3) & 15, m = v & 7;
++            if (v >= 127) { err = "invalid NVFP4 block scale: " + name; return false; }
++            const float s = std::ldexp(float(e ? 8 + m : m), e ? int(e) - 10 : -9) * scale->second.v[0];
++            for (int k = 0; k < 16; ++k) {
++                const unsigned code = (block[k / 2] >> (4 * (k % 2))) & 15;
++                t.v[g * 16 + k] = std::copysign(fp4[code & 7] * s, code & 8 ? -1.f : 1.f);
++            }
++        }
++        t.packed.clear();
++    }
+     return true;
+ }
+ 

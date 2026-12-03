@@ -6,17 +6,20 @@ from pathlib import Path
 import tempfile
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def blackwell():
     from vllm.platforms import current_platform
     return any(current_platform.is_device_capability_family(cc) for cc in (100, 120))
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def replace_once(source, old, new):
     if source.count(old) != 1:
         raise RuntimeError('TMA bit85: unexpected source layout; refusing partial fix')
     return source.replace(old, new)
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def write_overlay(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.read_text() == content:
@@ -31,6 +34,7 @@ def write_overlay(path, content):
             os.unlink(temporary)
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def flashinfer_overlay():
     from flashinfer.jit import env
     if getattr(env, '_im_tma_bit85_overlay', None):

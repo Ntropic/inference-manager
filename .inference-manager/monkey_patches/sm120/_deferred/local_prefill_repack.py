@@ -19,12 +19,14 @@ _FLASHINFER_BACKPORT_SHA256 = "7cfb3a77ce2d58a856556b84c8cd3ef9bc5a9be822c8a9cd3
 _FLASHINFER_PREFILL = Path("include/flashinfer/attention/prefill.cuh")
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _digest(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 
+# audit: purpose=patch.transform; effects=filesystem,process,state; role=internal
 def _install_flashinfer_backport(header: Path | None = None) -> None:
     patch = Path(__file__).with_name("flashinfer_sm120_prefill.patch")
     if _digest(patch) != _FLASHINFER_BACKPORT_SHA256:

@@ -10,6 +10,7 @@ TARGET_PACKAGES = {'vllm': '0.34.0rc1.dev1205+g8d5e012ab', 'flashinfer-python': 
 PATCH_VERSION = '4'
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def transform(source):
     if source.count('  return tensorMap;') != 2 or source.count('cuTensorMapEncodeTiled(') != 2:
         raise RuntimeError('TMA bit85 FlashInfer: unexpected XQA descriptor source')
@@ -19,6 +20,7 @@ def transform(source):
         '  return tensorMap;')
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     if not blackwell():
         return
@@ -32,6 +34,7 @@ def apply():
     write_overlay(patched, source)
     original = core.JitSpecNvcc.write_ninja
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def write_ninja(self):
         sources = {original_source, env.FLASHINFER_CSRC_DIR / 'xqa/tensorMap.cpp'}
         if any(p in sources for p in self.sources):

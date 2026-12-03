@@ -9,6 +9,7 @@ NAME = "local_gdn_output"
 _rewrite = partial(rewrite_function, name=NAME, unwrap=True)
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _gdn_prefill_output(q, v, output):
     tokens, heads, dim = q.shape[1], max(q.shape[2], v.shape[2]), q.shape[3]
     size = tokens * heads * dim
@@ -25,6 +26,7 @@ def _gdn_prefill_output(q, v, output):
 
 
 
+# audit: purpose=patch.transform; effects=state; role=internal
 def _patch_gdn_prefill_output(module) -> None:
     module._inference_manager_gdn_prefill_output = _gdn_prefill_output
     module.fi_chunk_gated_delta_rule = _rewrite(

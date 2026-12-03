@@ -7,8 +7,10 @@ PATCH_VERSION = '1'
 APPLY_LAST = True
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def wrap_execute(original, sync):
     signature = inspect.signature(original)
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def run(self, scheduler_output, *args, **kwargs):
         bound = signature.bind(self, scheduler_output, *args, **kwargs)
@@ -25,6 +27,7 @@ def wrap_execute(original, sync):
     return run
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     import torch
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner

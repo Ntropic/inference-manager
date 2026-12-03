@@ -6,31 +6,34 @@ tags:
 - looped-transformer
 ---
 
-# Qwen 3.8 Flash-Next — whole-adapter QUASAR NVFP4
+
+# Looped-Qwen3.8-Flash-Next-QUASAR-NVFP4-Basalt · [Inference Manager](https://github.com/Ntropic/inference-manager)
+
+- **QUASAR NVFP4** in mixer-only and whole-adapter editions.
+  - Whole adapter covers **863 tensors** with zero calibration tokens.
+  - **37.9 MiB** packed archive or **130.5 MiB** Basalt runtime checkpoint.
+- **Latin-all vocabulary pruning**
+  - Removes tokens for Chinese Han characters and Japanese kanji.
+  - Retains Latin text, programming syntax, and byte fallback.
+  - **42.1% fewer vocabulary entries** and **356.9 MiB smaller checkpoint**.
 
 ## [Inference Manager](https://github.com/Ntropic/inference-manager) benchmarks
 
-RTX 5090 (32 GB), AMD Ryzen 9 7950X, 48 GB DDR5. Two loop passes and stock MTP at `spec=8`.
+RTX 5090 (32 GB), Ryzen 9 7950X, 48 GB DDR5. Two loop passes with stock MTP at `spec=8`.
 
-| Benchmark | [Original](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Pruned](https://huggingface.co/Ntropic/Qwen3.8-Flash-Next-Basalt-latin-all) |
+| Metric | [Original](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Pruned](https://huggingface.co/Ntropic/Qwen3.8-Flash-Next-Basalt-latin-all) |
 | --- | ---: | ---: |
 | Prefill | **2,503 tok/s** | **2,840 tok/s** |
-| Decode, 1 request | **203.2 tok/s** | **203.7 tok/s** |
-| QUASAR NVFP4 checkpoint | Mixer matrices | Whole adapter |
+| Single-request decode | **203.2 tok/s** | **203.7 tok/s** |
+| QUASAR NVFP4 adapter | Mixers | Whole adapter |
 
-These are separate benchmark series on uncached documentation prompts of roughly 6.5k input tokens with 384 generated tokens each. The original figures pool two runs of three prompts. The pruned figures pool one run of three prompts.
+Figures are from separate runs with the indicated adapters.
 
-[QUASAR NVFP4 adapter files](https://huggingface.co/Ntropic/Looped-Qwen3.8-Flash-Next-QUASAR-NVFP4-Basalt/tree/main)
+## Files
 
-Converted from [alesha-pro’s Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) for the patched Basalt engine in [inference-manager](https://github.com/Ntropic/inference-manager).
+- [Mixer-only checkpoint and config](https://huggingface.co/Ntropic/Looped-Qwen3.8-Flash-Next-QUASAR-NVFP4-Basalt/tree/main/mixers)
+- [Whole-adapter runtime checkpoint, archive, and configs](https://huggingface.co/Ntropic/Looped-Qwen3.8-Flash-Next-QUASAR-NVFP4-Basalt/tree/main/whole)
 
-- **Quantization:** QUASAR NVFP4 across all 863 tensors, using zero calibration tokens.
-- **Archive:** 37.9 MiB (`all-packed.safetensors`).
-- **Runtime:** 130.5 MiB. Mixers stay packed and the remaining kernels use FP32 copies of the quantized values.
-- **Basalt arguments:** `--loop-adapter all-runtime.safetensors --loop-passes 2 --spec 8`. Keep `all-runtime.json` beside the checkpoint.
+Use the patched Basalt engine and keep the JSON beside the matching safetensors file.
 
-## Credits
-
-- [inference-manager](https://github.com/Ntropic/inference-manager) — Basalt integration, model configuration and benchmarks.
-- [Qwen 3.8 Flash-Next Basalt](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) — Basalt base checkpoint.
-- [alesha-pro’s Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) — original loop adapter (MIT).
+Original loop adapter by [alesha-pro](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), MIT.

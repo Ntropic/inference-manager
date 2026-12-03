@@ -21,7 +21,9 @@ _MARKER = "_inference_manager_b12x_cpasync"
 _USE_SMALL_ROW_TMA = ContextVar("b12x_use_small_row_tma", default=False)
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _wrap_linear_mm(original):
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def mm(a, b, block_scale_a, block_scale_b, alpha, out_dtype, backend, **kwargs):
         # Small prompt tails can also qualify. This is a GEMM shape cutoff.
@@ -35,6 +37,7 @@ def _wrap_linear_mm(original):
     return mm
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _rewrite_factory(original):
     checked = '''            if (real_k % 128 or a.shape[1] != b.shape[0]
                     or a.dtype != torch.uint8 or b.dtype != torch.uint8
@@ -73,6 +76,7 @@ def _rewrite_factory(original):
     return result
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _rewrite_compile_factory(original):
     # packed uint8 K is a row stride. Base-pointer alignment alone does not
     # prove each row is 16-byte aligned after partitioning into cp.async lanes.
@@ -83,6 +87,7 @@ def _rewrite_compile_factory(original):
     ], name="b12x_cpasync_compile")
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _rewrite_row_predicate(original):
     rewritten = rewrite_function(original, [
         ('            stride=(cute.size(tCc, mode=[2]), 0, 1),\n', ''),
@@ -102,6 +107,7 @@ def _rewrite_row_predicate(original):
     return namespace[original.__name__]
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _install(gemm):
     original = gemm._b12x_gemm_fp4_runner
     if getattr(original, _MARKER, False):
@@ -117,6 +123,7 @@ def _install(gemm):
     row_predicate = _rewrite_row_predicate(
         Sm120B12xBlockScaledDenseGemmKernel._predicate_tiled_copy_rows)
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original_compile)
     def compile_factory(kernel, *args, **kwargs):
         selected = (alternate_compile if
@@ -125,6 +132,7 @@ def _install(gemm):
                     else original_compile)
         return selected(kernel, *args, **kwargs)
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def factory(sm_major, sm_minor, enable_pdl, out_dtype, use_nvfp4):
         selected = original
@@ -140,6 +148,7 @@ def _install(gemm):
     gemm._b12x_gemm_fp4_runner = factory
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     import flashinfer.gemm.gemm_base as gemm
 

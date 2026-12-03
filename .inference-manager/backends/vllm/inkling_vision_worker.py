@@ -13,6 +13,7 @@ from safetensors import safe_open
 from transformers import Inkling2ImageProcessor, Inkling2VisionConfig, Inkling2VisionModel
 
 
+# audit: purpose=data.transform; effects=pure; role=internal
 def _vision_key(key: str) -> str:
     key = key.removeprefix("model.visual.")
     for source, target in (
@@ -34,6 +35,7 @@ def _vision_key(key: str) -> str:
     return key
 
 
+# audit: purpose=model.resolve; effects=filesystem,state; role=internal
 def load_encoder(path: Path):
     config = json.loads((path / "config.json").read_text())
     vision_config = Inkling2VisionConfig(**config["vision_config"])
@@ -51,6 +53,7 @@ def load_encoder(path: Path):
     return model.eval(), Inkling2ImageProcessor()
 
 
+# audit: purpose=request.prepare; effects=filesystem,terminal; role=entrypoint
 def main():
     model, processor = load_encoder(Path(sys.argv[1]))
     for line in sys.stdin:

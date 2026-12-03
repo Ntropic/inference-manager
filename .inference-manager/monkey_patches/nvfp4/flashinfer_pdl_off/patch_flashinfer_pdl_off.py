@@ -13,6 +13,7 @@ APPLY_LAST = True
 _MARKER = '_im_pdl_off'
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def without_pdl(original):
     if getattr(original, _MARKER, False):
         return original
@@ -20,6 +21,7 @@ def without_pdl(original):
     if 'enable_pdl' not in signature.parameters:
         raise RuntimeError('PDL-off: upstream enable_pdl parameter missing')
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def call(*args, **kwargs):
         bound = signature.bind(*args, **kwargs)
@@ -30,6 +32,7 @@ def without_pdl(original):
     return call
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     mode = os.environ.get('INFERENCE_MANAGER_PDL_OFF', 'all')
     if mode not in ('all', 'attention', 'b12x'):

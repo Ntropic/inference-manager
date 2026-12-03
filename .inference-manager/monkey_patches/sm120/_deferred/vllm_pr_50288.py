@@ -10,6 +10,7 @@ from functools import wraps
 _MARKER = "_inference_manager_fa2_nvfp4"
 
 
+# audit: purpose=patch.transform; effects=state; role=internal
 def _patch_gdn_prefill() -> None:
     import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as module
 

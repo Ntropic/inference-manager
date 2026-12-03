@@ -16,6 +16,7 @@ _MODES = ('both', 'entry', 'output')
 _GUARD = 'self.enable_pdl and self.load_path == "cpasync" and self.sf_vec_size == 16'
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _entry_wait(*, loc=None, ip=None):
     from cutlass._mlir.dialects import llvm
 
@@ -25,6 +26,7 @@ def _entry_wait(*, loc=None, ip=None):
                     asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _rewrite_kernel(original, mode):
     if mode not in _MODES:
         raise RuntimeError('B12x PDL waits mode must be both, entry or output')
@@ -54,6 +56,7 @@ def _rewrite_kernel(original, mode):
     return result
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _install(gemm, kernel_class, mode):
     if mode not in _MODES:
         raise RuntimeError('B12x PDL waits mode must be both, entry or output')
@@ -71,6 +74,7 @@ def _install(gemm, kernel_class, mode):
     setattr(kernel_class, _MARKER, mode)
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     mode = os.environ.get('INFERENCE_MANAGER_B12X_PDL_WAITS', 'both')
     if os.environ.get('INFERENCE_MANAGER_PDL_OFF') in ('all', 'b12x'):

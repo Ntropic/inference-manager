@@ -11,16 +11,20 @@ def test_gated_prefill_only(tmp_path):
     marker = tmp_path / 'armed'
     events = []
     def sync(): events.append('sync')
-    def original(self, scheduler): events.append('run'); return 42
+    def original(self, scheduler):
+        events.append('run')
+        return 42
     run = p.wrap_execute(original, marker, sync)
     s = NS(scheduled_new_reqs=[], scheduled_cached_reqs=NS(num_output_tokens=[0], num_computed_tokens=[2048]), num_scheduled_tokens={'r':2048}, total_num_scheduled_tokens=2048)
     assert run(None,s) == 42
     assert events == ['run']
-    marker.touch(); events.clear()
+    marker.touch()
+    events.clear()
     assert run(None,s) == 42
     assert events == ['sync','run','sync']
     assert p._ACTIVE.get() is None
-    s.scheduled_cached_reqs.num_output_tokens=[1]; events.clear()
+    s.scheduled_cached_reqs.num_output_tokens=[1]
+    events.clear()
     run(None,s)
     assert events == ['run']
 

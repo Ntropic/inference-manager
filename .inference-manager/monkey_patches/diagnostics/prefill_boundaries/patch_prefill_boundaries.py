@@ -11,6 +11,7 @@ APPLY_LAST = True
 _ACTIVE = ContextVar("prefill_boundaries", default=None)
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def capture_arguments(args, factory, limit=2 * 1024**3):
     """Copy only referenced storage spans, retaining strides and shared aliases."""
     import torch
@@ -51,6 +52,7 @@ def capture_arguments(args, factory, limit=2 * 1024**3):
             'buffers': buffers, 'bytes': size, 'context': _ACTIVE.get()}
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def restore_arguments(snapshot):
     import torch
     buffers = [b['data'].to(b['device']) for b in snapshot['buffers']]
@@ -68,6 +70,7 @@ def restore_arguments(snapshot):
     return result
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def save_snapshot(snapshot, destination, error=None):
     import torch
     destination = Path(destination)
@@ -83,12 +86,14 @@ def save_snapshot(snapshot, destination, error=None):
           'bytes': snapshot['bytes'], 'error': error}), flush=True)
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def wrap_counted_prefill(original, calibration):
     """Measure real CUDA launches once; verify replay call geometry before arming."""
     ready = Path(str(calibration) + '.ready')
     expected = json.loads(ready.read_text()) if ready.exists() else None
     calls = []
 
+    # audit: purpose=patch.transform; effects=filesystem,state; role=internal
     @wraps(original)
     def run(self, q, *args, **kwargs):
         signature = [list(q.shape), str(q.dtype), str(self._backend)]
@@ -115,6 +120,7 @@ def wrap_counted_prefill(original, calibration):
     return run
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def validate_pages(qptr, kptr, indices, tails, tokens, pages, page_size):
     if len(qptr) != len(kptr) or len(tails) + 1 != len(kptr):
         raise ValueError('prefill pointer lengths disagree')
@@ -133,6 +139,7 @@ def validate_pages(qptr, kptr, indices, tails, tokens, pages, page_size):
             'page_count': pages, 'last_page_lengths': tails, 'page_size': page_size}
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def tensor_view(t):
     storage = t.untyped_storage()
     begin = t.data_ptr()
@@ -143,7 +150,9 @@ def tensor_view(t):
             'address': hex(begin), 'span_bytes': span, 'storage_bytes': storage.nbytes()}
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def wrap_paged_run(original, sync, factory=None):
+    # audit: purpose=patch.transform; effects=filesystem,state; role=internal
     @wraps(original)
     def run(*args, **kwargs):
         if _ACTIVE.get() is None:
@@ -190,7 +199,9 @@ def wrap_paged_run(original, sync, factory=None):
     return run
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def wrap_prefill(original, sync):
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def run(self, *args, **kwargs):
         if _ACTIVE.get() is not None:
@@ -203,12 +214,14 @@ def wrap_prefill(original, sync):
     return run
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def is_prefill(scheduler):
     return bool(scheduler.scheduled_new_reqs) or any(
         n == 0 for n in scheduler.scheduled_cached_reqs.num_output_tokens
     )
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def checkpoint(label, phase, sync):
     context = _ACTIVE.get()
     if context is None:
@@ -218,7 +231,9 @@ def checkpoint(label, phase, sync):
     sync()
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def wrap_operation(original, label, sync):
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def run(*args, **kwargs):
         if _ACTIVE.get() is None:
@@ -234,7 +249,9 @@ def wrap_operation(original, label, sync):
     return run
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def wrap_execute(original, marker, sync):
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def run(self, scheduler_output, *args, **kwargs):
         if not marker.exists() or not is_prefill(scheduler_output):
@@ -252,6 +269,7 @@ def wrap_execute(original, marker, sync):
     return run
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     import torch
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -267,6 +285,7 @@ def apply():
     sync = torch.cuda.synchronize
     if os.environ.get('INFERENCE_MANAGER_PREFILL_SNAPSHOT'):
         original_factory = prefill.get_batch_prefill_module
+        # audit: purpose=patch.transform; effects=unknown; role=internal
         @wraps(original_factory)
         def capture_factory(*args):
             module = original_factory(*args)

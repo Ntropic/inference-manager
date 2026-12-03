@@ -152,7 +152,7 @@ def test_shipped_configuration_validates_on_fresh_install_and_upgrade(tmp_path):
     offload_patch = target / 'monkey_patches/offloading/stale_shm/patch_stale_shm.py'
     shipped_patch = offload_patch.read_bytes()
     assert b'os.memfd_create' in shipped_patch
-    previous_patch = shipped_patch.replace(b'PATCH_VERSION = "3"', b'PATCH_VERSION = "2"', 1)
+    previous_patch = shipped_patch.replace(b'PATCH_VERSION = "4"', b'PATCH_VERSION = "3"', 1)
     assert previous_patch != shipped_patch
     offload_patch.write_bytes(previous_patch)
     install_config_dir(home=tmp_path, environ={}, components={'monkey_patches'})

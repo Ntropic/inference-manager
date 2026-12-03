@@ -14,16 +14,19 @@ _SLOTS = "_im_prefill_plan_slots"
 _NEXT = "_im_prefill_plan_next"
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _wait(event):
     if not event.query():
         event.synchronize()
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _drain(wrapper):
     for _, event in getattr(wrapper, _SLOTS, ()):
         _wait(event)
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _plan(wrapper, args):
     import torch
 
@@ -45,7 +48,9 @@ def _plan(wrapper, args):
         setattr(wrapper, _NEXT, 1 - index)
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _reset(original):
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original)
     def reset(wrapper, *args, **kwargs):
         _drain(wrapper)
@@ -56,6 +61,7 @@ def _reset(original):
     return reset
 
 
+# audit: purpose=patch.transform; effects=unknown; role=internal
 def _release(wrapper):
     try:
         import torch
@@ -67,6 +73,7 @@ def _release(wrapper):
         pass
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     from flashinfer import prefill
 

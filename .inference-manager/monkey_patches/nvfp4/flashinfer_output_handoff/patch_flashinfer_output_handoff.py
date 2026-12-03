@@ -12,6 +12,7 @@ TARGET_PACKAGES = {'vllm': '0.32.0', 'flashinfer-python': '0.7.0.post1'}
 PATCH_VERSION = '1'
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def rewrite(source, function, end, old, new):
     start = source.index(function)
     stop = source.index(end, start)
@@ -21,6 +22,7 @@ def rewrite(source, function, end, old, new):
     return source[:start] + body.replace(old, new) + source[stop:]
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def edited_headers(include):
     mma = 'flashinfer/mma.cuh'
     prefill = 'flashinfer/attention/prefill.cuh'
@@ -37,6 +39,7 @@ def edited_headers(include):
     }
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     from flashinfer.jit import core, env
     if getattr(core, '_im_output_handoff', False):

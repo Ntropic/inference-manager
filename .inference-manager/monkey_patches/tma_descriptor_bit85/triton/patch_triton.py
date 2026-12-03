@@ -13,6 +13,7 @@ TARGET_PACKAGES = {'vllm': '0.34.0rc1.dev1205+g8d5e012ab', 'triton': '3.8.0'}
 PATCH_VERSION = '4'
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def transform(source):
     pattern = (r'  // Follow the CUTLASS change for the driver version check\n'
                r'.*?if \(driver_version <= 13010\) \{.*?'
@@ -32,6 +33,7 @@ def transform(source):
     return header + '\n' + result
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     if not blackwell():
         return
@@ -44,6 +46,7 @@ def apply():
     source = Path(driver.__file__).with_name('driver.c')
     patched = transform(source.read_text())
 
+    # audit: purpose=patch.transform; effects=filesystem,state; role=internal
     def compile_module_from_file(src_path, name, *args, **kwargs):
         if name != 'cuda_utils' or Path(src_path).resolve() != source.resolve():
             return original(src_path, name, *args, **kwargs)

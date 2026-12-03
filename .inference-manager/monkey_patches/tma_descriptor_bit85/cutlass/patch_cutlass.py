@@ -11,6 +11,7 @@ TARGET_PACKAGES = {'vllm': '0.34.0rc1.dev1205+g8d5e012ab', 'flashinfer-python': 
 PATCH_VERSION = '3'
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def transform(source, element_type):
     if 'tma_gmem_prefix_is_contiguous' in source:
         return source
@@ -29,6 +30,7 @@ def transform(source, element_type):
     return '#include <tma_bit85.h>\n' + result
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     if not blackwell():
         return

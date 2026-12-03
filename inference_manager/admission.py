@@ -217,6 +217,7 @@ class RequestAdmission:
             next(iter(matches), None),
         )
 
+    # audit: purpose=state.observe; effects=state; role=shared-helper
     def observe(self, selector):
         """Observe a live resident without resolving, loading or resuming anything."""
         with self.backend._child_lock:

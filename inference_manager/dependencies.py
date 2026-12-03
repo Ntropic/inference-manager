@@ -457,6 +457,7 @@ def verify_overridden_dependencies(runtime: Path, overrides: Mapping[str, str], 
     print('Verified dependencies; accepted explicit runtime overrides:\n' + '\n'.join(accepted), flush=True)
 
 
+# audit: purpose=runtime.verify; effects=filesystem,process; role=shared-helper
 def verify_resolution(runtime: Path, source: Path, env: Mapping[str, str]) -> None:
     """Recheck current patch selections as well as the generation's recorded requirements."""
     from .runtime import read_json_object

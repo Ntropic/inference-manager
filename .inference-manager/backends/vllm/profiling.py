@@ -135,6 +135,7 @@ def profile_requests(
     }
 
 
+# audit: purpose=metrics.parse; effects=pure; role=internal
 def _decode_window(trial: Mapping[str, Any]) -> tuple[int, float]:
     """Bound generation across requests; other requests may still be prefilling."""
     starts = trial["start_times"]

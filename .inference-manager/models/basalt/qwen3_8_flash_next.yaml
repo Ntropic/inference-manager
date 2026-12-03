@@ -88,9 +88,9 @@ models:
     variants:
       looped-quasar-nvfp4:
         launch_env:
-          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt
+          INFERENCE_MANAGER_BASALT_ENGINE_BIN: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/bin/basalt-full-nvfp4
         args:
-          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/all-runtime.safetensors
+          loop-adapter: /home/vllm/.local/share/basalt/flash-next-pruned-loop-quasar/all-packed.safetensors
           loop-passes: 2
           spec: 8
           prefill: auto:16384

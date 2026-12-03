@@ -30,13 +30,10 @@ from inference_manager.cli.context import (
     ENV,
     LOG_DIR,
     ROOT,
-    RUNTIME_VENV,
     STATUS_FILE,
-    expected_runtime_versions,
     huggingface_token,
     public_request,
     local_registry,
-    runtime_versions,
 )
 from inference_manager.config import (
     backend_env_prefix,
@@ -157,6 +154,7 @@ def readable_info(value, devices: list[dict]):
                 name += f" (GPU {device.get('index', index)})"
             names[device['uuid']] = name
 
+    # audit: purpose=ui.format; effects=pure; role=internal
     def readable(item):
         if isinstance(item, dict):
             return {names.get(key, key): readable(value) for key, value in item.items()
@@ -168,6 +166,7 @@ def readable_info(value, devices: list[dict]):
     return readable(value)
 
 
+# audit: purpose=ui.format; effects=pure; role=shared-helper
 def format_status(payload: dict) -> list[str]:
     residents = payload.get("residents", [])
     waiting = payload.get("waiting", [])
@@ -285,6 +284,7 @@ def format_monitor_line(
     )
 
 
+# audit: purpose=ui.format; effects=pure; role=shared-helper
 def format_basalt_monitor_line(metrics: dict) -> str | None:
     live = metrics.get("live") or {}
     slots = live.get("slots") or {}
@@ -508,6 +508,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return subprocess.run(command).returncode
 
 
+# audit: purpose=process.observe; effects=filesystem,terminal; role=entrypoint
 def cmd_crash_logs(args: argparse.Namespace) -> int:
     center = _event_time(args.at)
     since = (
@@ -1072,6 +1073,7 @@ def restart_user_service() -> None:
     )
 
 
+# audit: purpose=lifecycle.manage; effects=process,terminal; role=entrypoint
 def cmd_reload(args: argparse.Namespace) -> int:
     if not args.yes:
         try:
@@ -1139,6 +1141,7 @@ def confirm_install_version(backend: str, versions: list[str], *, yes: bool = Fa
     return selected
 
 
+# audit: purpose=runtime.install; effects=filesystem,network,process,terminal; role=entrypoint
 def cmd_install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="inference-manager install",
@@ -1531,8 +1534,6 @@ def cmd_serve(_: argparse.Namespace) -> int:
 
     return serve()
 
-
-# audit: purpose=runtime.select; effects=filesystem,process,terminal,unknown; role=entrypoint
 
 
 # audit: purpose=runtime.install; effects=filesystem,network,process,terminal; role=entrypoint
@@ -2292,8 +2293,6 @@ def cmd_rm(args: argparse.Namespace) -> int:
     return int(failed)
 
 
-# audit: purpose=runtime.verify,catalog.manage; effects=filesystem,process,state,terminal,unknown; role=entrypoint
-
 
 # audit: purpose=memory.profile,ui.format; effects=network,terminal; role=entrypoint
 def cmd_overhead(args: argparse.Namespace) -> int:
@@ -2305,6 +2304,7 @@ def cmd_overhead(args: argparse.Namespace) -> int:
     return 0
 
 
+# audit: purpose=ui.format; effects=terminal; role=internal
 def print_overhead(payload: dict) -> None:
     model = payload.get("active_model") or "(none)"
     overhead_gib = payload.get("overhead_gib")

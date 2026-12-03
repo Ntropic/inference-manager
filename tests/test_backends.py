@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_shipped_plugins_are_discovered() -> None:
     plugins = load_backends()
 
-    assert set(plugins) == {"vllm", "llama.cpp", "comfyui"}
+    assert set(plugins) == {"vllm", "llama.cpp", "comfyui", "basalt"}
     assert plugins["vllm"].DISPLAY_NAME == "vLLM"
     assert plugins["llama.cpp"].DISPLAY_NAME == "llama.cpp"
     assert plugins["comfyui"].OPENAI_API is False

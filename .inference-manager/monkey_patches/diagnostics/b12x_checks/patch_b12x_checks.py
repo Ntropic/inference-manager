@@ -21,11 +21,13 @@ _MARKER = "_inference_manager_b12x_checks"
 
 
 class CheckFailure(RuntimeError):
+    # audit: purpose=patch.transform; effects=pure; role=internal
     def __init__(self, reason, **details):
         super().__init__(reason)
         self.details = details
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def check_tensor(name, tensor, *, device=None, dtypes=None, shape=None,
                  compact=False, alignment=1, required_bytes=None):
     """Check the view AND the raw-pointer span against its owning Torch storage."""
@@ -67,6 +69,7 @@ def check_tensor(name, tensor, *, device=None, dtypes=None, shape=None,
     return metadata
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def check_values(name, tensor, *, nonnegative=False, positive=False,
                  logical_scale_shape=None):
     """Bound temporary GPU work; copy only up to eight bad values on failure."""
@@ -108,6 +111,7 @@ def check_values(name, tensor, *, nonnegative=False, positive=False,
         offset += chunk.shape[0] if chunk.ndim else 1
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def validate_gemm(inputs):
     import torch
 
@@ -141,6 +145,7 @@ def validate_gemm(inputs):
     check_values("alpha", alpha, positive=True)
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=internal
 def _install(linear, gemm):
     cls = linear.FlashInferB12xNvFp4LinearKernel
     if getattr(cls.apply_weights, _MARKER, False):
@@ -153,6 +158,7 @@ def _install(linear, gemm):
     original_compile = gemm._compile_block_scaled_gemm
     marker = os.environ.get("INFERENCE_MANAGER_B12X_CHECKS_MARKER")
 
+    # audit: purpose=patch.transform; effects=filesystem,state; role=internal
     @wraps(original_apply)
     def apply_weights(self, layer, x, bias=None):
         if marker and not Path(marker).exists():
@@ -184,6 +190,7 @@ def _install(linear, gemm):
         finally:
             _ACTIVE.reset(token)
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original_quant)
     def quant(x, scale, *args, **kwargs):
         call = _ACTIVE.get()
@@ -203,6 +210,7 @@ def _install(linear, gemm):
         linear.torch.cuda.synchronize(x.device)
         return result
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original_mm)
     def mm(*args, **kwargs):
         call = _ACTIVE.get()
@@ -215,6 +223,7 @@ def _install(linear, gemm):
         call["stage"] = "gemm_dispatch"
         return original_mm(*args, **kwargs)
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original_factory)
     def factory(*args, **kwargs):
         runner = original_factory(*args, **kwargs)
@@ -222,6 +231,7 @@ def _install(linear, gemm):
             return runner
         original_forward = type(runner).forward
 
+        # audit: purpose=patch.transform; effects=unknown; role=internal
         @wraps(original_forward)
         def forward(self, inputs, tactic=None, do_preparation=False, **kwargs):
             call = _ACTIVE.get()
@@ -239,6 +249,7 @@ def _install(linear, gemm):
         type(runner).forward = forward
         return runner
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @wraps(original_compile)
     def compile_kernel(cache, key, *args, **kwargs):
         call = _ACTIVE.get()
@@ -249,6 +260,7 @@ def _install(linear, gemm):
         compiled, extra = original_compile(cache, key, *args, **kwargs)
         call["kernel_symbols"] = list(getattr(compiled, "kernel_info", {}))[:8]
 
+        # audit: purpose=patch.transform; effects=unknown; role=internal
         def launch(a, b, out, sf_m, sf_n, sf_k, a_sf_ptr, b_sf_ptr, alpha):
             call["stage"] = "kernel_argument_checks"
             operands = call["operands"]
@@ -286,6 +298,7 @@ def _install(linear, gemm):
     gemm._compile_block_scaled_gemm = compile_kernel
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     import vllm.model_executor.kernels.linear.nvfp4.flashinfer as linear
     import flashinfer.gemm.gemm_base as gemm

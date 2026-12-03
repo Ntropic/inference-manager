@@ -49,6 +49,7 @@ def patch_requirements(path: Path) -> dict[str, str]:
     return patch_metadata(path)[0]
 
 
+# audit: purpose=patch.discover; effects=filesystem; role=shared-helper
 def patch_overrides(path: Path) -> dict[str, str]:
     """Explicit install overrides must also be declared as runtime requirements."""
     from .dependencies import combine_requirements

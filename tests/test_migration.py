@@ -432,7 +432,7 @@ def test_modular_patch_migration_preserves_fragment_ownership_and_rollback(
     tmp_path, monkeypatch, fail_promotion
 ):
     root = write(tmp_path / "config.yaml", "# manager\ndefault_model: one@extra\n")
-    defaults = write(tmp_path / "models/vllm/models.yaml", "backend_defaults: {vllm: {vllm_patches: [nvfp4_kv_sm120]}}\n")
+    defaults = write(tmp_path / "models/vllm/models.yaml", "backend_defaults: {vllm: {vllm_patches: [dflash2]}}\n")
     fragment = write(
         tmp_path / "models/vllm/catalog/one.yaml",
         "models: {one: {backend: vllm, load_target: ./checkpoint, variants: {extra: {monkey_patches: [./local]}}}}\n",
@@ -461,7 +461,7 @@ def test_modular_patch_migration_preserves_fragment_ownership_and_rollback(
         assert path.read_bytes() == originals[path]
     for path in (defaults, fragment):
         assert (Path(result["backup"]) / path.relative_to(tmp_path)).read_bytes() == originals[path]
-    assert load_yaml(defaults)["backend_defaults"]["vllm"]["monkey_patches"] == ["sm120/vllm_pr_59791/patch_vllm_pr_59791.py"]
+    assert load_yaml(defaults)["backend_defaults"]["vllm"]["monkey_patches"] == ["qwen/dflash2/patch_dflash2.py"]
     registry = Registry(root, tmp_path / "cache")
     record = registry.get_model("one@extra")
     assert record["load_target"] == str(fragment.parent / "checkpoint")
@@ -492,7 +492,7 @@ def test_legacy_overlapping_selections_keep_one_shared_import_root(tmp_path):
 @pytest.mark.parametrize("layer", ["model", "variant"])
 def test_patch_migration_rejects_inherited_order_changes_without_writes(tmp_path, layer):
     ancestor = {"monkey_patches": ["./custom"]}
-    aliases = {"vllm_patches": ["nvfp4_kv_sm120"]}
+    aliases = {"vllm_patches": ["dflash2"]}
     entry = {"backend": "vllm", "load_target": "org/one"}
     config = {"models": {"one": entry}}
     if layer == "model":
@@ -645,10 +645,10 @@ def test_flat_shipped_patches_migrate_with_assets_and_explicit_selectors(tmp_pat
   chat:
     backend: vllm
     load_target: org/model
-    monkey_patches: [nvfp4, sm120/patch_nvfp4_kv_sm120.py]
+    monkey_patches: [nvfp4, qwen/patch_dflash2.py]
 ''')
-    relative = Path('sm120/vllm_pr_59791/patch_vllm_pr_59791.py')
-    old = write(tmp_path / 'monkey_patches/sm120/patch_nvfp4_kv_sm120.py',
+    relative = Path('qwen/dflash2/patch_dflash2.py')
+    old = write(tmp_path / 'monkey_patches/qwen/patch_dflash2.py',
                 (PATCH_ROOT / relative).read_text().replace('from ..._rewrite', 'from .._rewrite') + '\n# local edit\n')
     asset = write(tmp_path / 'monkey_patches/sm120/flashinfer_sm120_prefill.patch', 'local patch asset\n')
     result = migration.migrate_config(tmp_path, environment={}, keep_backup=True)
@@ -657,5 +657,5 @@ def test_flat_shipped_patches_migrate_with_assets_and_explicit_selectors(tmp_pat
     assert moved.read_text().endswith('# local edit\n') and 'from ..._rewrite' in moved.read_text()
     assert (tmp_path / 'monkey_patches/sm120/_deferred' / asset.name).read_text() == 'local patch asset\n'
     assert load_yaml(model)['models']['chat']['monkey_patches'] == ['nvfp4', relative.as_posix()]
-    assert (Path(result['backup']) / 'monkey_patches/sm120/patch_nvfp4_kv_sm120.py').is_file()
+    assert (Path(result['backup']) / 'monkey_patches/qwen/patch_dflash2.py').is_file()
     assert migration.migrate_config(tmp_path, environment={})['migrated'] is False

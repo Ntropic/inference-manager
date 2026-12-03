@@ -14,6 +14,7 @@ TARGET_PACKAGES = {'vllm': '0.32.0', 'flashinfer-python': '0.7.0.post1'}
 PATCH_VERSION = '2'
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def scheduler(source):
     start = source.index('    plan_info.block_valid_mask_offset', source.index('"batch_prefill_merge_indptr"'))
     end = source.index('\n  float_workspace_size_out', start)
@@ -44,6 +45,7 @@ def scheduler(source):
     return source[:start] + new + source[end:]
 
 
+# audit: purpose=patch.transform; effects=pure; role=internal
 def consumer(source, expected):
     pattern = (r'(?P<indent> +)if \((?P<plan>plan_info(?:_[pd])?)\.enable_cuda_graph\) \{\n'
                r' +params\.block_valid_mask =\n'
@@ -65,6 +67,7 @@ def consumer(source, expected):
     return source
 
 
+# audit: purpose=patch.transform; effects=filesystem,state; role=entrypoint
 def apply():
     from flashinfer.jit import core, env
     if getattr(core, '_im_pr5176', False):

@@ -11,6 +11,7 @@ import time
 
 
 class RequestHistory:
+    # audit: purpose=state.write; effects=filesystem,state; role=shared-helper
     def __init__(self, directory, *, limit=2000, max_bytes=2 * 1024**3):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -44,10 +45,12 @@ class RequestHistory:
         if self.db.execute("SELECT 1 FROM requests WHERE finished IS NULL").fetchone():
             self.freeze("unfinished request at manager startup")
 
+    # audit: purpose=state.write; effects=state; role=shared-helper
     def freeze(self, reason):
         self.db.execute("INSERT OR REPLACE INTO state VALUES ('frozen', ?)", (reason,))
         self.db.commit()
 
+    # audit: purpose=state.write; effects=filesystem,state; role=internal
     def _room(self, size, *, new=False):
         if self.db.execute("SELECT 1 FROM state WHERE key='frozen'").fetchone():
             return False
@@ -66,6 +69,7 @@ class RequestHistory:
                 return False
             self.db.execute("DELETE FROM requests WHERE id=?", oldest)
 
+    # audit: purpose=state.write; effects=filesystem,state; role=shared-helper
     def call(self, operation, *args):
         """Disk failures must not interrupt inference; stop capturing and warn."""
         with self.lock:
@@ -81,6 +85,7 @@ class RequestHistory:
                 logging.exception("Request recording stopped; inference continues")
                 return None
 
+    # audit: purpose=state.write; effects=filesystem,state; role=shared-helper
     def begin(self, body, metadata):
         metadata = json.dumps(metadata)
         if not self._room(len(body) + len(metadata) + 1024, new=True):
@@ -90,11 +95,13 @@ class RequestHistory:
             (time.time(), metadata, body),
         ).lastrowid
 
+    # audit: purpose=state.write; effects=filesystem,state; role=shared-helper
     def chunk(self, request_id, data):
         if request_id is not None and self._room(len(data) + 64):
             self.db.execute("INSERT INTO chunks(request_id,received,data) VALUES (?,?,?)",
                             (request_id, time.time(), data))
 
+    # audit: purpose=state.write; effects=filesystem,state; role=shared-helper
     def finish(self, request_id, status, error):
         if request_id is None:
             return

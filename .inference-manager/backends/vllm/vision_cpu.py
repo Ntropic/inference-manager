@@ -132,6 +132,7 @@ def _inkling_image(model_path: str, raw: bytes) -> str:
     return response["embedding"]
 
 
+# audit: purpose=request.prepare; effects=filesystem,network,process; role=shared-helper
 def encode_image(model_path: str, url: str) -> dict[str, str] | str:
     path = Path(model_path)
     if not path.is_dir():

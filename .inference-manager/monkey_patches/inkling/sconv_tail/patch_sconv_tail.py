@@ -41,18 +41,21 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
     NUM_BOUNDARIES: ClassVar[int] = 3
 
     # Plain sliding-window hits and retention, not DFlash's end-of-request ones.
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @classmethod
     def find_longest_cache_hit(cls, *args, **kwargs):
         return super(DFlashSlidingWindowManager, cls).find_longest_cache_hit(
             *args, **kwargs
         )
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @classmethod
     def reachable_block_mask(cls, *args, **kwargs):
         return super(DFlashSlidingWindowManager, cls).reachable_block_mask(
             *args, **kwargs
         )
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     @classmethod
     def max_admission_blocks(
         cls,
@@ -76,6 +79,7 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
         need = cdiv(params.sliding_window - 1, block_size)
         return min(window_blocks, tails + cls.NUM_BOUNDARIES * need)
 
+    # audit: purpose=patch.transform; effects=pure; role=internal
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
         assert not self.enable_caching or self.retention_interval == 0
@@ -85,6 +89,7 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
         # req_id -> indices of blocks below the tail that a prefix hit reads.
         self._boundary_blocks: dict[str, set[int]] = {}
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def _note_boundaries(self, request_id: str, positions: Iterable[int]) -> None:
         align = self.cache_hit_alignment_tokens
         blocks = self._boundary_blocks.setdefault(request_id, set())
@@ -92,6 +97,7 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
             end = position // align * align // self.block_size
             blocks.update(range(max(end - self._boundary_need, 0), end))
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -111,11 +117,13 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
             request_id, processed_computed_tokens, num_prompt_tokens
         )
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def cache_blocks(self, request: Request, *args, **kwargs) -> None:
         if request.shared_prefix_boundary:
             self._note_boundaries(request.request_id, (request.shared_prefix_boundary,))
         super().cache_blocks(request, *args, **kwargs)
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -151,6 +159,7 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
             num_blocks = min(num_blocks, self.max_admission_blocks_per_request)
         return num_blocks
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
@@ -169,11 +178,13 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
             self.new_block_ids.extend(b.block_id for b in new_blocks if not b.is_null)
         return new_blocks
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._boundary_blocks.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     from vllm.distributed import get_tensor_model_parallel_world_size
     from vllm.platforms import current_platform
@@ -197,6 +208,7 @@ def apply():
     original_state = model.InklingConvState
 
     class TailConvState(original_state):
+        # audit: purpose=patch.transform; effects=unknown; role=internal
         def get_kv_cache_config(self, vllm_config):
             original = super().get_kv_cache_config(vllm_config)
             cache = vllm_config.cache_config

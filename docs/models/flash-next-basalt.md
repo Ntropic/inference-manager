@@ -10,6 +10,8 @@ The catalog's plain pruned entry uses a separate vocabulary-aware binary. Combin
 for patch in loop-mtp-vision loop-batched-prefill loop-fused-decode loop-nvfp4-mixers; do
     git apply "$patchdir/$patch-ecb51af3.patch" || exit 1
 done
+git apply "$patchdir/loop-integer-mixers-ecb51af3.patch"
+git apply "$patchdir/loop-full-nvfp4-load-ecb51af3.patch"
 git apply --exclude=src/models/qwen4exp/load/vision.cpp "$patchdir/pruned-ple-v0.6.2.patch"
 sed -i 's/= basalt::kernels::ple_artifact_consts();/= *context.ple_consts;/' src/models/qwen4exp/load/vision.cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=120

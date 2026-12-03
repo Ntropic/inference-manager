@@ -4,6 +4,7 @@ DEPENDENCY_OVERRIDES = {"transformers": "==5.23.0"}
 PATCH_VERSION = "1"
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     import torch
     from vllm.models.inkling2 import processing
@@ -21,6 +22,7 @@ def apply():
     original_dummy = cls.get_dummy_inputs
     original_embed = Inkling2ForConditionalGeneration.embed_multimodal
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def dummy(self, seq_len, mm_counts, mm_options):
         result = original_dummy(self, seq_len, mm_counts, mm_options)
         if result.prompt:
@@ -28,11 +30,13 @@ def apply():
             result.prompt = [marker] * len(result.prompt)
         return result
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def fields(self, hf_inputs, hf_processor_mm_kwargs):
         result = original_fields(self, hf_inputs, hf_processor_mm_kwargs)
         result["image_embeds"] = MultiModalFieldConfig.batched("image")
         return result
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
         images = mm_items.get("image")
         if images is None or images.get_count() == 0:
@@ -43,6 +47,7 @@ def apply():
         if marker is None or pad is None:
             raise ValueError("Inkling image special tokens are missing from the tokenizer")
 
+        # audit: purpose=patch.transform; effects=unknown; role=internal
         def replacement(index):
             if isinstance(images, ImageEmbeddingItems):
                 count = images.get_feature_size(index)
@@ -56,6 +61,7 @@ def apply():
         return [PromptReplacement(modality="image", target=[marker],
                                   replacement=replacement)]
 
+    # audit: purpose=patch.transform; effects=unknown; role=internal
     def embed(self, **kwargs):
         images = kwargs.get("image_embeds")
         if images is None:

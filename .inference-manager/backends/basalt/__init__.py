@@ -29,12 +29,14 @@ RESERVED_ARGS = frozenset({
 ENGINE_BIN = "INFERENCE_MANAGER_BASALT_ENGINE_BIN"
 
 
+# audit: purpose=model.resolve; effects=pure; role=entrypoint
 def identity_files(configuration):
     if engine := (configuration.get("launch_env") or {}).get(ENGINE_BIN):
         return [Path(engine)]
     return []
 
 
+# audit: purpose=runtime.install; effects=filesystem,network; role=entrypoint
 def install_runtime(runtime, source, env):
     if platform.machine() != "x86_64":
         raise RuntimeError("Basalt's bundled release requires Linux x86_64")
@@ -56,6 +58,7 @@ def install_runtime(runtime, source, env):
             bundle.extractall(source, filter="data")
 
 
+# audit: purpose=runtime.verify; effects=process; role=entrypoint
 def verify_runtime(runtime, source, env):
     subprocess.run(
         [str(source / ARCHIVE / "bin/basalt"), "serve", "--python",
@@ -64,6 +67,7 @@ def verify_runtime(runtime, source, env):
     )
 
 
+# audit: purpose=runtime.verify; effects=filesystem; role=entrypoint
 def install_status(root, config_dir, env):
     import sys
 
@@ -74,6 +78,7 @@ def install_status(root, config_dir, env):
     return "not installed"
 
 
+# audit: purpose=path.resolve; effects=filesystem; role=shared-helper
 def checkpoint_file(target, pattern):
     """Resolve a downloaded repository directory to Basalt's native file argument."""
     directory = Path(target)
@@ -90,6 +95,7 @@ def checkpoint_file(target, pattern):
     return str(files[0])
 
 
+# audit: purpose=process.launch; effects=filesystem; role=entrypoint
 def build_command(load_target, args, served_names, *, host, port, api_key, root, env):
     load_target = checkpoint_file(load_target, "*.basalt")
     if args.get("loop-adapter"):
@@ -112,7 +118,9 @@ def build_command(load_target, args, served_names, *, host, port, api_key, root,
     return command + native_args(args, reserved=RESERVED_ARGS)
 
 
+# audit: purpose=ui.format; effects=pure; role=entrypoint
 def monitor_snapshot(metrics):
+    # audit: purpose=ui.format; effects=pure; role=internal
     def number(value, suffix="", precision=1):
         return "-" if value is None else f"{value:.{precision}f}{suffix}"
 

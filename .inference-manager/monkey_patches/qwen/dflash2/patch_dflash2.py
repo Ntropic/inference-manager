@@ -12,6 +12,7 @@ TARGET_PACKAGES = {"vllm": "0.34.0rc1.dev1205+g8d5e012ab"}
 _MARKER = "_inference_manager_dflash2_followups"
 
 
+# audit: purpose=patch.transform; effects=state; role=internal
 def _patch_warmup_embedding() -> None:
     import torch
     import vllm.v1.worker.gpu.spec_decode.dflash.speculator as module
@@ -53,6 +54,7 @@ def _patch_warmup_embedding() -> None:
     )
 
 
+# audit: purpose=patch.transform; effects=state; role=internal
 def _patch_selector_gathers() -> None:
     import vllm.model_executor.models.qwen3_dflash2 as module
 
@@ -70,6 +72,7 @@ def _patch_selector_gathers() -> None:
     )
 
 
+# audit: purpose=patch.transform; effects=state; role=entrypoint
 def apply():
     import vllm.model_executor.layers.vocab_parallel_embedding as embedding
     import vllm.v1.attention.backends.flashinfer as attention

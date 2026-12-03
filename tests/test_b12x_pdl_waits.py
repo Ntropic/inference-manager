@@ -1,3 +1,5 @@
+# ruff: noqa: F821, F841
+# The synthetic kernel mirrors CUDA DSL source for the AST rewrite tests.
 """CPU-only checks for the experimental B12x PDL boundary waits."""
 import ast
 from collections import Counter

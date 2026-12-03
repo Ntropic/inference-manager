@@ -96,7 +96,7 @@ jobs:
             ./inference-manager eval livecodebench "$flag" >/dev/null
             ./inference-manager eval terminal-bench "$flag" >/dev/null
           done
-          ./inference-manager completion bash | bash -n
+          ./inference-manager add-completions bash | bash -n
 
       - name: Publication hygiene
         run: |
