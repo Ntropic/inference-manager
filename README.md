@@ -56,17 +56,15 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 **Qwen 3.8 Flash-Next**
 
-QUASAR NVFP4 loop adapter with two loop passes and 8-token MTP on one RTX 5090 (32 GB) and an AMD Ryzen 9 7950X (48 GB DDR5).
+[QUASAR NVFP4 loop adapter](https://huggingface.co/Ntropic/Looped-Qwen3.8-Flash-Next-QUASAR-NVFP4-Basalt). RTX 5090 (32 GB), AMD Ryzen 9 7950X, 48 GB DDR5. Two loop passes and stock MTP at `spec=8`.
 
-| Metric | Original | Pruned |
+| Benchmark | [Original](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Pruned](https://huggingface.co/Ntropic/Qwen3.8-Flash-Next-Basalt-latin-all) |
 | --- | ---: | ---: |
-| Whole-adapter prefill | 1,584 tok/s | 1,535 tok/s |
-| Whole-adapter output throughput, 1 request | 192.7 tok/s | 198.1 tok/s |
-| Output throughput, 4 concurrent clients, 1 serving slot (end to end) | 69.9 tok/s | 63.6 tok/s |
-| Batched decode, 4 serving slots | Unsupported | Unsupported |
-| Draft acceptance | 69.7% | 72.5% |
+| Prefill | **2,503 tok/s** | **2,840 tok/s** |
+| Decode, 1 request | **203.2 tok/s** | **203.7 tok/s** |
+| QUASAR NVFP4 checkpoint | Mixer matrices | Whole adapter |
 
-With only the mixer matrices quantized to QUASAR NVFP4, the original base reached **2,503 tok/s prefill** and **203.2 tok/s decode** in a separate benchmark.
+These are separate benchmark series on uncached documentation prompts of roughly 6.5k input tokens with 384 generated tokens each. The original figures pool two runs of three prompts. The pruned figures pool one run of three prompts.
 
 **Inkling-2-Mini**
 
